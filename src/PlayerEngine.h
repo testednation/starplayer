@@ -1,0 +1,319 @@
+#pragma once
+#include "Common.h"
+#include "VideoRenderer.h"
+#ifdef STARPLAYER_XP
+#include "AudioRendererDSound.h"
+typedef CAudioRendererDSound CAudioRenderer;
+#else
+#include "AudioRenderer.h"
+#endif
+#include <thread>
+#include <condition_variable>
+#include <vector>
+#include <string>
+
+enum HWAccelType {
+    HW_ACCEL_NONE = 0,
+    HW_ACCEL_D3D11VA = 1,
+    HW_ACCEL_DXVA2 = 2
+};
+
+struct SubtitleItem {
+    int64_t startMs;
+    int64_t endMs;
+    std::wstring text;
+};
+
+struct ChapterInfo {
+    double startSec;
+    double endSec;
+    std::wstring title;
+};
+
+// .lrc synced lyrics line
+struct LrcLine {
+    int64_t timeMs;
+    std::wstring text;
+};
+
+// Named bookmark with free-text note (PotPlayer-style)
+struct Bookmark {
+    double posSec;
+    std::wstring name;
+    std::wstring note;
+};
+
+struct MediaStats {
+    std::wstring videoCodec;
+    std::wstring audioCodec;
+    std::wstring decoder;
+    int width;
+    int height;
+    double fps;
+    int sampleRate;
+    int channels;
+    int64_t bitrate;
+};
+
+class CPlayerEngine {
+private:
+    std::wstring m_filePath;
+    ComPtr<IStream> m_pStream;
+    DWORD m_dwGitCookie;
+    HWND m_hwnd;
+
+    // FFmpeg structures
+    AVFormatContext* m_fmtCtx;
+    AVIOContext* m_avioCtx;
+    uint8_t* m_avioBuffer;
+
+    AVCodecContext* m_videoCodecCtx;
+    AVCodecContext* m_audioCodecCtx;
+    int m_videoStreamIdx;
+    int m_audioStreamIdx;
+    AVRational m_videoTimeBase;
+    AVRational m_audioTimeBase;
+
+    SwsContext* m_swsCtx;
+    SwrContext* m_swrCtx;
+
+    // Thumbnail extractor: separate demux/decode contexts (seek+decode for
+    // storyboards / hover previews without touching the live decode loop)
+    AVFormatContext* m_thumbFmt;
+    AVCodecContext*  m_thumbCodec;
+    int              m_thumbStream;
+    std::wstring     m_thumbSource;
+    std::mutex       m_thumbMutex;
+    bool EnsureThumbExtractor();
+    void ReleaseThumbExtractor();
+
+    // Multi-Audio Track Discovery
+    std::vector<int> m_audioStreams;
+    int m_currentAudioTrackIndex;
+    std::atomic<int> m_targetAudioTrackIndex;
+    std::atomic<int64_t> m_audioSyncOffsetMs;
+
+    // Subtitles
+    std::vector<SubtitleItem> m_subtitles;
+    std::atomic<bool> m_subtitlesEnabled;
+    std::atomic<int64_t> m_subtitleSyncOffsetMs;
+    std::wstring m_activeSubtitleText;
+    std::mutex m_subMutex;
+    std::vector<int> m_subtitleStreams;
+    int m_activeSubtitleStreamIndex;
+
+    // Chapters & Bookmarks
+    std::vector<ChapterInfo> m_chapters;
+    std::vector<Bookmark> m_bookmarks;
+    std::mutex m_markerMutex;
+    std::wstring m_lastJumpName;   // name of the bookmark last jumped to
+
+    // .lrc Synced Lyrics
+    std::vector<LrcLine> m_lyrics;
+    std::mutex m_lyricsMutex;
+
+    // A-B Repeat Loop & QuickTime Palindrome Loop
+    std::atomic<int64_t> m_loopPointA; // pts in AV_TIME_BASE (-1 = unset)
+    std::atomic<int64_t> m_loopPointB; // pts in AV_TIME_BASE (-1 = unset)
+    std::atomic<bool> m_isPalindromeLoop;
+
+    // Hardware Acceleration
+    HWAccelType m_hwAccelType;
+    AVBufferRef* m_hwDeviceCtx;
+    AVPixelFormat m_hwPixFmt;
+
+    // Subsystems
+    CVideoRenderer m_videoRenderer;
+    CAudioRenderer m_audioRenderer;
+
+    // Threading & State
+    std::thread m_decodeThread;
+    std::mutex m_engineLock;
+    std::condition_variable m_cvWake;
+
+    std::atomic<bool> m_isRunning;
+    std::atomic<bool> m_isPaused;
+    std::atomic<bool> m_seekRequested;
+    std::atomic<int64_t> m_seekTargetPts;
+    std::atomic<int> m_stepFrameRequest;
+
+    std::atomic<double> m_currentPositionSec;
+    std::atomic<double> m_durationSec;
+    std::atomic<bool> m_isMuted;
+    std::atomic<float> m_playbackSpeed;
+
+public:
+    CPlayerEngine();
+    ~CPlayerEngine();
+
+    bool OpenMedia(const wchar_t* filePath, HWND hwnd);
+    bool OpenMediaStream(IStream* pStream, HWND hwnd);
+    void Play();
+    void Pause();
+    void TogglePlay();
+    void Seek(double ratio);
+    void SeekRelative(double deltaSec);
+    void VolumeChange(float delta);
+    void SetVolume(float vol);
+    void Stop();
+    void Close();
+
+    void Resize(int w, int h);
+    void SetMuted(bool muted);
+    void ToggleMute();
+    bool IsMuted() const { return m_isMuted; }
+    bool IsPlaying() const { return m_isRunning && !m_isPaused; }
+    double GetPosition() const { return m_currentPositionSec; }
+    double GetDuration() const { return m_durationSec; }
+    float GetVolume() const { return m_audioRenderer.GetVolume(); }
+
+    void SetSpeed(float speed);
+    void CycleSpeed();
+    float GetSpeed() const { return m_playbackSpeed.load(); }
+    void TogglePitchPreserve() { m_audioRenderer.TogglePitchPreserve(); }
+    bool IsPitchPreserveEnabled() const { return m_audioRenderer.IsPitchPreserveEnabled(); }
+
+    // Multi-Audio Track
+    int GetAudioTrackCount() const { return (int)m_audioStreams.size(); }
+    int GetCurrentAudioTrack() const { return m_currentAudioTrackIndex; }
+    int CycleAudioTrack();
+
+    // Audio / Video Sync Fine-Tuning
+    void AdjustAudioSync(int deltaMs) { m_audioSyncOffsetMs += deltaMs; }
+    void ResetAudioSync() { m_audioSyncOffsetMs = 0; }
+    int64_t GetAudioSyncOffsetMs() const { return m_audioSyncOffsetMs.load(); }
+
+    // Hardware Acceleration Switcher
+    HWAccelType GetHWAccel() const { return m_hwAccelType; }
+    const wchar_t* GetHWAccelName() const;
+    void SetHWAccel(HWAccelType type);
+    const wchar_t* CycleHWAccel();
+
+    // Subtitles
+    void ToggleSubtitles();
+    bool AreSubtitlesEnabled() const { return m_subtitlesEnabled.load(); }
+    std::wstring GetCurrentSubtitle();
+    void AdjustSubtitleSync(int deltaMs) { m_subtitleSyncOffsetMs += deltaMs; }
+    void ResetSubtitleSync() { m_subtitleSyncOffsetMs = 0; }
+    int64_t GetSubtitleSyncOffsetMs() const { return m_subtitleSyncOffsetMs.load(); }
+    bool LoadSubtitleFile(const std::wstring& subPath);
+    void LoadExternalSubtitles(const std::wstring& mediaPath);
+    int GetSubtitleStreamCount() const { return (int)m_subtitleStreams.size(); }
+    int GetCurrentSubtitleStream() const { return m_activeSubtitleStreamIndex; }
+    std::wstring CycleSubtitleStream();
+
+    // Chapters & Bookmarks
+    bool ToggleBookmark();
+    bool SeekNextMarker();
+    bool SeekPrevMarker();
+    std::vector<double> GetChapterRatios() const;
+    std::vector<std::wstring> GetChapterTitles() const;
+    std::vector<double> GetBookmarkRatios() const;
+    std::vector<ChapterInfo> GetChapters() const;
+    int GetChapterIndexAt(double posSec) const;
+    bool SeekToChapter(int index);
+    std::vector<double> GetBookmarks() const;
+    void RemoveBookmarkAt(int index);
+    void ClearBookmarks();
+    void RestoreBookmarks(const std::vector<double>& marks);
+    // Named bookmarks (v1.11)
+    std::vector<Bookmark> GetBookmarkList() const;
+    void AddBookmark(double posSec, const std::wstring& name, const std::wstring& note);
+    void SetBookmarkMeta(int index, const std::wstring& name, const std::wstring& note);
+    void RestoreBookmarkList(const std::vector<Bookmark>& marks);
+    std::wstring GetLastJumpBookmarkName() const { return m_lastJumpName; }
+
+    // .lrc Synced Lyrics
+    bool LoadLyricsFile(const std::wstring& lrcPath);
+    bool HasLyrics() const { return !m_lyrics.empty(); }
+    void GetCurrentLyric(std::wstring& cur, std::wstring& next);
+
+    // Video Rotation & Flip
+    void Rotate90() { m_videoRenderer.Rotate90(); }
+    void ToggleFlipHorizontal() { m_videoRenderer.ToggleFlipHorizontal(); }
+    int GetRotationDegrees() const { return m_videoRenderer.GetRotationDegrees(); }
+    bool IsFlippedHorizontal() const { return m_videoRenderer.IsFlippedHorizontal(); }
+
+    // Frame Stepping
+    void StepFrame(int direction);
+
+    // Snapshot Capture & Clipboard
+    bool CaptureSnapshot(std::wstring& outSavedPath);
+    bool CaptureSnapshotEx(std::wstring& outSavedPath, bool asJpeg);
+    bool CopyFrameToClipboard();
+
+    // Burst Capture: save stills between two timestamps via ffmpeg image2
+    bool BurstCaptureFrames(double startSec, double endSec, double fps,
+                            std::wstring& outDir, int& outCount);
+
+    // Thumbnail extraction at an arbitrary position. Uses a separate
+    // demux/decode context so storyboards and hover previews show the frame
+    // at the requested position without disturbing live playback.
+    bool ExtractThumbnailAtRatio(double ratio, int outW, int outH, std::vector<uint8_t>& outBgra);
+    CVideoRenderer* GetVideoRenderer() { return &m_videoRenderer; }
+
+    // Color Adjustments
+    void AdjustBrightness(int delta) { m_videoRenderer.AdjustBrightness(delta); }
+    void AdjustContrast(float delta) { m_videoRenderer.AdjustContrast(delta); }
+    void AdjustSaturation(float delta) { m_videoRenderer.AdjustSaturation(delta); }
+    void ResetColorAdjustments() { m_videoRenderer.ResetColorAdjustments(); }
+    int GetBrightness() const { return m_videoRenderer.GetBrightness(); }
+    float GetContrast() const { return m_videoRenderer.GetContrast(); }
+    float GetSaturation() const { return m_videoRenderer.GetSaturation(); }
+
+    // Audio Normalizer
+    void ToggleNormalizer() { m_audioRenderer.ToggleNormalizer(); }
+    bool IsNormalizerEnabled() const { return m_audioRenderer.IsNormalizerEnabled(); }
+
+    // PotPlayer Audio Clarity / Noise Reduction / Voice Emphasis / Crystality
+    void ToggleNoiseReduction() { m_audioRenderer.ToggleNoiseReduction(); }
+    bool IsNoiseReductionEnabled() const { return m_audioRenderer.IsNoiseReductionEnabled(); }
+
+    void ToggleVoiceEmphasis() { m_audioRenderer.ToggleVoiceEmphasis(); }
+    bool IsVoiceEmphasisEnabled() const { return m_audioRenderer.IsVoiceEmphasisEnabled(); }
+
+    void ToggleCrystality() { m_audioRenderer.ToggleCrystality(); }
+    bool IsCrystalityEnabled() const { return m_audioRenderer.IsCrystalityEnabled(); }
+
+    // 10-Band Audio Equalizer & Real-time Spectrum
+    int CycleEqualizer() { return m_audioRenderer.CycleEqualizer(); }
+    void SetEqualizerPreset(int preset) { m_audioRenderer.SetEqualizerPreset(preset); }
+    int GetEqualizerPreset() const { return m_audioRenderer.GetEqualizerPreset(); }
+    const wchar_t* GetEqualizerPresetName() const { return m_audioRenderer.GetEqualizerPresetName(); }
+    void GetSpectrum(float* outBands, int count) { m_audioRenderer.GetSpectrum(outBands, count); }
+    void GetWaveform(float* out, int count) { m_audioRenderer.GetWaveform(out, count); }
+    // Custom EQ (gain in dB per band, -12..+12; switches preset to "Custom")
+    void SetEqGains(const float gains[10]) { m_audioRenderer.SetEqGains(gains); }
+    void GetEqGains(float outGains[10]) const { m_audioRenderer.GetEqGains(outGains); }
+
+    // A-B Loop & QuickTime Palindrome Bounce Loop
+    void SetLoopPointA();
+    void SetLoopPointB();
+    void ClearLoop();
+    void TogglePalindromeLoop() { m_isPalindromeLoop = !m_isPalindromeLoop.load(); }
+    bool IsPalindromeLoop() const { return m_isPalindromeLoop.load(); }
+    bool HasLoopA() const { return m_loopPointA.load() >= 0; }
+    bool HasLoopB() const { return m_loopPointB.load() >= 0; }
+    double GetLoopRatioA() const { return (m_loopPointA.load() >= 0 && m_durationSec > 0.0) ? (double)m_loopPointA.load() / (m_durationSec * AV_TIME_BASE) : -1.0; }
+    double GetLoopRatioB() const { return (m_loopPointB.load() >= 0 && m_durationSec > 0.0) ? (double)m_loopPointB.load() / (m_durationSec * AV_TIME_BASE) : -1.0; }
+
+    MediaStats GetStats();
+
+    // VideoPeek & RealPlayer Features: Storyboard, GIF Export & Video Trimmer
+    bool GenerateStoryboard(int rows = 4, int cols = 4, std::wstring* outPath = nullptr);
+    bool ExportAnimatedGif(double startSec = -1.0, double durationSec = -1.0, std::wstring* outPath = nullptr);
+    bool ExportAnimatedGifEx(double startSec, double durationSec, int fps, int width, double speed,
+                             std::wstring* outPath = nullptr);
+    bool TrimAndExportClip(double startSec = -1.0, double endSec = -1.0, std::wstring* outPath = nullptr);
+    bool ExtractAudioTrack(const std::wstring& outPath, std::wstring& err);
+    std::wstring GetCurrentFilePath() const { return m_filePath; }
+
+private:
+    bool InitStreamsAndStart();
+    void DecodeLoop();
+    void CleanupFFmpeg();
+
+    static enum AVPixelFormat GetHwFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts);
+    static int ReadStreamCallback(void* opaque, uint8_t* buf, int buf_size);
+    static int64_t SeekStreamCallback(void* opaque, int64_t offset, int whence);
+};

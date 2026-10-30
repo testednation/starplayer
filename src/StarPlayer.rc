@@ -1,0 +1,43 @@
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP_ICON ICON "starplayer.ico"
+
+#if defined(STARPLAYER_X64) || defined(_WIN64)
+#define STARPLAYER_ARCH_DESC "StarPlayer (x64) - Explorer Media Preview Handler & Standalone Player"
+#else
+#define STARPLAYER_ARCH_DESC "StarPlayer (x86) - Explorer Media Preview Handler & Standalone Player"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    STARPLAYER_VER_MAJOR,STARPLAYER_VER_MINOR,STARPLAYER_VER_PATCH,STARPLAYER_VER_BUILD
+PRODUCTVERSION STARPLAYER_VER_MAJOR,STARPLAYER_VER_MINOR,STARPLAYER_VER_PATCH,STARPLAYER_VER_BUILD
+FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+FILEFLAGS      VS_FF_DEBUG
+#else
+FILEFLAGS      0x0L
+#endif
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "StarPlayer Project"
+            VALUE "FileDescription",  STARPLAYER_ARCH_DESC
+            VALUE "FileVersion",      STARPLAYER_VERSION_STR
+            VALUE "InternalName",     "StarPlayer"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 StarPlayer Project"
+            VALUE "OriginalFilename", "StarPlayer.exe"
+            VALUE "ProductName",      "StarPlayer"
+            VALUE "ProductVersion",   STARPLAYER_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

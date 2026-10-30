@@ -1,0 +1,471 @@
+# StarPlayer
+
+<p align="center">
+  <strong>High-Performance Direct3D 11 Media Player & Windows Shell Extension</strong><br>
+  <em>Powered by FFmpeg, Direct3D 11, WASAPI, Sony Mobile BRAVIA Engine, and 10 Iconic Themes</em>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.14.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261025-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
+  <img src="https://img.shields.io/badge/DirectX-Direct3D%2011%20%2B%20WASAPI-orange.svg" alt="DirectX">
+  <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
+</p>
+
+---
+
+## Table of Contents
+1. [Overview](#overview)
+2. [Key Features](#key-features)
+   - [10 Iconic Modern & Retro Skins](#10-iconic-modern--retro-skins)
+   - [Sony Mobile BRAVIA Engine & X-Reality Suite](#sony-mobile-bravia-engine--x-reality-suite)
+   - [Playlist Manager & File Drawer](#playlist-manager--file-drawer)
+   - [Instant Frame Snapshot & Clipboard Capture](#instant-frame-snapshot--clipboard-capture)
+   - [Picture-in-Picture Mini-Player Mode](#picture-in-picture-mini-player-mode)
+   - [Real-Time 16-Band Audio FFT Spectrum Analyzer](#real-time-16-band-audio-fft-spectrum-analyzer)
+   - [RealTrimmer Video Trimmer](#realtrimmer-lossless-video-trimmer)
+   - [Animated GIF Maker & Storyboard Generator](#animated-gif-maker--storyboard-generator)
+   - [Audio Ripper, Graphic EQ & Night Mode](#audio-ripper-graphic-eq--night-mode)
+   - [RealDownloader Web Video / Audio Downloader](#realdownloader-web-video--audio-downloader)
+   - [Playback Speed Control & WSOLA Pitch Preservation](#playback-speed-control--wsola-pitch-preservation)
+   - [Jump-to-Time & Chapter Navigation](#jump-to-time--chapter-navigation)
+   - [One-Click Video Recorder](#one-click-video-recorder)
+   - [PotPlayer Mouse Gestures](#potplayer-mouse-gestures)
+   - [SHOUTcast / Icecast Radio Browser](#shoutcast--icecast-radio-browser)
+   - [MilkDrop-Style Fullscreen Visualizer](#milkdrop-style-fullscreen-visualizer)
+   - [Online Subtitle Auto-Search](#online-subtitle-auto-search)
+   - [Sleep Timer & After-Playback Actions](#sleep-timer--after-playback-actions)
+   - [Named Bookmarks & Notes (Persistent)](#named-bookmarks--notes-persistent)
+   - [Synced Lyrics (.lrc)](#synced-lyrics-lrc)
+   - [Fullscreen Refresh-Rate Switching](#fullscreen-refresh-rate-switching)
+   - [Burst Frame Capture & JPEG Snapshots](#burst-frame-capture--jpeg-snapshots)
+   - [GIF Export Options](#gif-export-options)
+   - [Radio Station Recorder](#radio-station-recorder)
+   - [Dual-Video Comparison (A|B Split)](#dual-video-comparison-ab-split)
+   - [Custom EQ Preset Editor](#custom-eq-preset-editor)
+   - [Subtitle Style (Bold & Outline)](#subtitle-style-bold--outline)
+   - [Explorer Context Menu: Play / Enqueue](#explorer-context-menu-play--enqueue)
+   - [AppBar Dock Mode](#appbar-dock-mode)
+   - [Audio CD Playback & AutoPlay](#audio-cd-playback--autoplay)
+   - [Extended Lossless Formats & Update Check](#extended-lossless-formats--update-check)
+   - [PotPlayer Noise Reduction & Clarity Suite](#potplayer-noise-reduction--clarity-suite)
+   - [QuickTime 7 Pro Controls & Shuttle](#quicktime-7-pro-controls--shuttle)
+   - [Interactive In-App Tutorial (F1)](#interactive-in-app-tutorial-f1)
+   - [Windows Explorer Preview Handler & Thumbnailer](#windows-explorer-preview-handler--thumbnailer)
+3. [Keyboard Shortcuts Cheatsheet](#keyboard-shortcuts-cheatsheet)
+4. [Versioning & Executable Filenames](#versioning--executable-filenames)
+5. [Installation & Setup](#installation--setup)
+   - [Graphical Setup Wizard](#graphical-setup-wizard)
+   - [Silent / Automated Deployment](#silent--automated-deployment)
+   - [Portable Mode](#portable-mode)
+   - [Windows Explorer Shell Extension Registration](#windows-explorer-shell-extension-registration)
+6. [Building From Source](#building-from-source)
+7. [Architecture & Directory Layout](#architecture--directory-layout)
+8. [License](#license)
+
+---
+
+## Overview
+
+**StarPlayer** is a lightweight, ultra-fast Windows desktop media player and Explorer shell extension written in modern C++ (C++17). It is designed from the ground up to eliminate all dependencies on legacy Windows Media Player (`wmp.dll`), DirectShow filter graphs, or Media Foundation quirks.
+
+Under the hood, StarPlayer combines **FFmpeg** multi-threaded decoding, a custom **Direct3D 11** hardware-accelerated video rendering engine, **WASAPI** shared-mode audio streaming, and high-performance pixel shaders for real-time video processing.
+
+---
+
+## Key Features
+
+### 10 Iconic Modern & Retro Skins
+Switch instantly between 10 meticulously crafted skins by pressing <kbd>K</kbd> or through the right-click context menu (`View -> Skin`):
+1. **Modern Dark (Default)**: Sleek obsidian black with electric blue progress bars and translucent frosted overlays.
+2. **Retro WMP Classic**: Windows Media Player 11 aero glass gradient with center radial cyan play button and glowing progress bar.
+3. **Cyberpunk Neon**: High-contrast synthwave aesthetic featuring hot magenta borders, cyan sliders, and glowing retro indicators.
+4. **RealPlayer Carbon & Cyan**: Sapphire gradient transport bar with classic silver buttons, RealVideo badge indicators, and RealTrimmer branding.
+5. **PotPlayer Onyx & Amber**: Pitch-black background with golden amber accents, dark tooltips, and shortcuts directly integrated into menu headers.
+6. **KMPlayer Royal Violet & Obsidian**: Deep imperial violet theme with golden amber trim, rounded pill transport clusters, and floating audio HUD.
+7. **Winamp Classic (Matrix Green)**: Iconic matrix green LED time readout, neon green spectrum equalizer, and classic Winamp transport clustering.
+8. **VLC Minimalist (Safety Orange)**: Clean functionalist slate gray palette with signature VLC cone emblem and safety orange scrubber bar.
+9. **QuickTime 7 Pro Brushed Aluminum**: Realistic brushed aluminum gradient, chrome beveled pill transport, signature QuickTime **Q** badge, digital cobalt LCD timecode (`00:01:23:14`), and in/out loop handles.
+10. **Sony Xperia Album (Obsidian & BRAVIA Engine)**: Inspired by Sony Xperia Album (`com.sonyericsson.album`), featuring a deep obsidian slate finish, official Sony Album multi-color shutter aperture badge, floating circular teal action play button, and interactive on-screen Sony BRAVIA Engine status pill.
+
+### Sony Mobile BRAVIA Engine & X-Reality Suite
+Ported directly from Sony Xperia Album's native Image Quality Improver (IQI) architecture into hardware-accelerated Direct3D 11 shaders (<kbd>Shift + B</kbd> or right-click `Video -> Pixel Shaders`):
+- **Sony Mobile BRAVIA Engine 1**: Dynamic S-curve contrast expansion + Sony Triluminos Live Colour saturation enhancement + unsharp edge masking.
+- **Sony Mobile BRAVIA Engine 2 (IQI 2)**: Adaptive 256-level histogram tonecurve contrast + deep black level expansion + selective memory color boost for human skin tones, foliage greens, and atmospheric sky blues + spatial noise reduction.
+- **Sony X-Reality for Mobile**: Multi-band super-resolution texture detail synthesis with edge-gradient separation and anti-ringing Laplacian high-frequency enhancement.
+- **Interactive On-Screen BRAVIA Pill**: Click the live BRAVIA badge on the control bar to cycle between `BRAVIA 1`, `BRAVIA 2`, `X-REALITY`, and `BRAVIA OFF` with real-time OSD feedback.
+
+### Playlist Manager & File Drawer
+- **Drawer Slide-Out (<kbd>F6</kbd> / <kbd>Ctrl + L</kbd>)**: Interactive acrylic slide-out queue displaying track numbers, durations, and active playback items.
+- **Controls & Modes**: One-click Shuffle (<kbd>⤨</kbd>) and 3-state Repeat modes (Track Repeat <kbd>R1</kbd>, Playlist Repeat <kbd>ALL</kbd>, or Off <kbd>OFF</kbd>).
+- **Track History & Jumping**: Smooth scrolling, instant click-to-play, and bookmark/chapter track navigation (<kbd>Ctrl + N</kbd> / <kbd>Shift + B</kbd>).
+
+### Instant Frame Snapshot & Clipboard Capture
+- **Save to File (<kbd>Ctrl + E</kbd>)**: Captures the exact pristine video frame at full native resolution and saves as a PNG in `%USERPROFILE%\Pictures\StarPlayer\` with OSD notification.
+- **Copy Frame Image to Clipboard (<kbd>Ctrl + C</kbd>)**: Immediately copies the current frame as a 32-bit Device Independent Bitmap (`CF_DIBV5`) to the Windows clipboard for instant pasting into Discord, Slack, Photoshop, or messaging apps.
+- **Copy File Reference (<kbd>Ctrl + Shift + C</kbd>)**: Copies the full file path and Windows Explorer drop payload (`CF_HDROP`).
+
+### Picture-in-Picture Mini-Player Mode
+- **Compact Floating Window (<kbd>Ctrl + M</kbd>)**: Borderless, 16:9 floating window pinned **Always-on-Top** in the corner of your screen.
+- **Draggable Frosted Header**: Minimalist frosted glass header bar with title, Restore (<kbd>⤢</kbd>), and Close (<kbd>✕</kbd>) buttons. Click and drag anywhere on the header to move the mini-player.
+
+### Real-Time 16-Band Audio FFT Spectrum Analyzer
+- **Audio Visualizer (<kbd>Ctrl + V</kbd>)**: 16-band real-time audio spectrum analyzer rendered above the transport bar.
+- **Dynamic Physics**: Peak meter bars, smooth gravity falloff, and floating spark indicators with custom color schemes for each skin.
+
+### RealTrimmer (Lossless Video Trimmer)
+Trim any video clip with zero quality loss and no generational degradation:
+1. Play the video and press <kbd>[</kbd> to set **Loop / Cut In-Point A**.
+2. Seek to the desired end and press <kbd>]</kbd> to set **Loop / Cut Out-Point B**.
+3. Press <kbd>Ctrl + T</kbd> (or right-click `Video -> Lossless Trim & Cut Segment`).
+4. RealTrimmer cuts the segment losslessly via stream-copying in under **1 second**, saving `<name>_trim_<start>s_<end>s.<ext>` right beside your original file.
+
+### Animated GIF Maker & Storyboard Generator
+- **Instant GIF Export (<kbd>Ctrl + G</kbd>)**: Exports the selected [A-B] segment into an optimized, high-fps animated GIF (`<name>_clip.gif`).
+- **Storyboard Sheet Creator**: Generates a high-resolution contact sheet montage displaying timestamped thumbnail frames across the entire video — each cell is now decoded at its own timestamp from a separate extraction context, so all 16 cells show distinct frames (previously every cell showed the current frame). The seek-bar hover preview shows the real frame under the cursor for local files.
+
+### Audio Ripper, Graphic EQ & Night Mode
+- **Lossless Audio Extraction (<kbd>Ctrl + Shift + A</kbd>)**: Extract soundtrack streams directly into standalone audio files (`.mp3`, `.aac`, `.flac`).
+- **10-Band Graphic Equalizer (<kbd>F3</kbd>)**: 10 audio frequency sliders (31Hz, 62Hz, 125Hz, 250Hz, 500Hz, 1kHz, 2kHz, 4kHz, 8kHz, 16kHz) with presets for Rock, Pop, Jazz, Classical, and Vocal Boost.
+- **Night Mode Compressor (<kbd>Ctrl + Shift + N</kbd>)**: Dynamic range compressor and vocal boost that clarifies quiet whisper dialogue while dampening loud explosions and gunshots.
+
+### RealDownloader Web Video / Audio Downloader
+Port of RealPlayer's web media download panel, powered by the bundled `ffmpeg.exe` (no yt-dlp dependency):
+- **Open (<kbd>Ctrl + Shift + D</kbd> or right-click `Tools -> Download Web Video / Audio...`)**: Auto-fills the URL box from an `http(s)://`, `rtsp://`, `rtmp://`, `mms://` or `ftp://` link found in the clipboard.
+- **Stream Protocols**: Direct HTTP MP4/MKV/WebM, HLS (`.m3u8`), DASH (`.mpd`), RTSP (IP cameras), RTMP and MMS streams.
+- **Output Formats**: MP4 (with `+faststart`), MKV (lossless stream copy), WebM, or audio-only MP3 / AAC / FLAC / WAV.
+- **Live Progress**: Real-time percentage parsed from ffmpeg's stderr (`Duration` / `time=`), with marquee mode while probing and a Stop button that terminates the running download.
+- **Auto Reconnect**: `-reconnect_streamed` handling with a 5-second reconnect cap for flaky networks; finished downloads can be opened in StarPlayer directly from the completion prompt.
+
+### Playback Speed Control & WSOLA Pitch Preservation
+- **Speed Range 0.25x–4x (<kbd>Shift + [</kbd> / <kbd>Shift + ]</kbd> in 0.25x steps, <kbd>Backspace</kbd> resets)**: Video pacing and audio stay in sync — the audio pipeline now resamples to follow the playback rate.
+- **WSOLA Pitch Preservation (<kbd>Shift + P</kbd>)**: Synchronized overlap-add time-stretching (±7.8 ms correlation seek, 42 ms Hann windows) keeps voices at natural pitch at any speed. Toggle it off for classic "tape mode" where pitch shifts with speed.
+- Works identically on the WASAPI (Win10/11) and DirectSound (Windows XP SP3) audio backends.
+
+### Jump-to-Time & Chapter Navigation
+- **Jump to Time (<kbd>Alt + T</kbd>)**: Accepts `HH:MM:SS`, `MM:SS`, or plain seconds and seeks instantly.
+- **Embedded Chapter Support**: MKV (Matroska) and MP4 chapter atoms are parsed at open time.
+- **Chapter List Dialog (<kbd>Ctrl + Shift + H</kbd>)**: Scrollable list with start times and titles; double-click or "Play Chapter" seeks; the current chapter is highlighted.
+- **Chapter Menu & OSD**: A `Playback -> Chapters` submenu lists up to 30 chapters for one-click seeking, and crossing a chapter boundary during playback shows a "Chapter N: Title" on-screen display. Chapter tick marks are drawn on the seek bar.
+
+### One-Click Video Recorder
+- **Record Current Video / Stream (<kbd>Ctrl + Shift + R</kbd> or `Tools -> Record`)**: Captures the playing source to a new file via the bundled ffmpeg with pure stream copy — no re-encode, no quality loss.
+- Local files are recorded from the current playback position; live streams (HTTP / HLS / RTSP / RTMP) are recorded from the moment you press the key.
+- Stops gracefully via ffmpeg's stdin (`q`) so the MP4 container is properly finalized, saved beside the original file or to `Videos\StarPlayer\` for streams, with OSD + tray notification on completion.
+- **Screen / Desktop Recording** (`Tools -> Record Screen / Desktop (30 fps)`): captures the whole desktop via ffmpeg's gdigrab at 30 fps with automatic encoder selection (libx264 `ultrafast` when available, mpeg4 fallback) to `Videos\StarPlayer\screen_<timestamp>.mp4`. Stop it from the same menu item or with <kbd>Ctrl + Shift + R</kbd>.
+
+### PotPlayer Mouse Gestures
+- **Enable via `View -> Mouse Gestures (Right-Drag)`** (preference persisted in the registry).
+- Hold the right button and drag: → / ← seek ±10 s, ↑ / ↓ volume ±5%, ↑↓ stop, ↓↑ play/pause, ↑→ next track, ↑← previous track, ↓→ speed up, ↓← slow down, →← always-on-top, ←→ fullscreen. A live on-screen arrow trail previews the gesture; a plain right-click still opens the context menu.
+
+### SHOUTcast / Icecast Radio Browser
+- **Open (<kbd>Ctrl + Shift + U</kbd> or `File -> Radio Browser`)**: Fetches the public Icecast YP directory (`dir.xiph.org/yp.xml`) with a genre filter (Pop, Rock, Jazz, Electronic, Classical, News, Talk and more) and instant double-click tuning.
+- **Offline Cache**: The last directory snapshot is cached to `%APPDATA%\StarPlayer\radio_cache.xml`, so the list opens instantly and works offline; manual stream URLs can always be entered directly.
+
+### MilkDrop-Style Fullscreen Visualizer
+- **Toggle (<kbd>Ctrl + Shift + V</kbd>), Cycle Presets (<kbd>Ctrl + Alt + V</kbd>)**: Five GPU-friendly GDI presets rendered over the whole window with persistent motion trails via per-pixel-alpha fading and bass-beat detection:
+  1. **Spectrum Tunnel** — rotating radial spectrum bars with beat-reactive rings.
+  2. **Neon Oscilloscope** — triple-pass glowing waveform trace.
+  3. **Particle Storm** — beat-spawned particle bursts with bass meter.
+  4. **Matrix Rain** — 48 frequency-driven falling glyph columns.
+  5. **Plasma Bars** — mirrored spectrum with hue-cycling gradient and floor flash.
+
+### Online Subtitle Auto-Search
+- **Open (<kbd>Ctrl + Shift + S</kbd> or `Subtitles -> Auto-Search Subtitles Online...`)**: Computes the industry-standard SubDB hash (MD5 of the first and last 64 KiB) of the loaded media file and queries `api.thesubdb.com` in a background thread.
+- Found languages are listed by name; one click downloads the `.srt` next to the media file (`<name>.<lang>.srt`) and loads it into the player immediately.
+
+### Sleep Timer & After-Playback Actions
+- **Open (<kbd>Ctrl + Shift + T</kbd> or `Tools -> Sleep Timer`)**: Arm a timer for 15/30/45/60/90/120 minutes, or choose **"After current file finishes"**.
+- **Actions**: stop playback, exit StarPlayer, or shut down the computer (with proper `SeShutdownPrivilege` handling and a 60-second on-screen warning before the deadline).
+
+### Named Bookmarks & Notes (Persistent)
+- **Add a named bookmark at the playhead (<kbd>Ctrl + Alt + B</kbd> or `Playback -> Add Named Bookmark / Note Here...`)**: Name it and attach a free-text note ("32:15 — good example of the technique").
+- **Manager (<kbd>Ctrl + Shift + B</kbd>)**: A three-column list (Time / Name / Note) with Jump (double-click), Edit, Delete, Clear All, and **Export .txt**.
+- **Seekbar hover tooltips**: Hovering near a bookmark or chapter tick shows its name (and note) in the preview card, on every skin.
+- **Jump OSD**: <kbd>PageUp</kbd>/<kbd>PageDown</kbd> marker jumps announce the bookmark or chapter name on screen ("Bookmark: Explanation part").
+- **Text export**: `Tools -> Export Bookmarks to Text File` (or the manager's Export button) writes `<name>_bookmarks.txt` beside the video with every timestamp, name and note — so annotations travel with the file.
+- **Persistence**: Bookmarks (position + name + note) are stored per media file in the registry and restored automatically on reopen; entries from v1.10 (position-only) migrate transparently.
+
+### Synced Lyrics (.lrc)
+- **Winamp-heritage lyrics**: If a `<name>.lrc` file sits beside the audio file, it is loaded automatically (or via `Subtitles -> Load Synced Lyrics File`, <kbd>Ctrl + Shift + Y</kbd>).
+- **Display**: The current line renders large in cyan at two-thirds height with a soft shadow, and the upcoming line is previewed dimmed below it — across all 10 skins.
+
+### Fullscreen Refresh-Rate Switching
+- The authentic MPC-HC / PotPlayer judder fix: `View -> Fullscreen Refresh Rate` offers **Auto (match the video's FPS)** or fixed 24 / 30 / 50 / 60 Hz.
+- Entering fullscreen switches the display mode via `ChangeDisplaySettingsEx` (XP-compatible); leaving fullscreen always restores your native mode. The choice persists across sessions.
+
+### Burst Frame Capture & JPEG Snapshots
+- **Burst Capture (<kbd>Alt + E</kbd> or `Tools -> Burst Capture Frames`)**: Extracts the A–B loop (or a 10-second window from the playhead) into timestamped PNG stills at 2 fps via ffmpeg, saved into `<name>_burst_<start>s\` beside the video.
+- **Snapshot formats**: <kbd>Ctrl + E</kbd> now saves true PNG via GDI+; `Ctrl + Alt + E` captures JPEG (quality 92). Both still copy the frame to the clipboard.
+
+### GIF Export Options
+- `Tools -> Export Animated GIF Clip` now opens an options dialog before encoding: frame rate (8–24 fps), width (256–960 px), and playback speed (0.5x–2x). Last-used settings persist in the registry.
+
+### Radio Station Recorder
+- The Radio Browser gained a **Record** button: one click captures the selected Icecast/SHOUTcast broadcast to `Videos\StarPlayer\` through the same stream-copy recorder used for videos (graceful finalize, tray notification on stop).
+
+### Dual-Video Comparison (A|B Split)
+- **Start (`Tools -> Compare With Another Video (A|B Split)`)**: pick a second file and the window splits into two letterboxed halves — side A (current video, with audio) and side B (muted), each with its own filename label and a cyan divider.
+- **Synced transport**: side B follows A's play/pause automatically and re-syncs whenever drift exceeds 0.4 s, so seeking or pausing A keeps both aligned (useful for comparing two encodes of the same content, or two points in one file — just pick the same file twice).
+- Side B runs in its own independent engine instance (own decoder, own renderer), so both sides keep full quality; opening a new file or closing the player ends the comparison.
+
+### Custom EQ Preset Editor
+- **Open (<kbd>F3</kbd> or `Audio -> Equalizer Editor (Custom Presets)...`)**: Ten -12...+12 dB sliders (31 Hz-16 kHz) that apply **live** while you drag, pre-loaded with the player's current gains.
+- **Start from any fixed preset** (Flat/Rock/Pop/Bass Boost/Vocal/Cinema/Techno), then **Save Preset** with a name — custom presets persist in the registry, appear under `Audio -> Custom EQ Presets`, and can be deleted from the editor. The stats HUD reports the active band setup as "Custom".
+- Also fixes a long-standing issue where the equalizer had no audible effect on the Windows XP (DirectSound) build — filter coefficients are now computed there exactly as on WASAPI.
+
+### Subtitle Style (Bold & Outline)
+- **`Subtitles -> Subtitle Style`**: Toggle the **bold** font and choose the readability **outline width** (Off / 1 px / 2 px / 3 px). Choices persist in the registry and apply to every skin.
+
+### Explorer Context Menu: Play / Enqueue
+- **"Play with StarPlayer (N files)"** and **"Enqueue in StarPlayer"** appear in the Explorer right-click menu for any selected media files (registered via a COM `IContextMenu` handler under `AllFilesystemObjects`; run `register.bat` after building to activate).
+- **Play** launches StarPlayer with the whole multi-selection loaded as the playlist; **Enqueue** hands the files to the already-running instance over `WM_COPYDATA` and appends them to the current queue without interrupting playback. Command line: `StarPlayer.exe /enqueue <files...>`.
+
+### AppBar Dock Mode
+- **`View -> Dock to Screen Edge (AppBar)`**: the player collapses into a 44 px slim bar docked to the top screen edge via the `SHAppBarMessage` API — maximized windows and other apps respect the reserved space, exactly like a second taskbar (the @Max Tray Player signature feature).
+- The bar carries prev/play/pause/next transport, a time readout, and an undock chevron; re-docking repositions automatically when display geometry changes (`ABN_POSCHANGED`).
+
+### Audio CD Playback & AutoPlay
+- **`File -> Audio CD (List && Play Tracks)...`**: reads the disc's table of contents (`IOCTL_CDROM_READ_TOC`) and lists all audio tracks with durations.
+- **Digital extraction**: pressing Play rips the track digitally (`IOCTL_CDROM_RAW_READ`, 2352-byte CDDA sectors) into a temporary WAV with live progress, then plays it through the normal engine — no analog CD audio cable required, works on modern drives.
+- **AutoPlay handlers**: inserting an audio CD or a disc/folder of music files offers "Play with StarPlayer" in the Windows AutoPlay prompt (per-user registration, done automatically on first launch).
+
+### Extended Lossless Formats & Update Check
+- **Native lossless coverage** now registered for Explorer and the open-file dialog: `.ape` (Monkey's Audio), `.mpc/.mpp` (Musepack), `.tta` (True Audio), `.wv/.wvc` (WavPack), `.ofr` (OptimFROG), `.shn` (Shorten), `.mka` (Matroska Audio) — all decoded by the built-in FFmpeg engine with no DirectShow dependency.
+- **`Tools -> Check for Updates...`**: fetches a plain-text version string (registry-configurable `UpdateUrl`); an automatic check on startup is available by setting `HKCU\Software\StarPlayer\General\CheckUpdates = 1` (once per 24 h, off by default).
+
+### PotPlayer Noise Reduction & Clarity Suite
+- **Temporal Noise Reducer (<kbd>Ctrl + M</kbd>)**: Inter-frame temporal recursive integration filter that eliminates flickering grain and high-ISO camera sensor noise in dark scenes without blurring fast motion.
+- **3D Noise Reduction / 3DNR (<kbd>Ctrl + N</kbd>)**: Dual-domain filtering combining 3x3 bilateral spatial smoothing with inter-frame temporal averaging for maximum compression artifact suppression.
+- **WarpSharp Edge Clarity**: Gradient-adaptive contour edge sharpener ported from PotPlayer/AviSynth that crisps character outlines and text without sharpening background video noise.
+- **Adaptive Deblocking**: Boundary detection smoothing filter that removes 8x8 MPEG/H.264 macroblock compression artifacts.
+- **Audio Noise Reduction (<kbd>Shift + D</kbd>)**: Dual-stage audio filter eliminating tape hiss (>9.5kHz) and 50/60Hz alternating current ground hum.
+- **Voice Emphasis (<kbd>Shift + A</kbd>)**: Parametric speech presence bandpass peaking (+6dB @ 2.4kHz) ensuring dialogue remains crisp and intelligible over music.
+- **Crystality Treble Exciter (<kbd>Shift + Y</kbd>)**: High-shelf harmonic exciter (+5dB @ >11kHz) restoring sparkle and air to heavily compressed AAC/MP3 audio.
+
+### KMPlayer Motion-Adaptive Deinterlacing & Digital Pan / Scan
+- **Motion-Adaptive Deinterlacer (<kbd>Ctrl + D</kbd>)**: High-fidelity field reconstruction for broadcast TV (`1080i`, `480i`) and interlaced DVD streams (`576i`):
+  - **Off**: Native progressive pass-through.
+  - **Field Blend**: Blends adjacent scanlines to eliminate horizontal comb tearing.
+  - **Bob (Line Doubling)**: Vertical interpolation doubling line density for fluid 60fps output.
+  - **Linear Adaptive**: Edge-directed directional gradient deinterlacing preserving slanted contours.
+- **Auto-Detection on Open**: When a file opens, StarPlayer samples the first 3 seconds with ffmpeg's `idet` filter in a background thread; if field-coded frames clearly dominate, KMPlayer Linear Adaptive is enabled automatically with an on-screen notice. Any manual deinterlace choice disables detection for that session; the feature can be switched off under `Video -> Auto-Detect Interlaced Video`.
+- **KMPlayer Digital Pan & Scan (Screen Zoom)**:
+  - <kbd>Numpad +</kbd> / <kbd>Numpad -</kbd>: Real-time smooth zooming ($50\%$ to $300\%$) without modifying window geometry.
+  - <kbd>Numpad 5</kbd>: One-click zoom reset ($100\%$ centered).
+  - <kbd>Numpad 4 / 6 / 8 / 2</kbd>: Interactive multi-directional video panning.
+
+### QuickTime 7 Pro Controls & Shuttle
+- **J-K-L Shuttle Navigation**:
+  - <kbd>J</kbd>: Reverse / Shuttle Backward (-1x, -2x, -4x, -8x).
+  - <kbd>K</kbd>: Instant Pause / Freeze Frame.
+  - <kbd>L</kbd>: Shuttle Forward (+1x, +2x, +4x, +8x).
+- **Movie Properties (<kbd>Ctrl + J</kbd>)**: Detailed track and container inspector (video resolution, framerate, video/audio codecs, bitrates, channels).
+- **A/V Controls (<kbd>Ctrl + K</kbd>)**: Comprehensive audio equalizer and video color adjustment sliders (Brightness, Contrast, Saturation, Hue).
+- **Palindrome Bounce Loop (<kbd>Ctrl + Shift + L</kbd>)**: Continuous back-and-forth bounce playback between In-point A and Out-point B.
+
+### Interactive In-App Tutorial (<kbd>F1</kbd>)
+Press <kbd>F1</kbd> at any time (or select `Help -> Tutorial & Video Trimming Guide...`) to bring up the multi-chapter interactive walkthrough dialog covering:
+- Quick Start & File Playback
+- Step-by-Step Video Trimming Guide
+- GIF Creation & Storyboards
+- Audio Extraction & Night Mode
+- Video Shaders & Aspect Ratios
+- Multi-Audio Tracks & Subtitle Synchronization
+- Complete Keyboard Shortcuts Cheatsheet
+
+### Windows Explorer Preview Handler & Thumbnailer
+- **Preview Pane (`Alt + P`)**: Instant, smooth video previewing inside Windows File Explorer without opening any third-party app window.
+- **Out-of-Process Isolation**: Runs securely inside Windows Explorer's COM surrogate (`prevhost.exe`), ensuring 100% stability.
+- **High-Speed Bicubic Thumbnailer**: Automatically seeks past black intro frames to extract vibrant, sharp thumbnail previews for `.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.flv`, `.ts`, and `.wmv` files.
+
+---
+
+## Keyboard Shortcuts Cheatsheet
+
+| Category | Shortcut | Action |
+|---|---|---|
+| **Playback & Transport** | <kbd>Space</kbd> | Play / Pause |
+| | <kbd>Enter</kbd> / <kbd>F11</kbd> | Toggle Fullscreen Mode |
+| | <kbd>Esc</kbd> | Exit Fullscreen Mode |
+| | <kbd>Left</kbd> / <kbd>Right</kbd> | Seek Backward / Forward (5 seconds) |
+| | <kbd>Ctrl + Left</kbd> / <kbd>Right</kbd> | Seek Backward / Forward (30 seconds) |
+| | <kbd>Alt + Left</kbd> / <kbd>Right</kbd> | Seek Backward / Forward (1 minute) |
+| | <kbd>.</kbd> / <kbd>,</kbd> | Step One Frame Forward / Backward |
+| | <kbd>J</kbd> | QuickTime Shuttle Reverse (-1x, -2x, -4x, -8x) |
+| | <kbd>K</kbd> | QuickTime Shuttle Pause / Freeze Frame |
+| | <kbd>L</kbd> | QuickTime Shuttle Forward (+1x, +2x, +4x, +8x) |
+| | <kbd>Home</kbd> / <kbd>End</kbd> | Jump to Beginning / End of Video |
+| | <kbd>Alt + T</kbd> | Jump to Time (HH:MM:SS / MM:SS / seconds) |
+| | <kbd>Ctrl + Shift + T</kbd> | Sleep Timer / After-Playback Actions |
+| **Editing & Trimming** | <kbd>[</kbd> | Set In-Point A (Start Marker) |
+| | <kbd>]</kbd> | Set Out-Point B (End Marker) |
+| | <kbd>\</kbd> | Clear A-B Loop / Trim Markers |
+| | <kbd>Ctrl + T</kbd> | RealTrimmer: Lossless Cut & Save Segment |
+| | <kbd>Ctrl + G</kbd> | Export Selected Segment as Animated GIF |
+| | <kbd>Ctrl + Shift + A</kbd> | Rip & Extract Audio Track |
+| | <kbd>Ctrl + Shift + D</kbd> | RealDownloader: Download Web Video / Audio |
+| | <kbd>Ctrl + Shift + R</kbd> | Record Current Video / Stream (Start/Stop) |
+| | <kbd>Ctrl + Shift + H</kbd> | Chapter List Dialog (MKV / MP4 Chapters) |
+| | <kbd>Ctrl + Shift + B</kbd> | Bookmark Manager (Persistent, Per-File) |
+| | <kbd>Ctrl + Alt + B</kbd> | Add Named Bookmark / Note at Playhead |
+| | <kbd>Alt + E</kbd> | Burst Capture Frames (A-B to PNGs) |
+| | <kbd>Ctrl + Alt + E</kbd> | Snapshot as JPEG (quality 92) |
+| **Audio Controls** | <kbd>Up</kbd> / <kbd>Down</kbd> | Volume Up / Down (5%) |
+| | <kbd>M</kbd> | Mute / Unmute Audio |
+| | <kbd>F3</kbd> | Open 10-Band Graphic Equalizer |
+| | <kbd>Shift + N</kbd> | Toggle Night Mode Audio Normalizer |
+| | <kbd>Shift + D</kbd> | Toggle PotPlayer Audio Noise Reduction (Hiss/Hum) |
+| | <kbd>Shift + P</kbd> | Toggle WSOLA Pitch Preservation (Speed stays in sync) |
+| | <kbd>Ctrl + Shift + Y</kbd> | Load Synced Lyrics File (.lrc) |
+| | <kbd>Shift + A</kbd> | Toggle PotPlayer Voice Emphasis (Dialogue Clarity) |
+| | <kbd>Shift + Y</kbd> | Toggle PotPlayer Crystality (High Treble Exciter) |
+| | <kbd>Shift + E</kbd> | Cycle 10-Band Graphic Equalizer Presets |
+| | <kbd>A</kbd> | Cycle Audio Streams / Tracks |
+| **Video & Shaders** | <kbd>Ctrl + M</kbd> | Toggle PotPlayer Temporal Noise Reducer |
+| | <kbd>Ctrl + N</kbd> | Toggle PotPlayer 3D Noise Reduction (3DNR) |
+| | <kbd>Ctrl + P</kbd> | Cycle Video Shaders (Sharpen, Denoise, WarpSharp, Deblock, etc.) |
+| | <kbd>Shift + B</kbd> | Cycle Sony Mobile BRAVIA Engine (BRAVIA 1, BRAVIA 2, X-Reality) |
+| | <kbd>Alt + A</kbd> | Cycle Aspect Ratios (Auto, 16:9, 4:3, 21:9 Ultra-Wide) |
+| | <kbd>C</kbd> | Cycle Aspect Ratios (Auto, 16:9, 4:3, 21:9 Ultra-Wide) |
+| | <kbd>D</kbd> | Toggle Hardware Deinterlacing |
+| | <kbd>Ctrl + J</kbd> | QuickTime Movie Properties Inspector |
+| | <kbd>Ctrl + K</kbd> | QuickTime A/V Controls Dialog |
+| | <kbd>Ctrl + Shift + L</kbd> | Toggle Palindrome Bounce Loop |
+| **Subtitles** | <kbd>S</kbd> | Toggle Subtitles On / Off |
+| | <kbd>&lt;</kbd> / <kbd>&gt;</kbd> | Subtitle Delay -0.5s / +0.5s |
+| | <kbd>Ctrl + S</kbd> | Cycle Subtitle Tracks |
+| **UI & Help** | <kbd>F1</kbd> | Open Interactive Tutorial & Trimming Guide |
+| | <kbd>Ctrl + Shift + V</kbd> | Toggle MilkDrop-Style Fullscreen Visualizer |
+| | <kbd>Ctrl + Alt + V</kbd> | Next Visualizer Preset (5 Presets) |
+| | <kbd>Ctrl + Shift + U</kbd> | SHOUTcast / Icecast Radio Browser |
+| | <kbd>Ctrl + Shift + S</kbd> | Online Subtitle Auto-Search (SubDB) |
+| | <kbd>F9</kbd> | Cycle UI Skins (9 Themes) |
+| | <kbd>Ctrl + O</kbd> | Open Media File |
+| | <kbd>Ctrl + U</kbd> | Open Media URL (YouTube, HLS, HTTP) |
+| | <kbd>Ctrl + F1</kbd> | Open Media Information Dialog |
+
+---
+
+## Versioning & Executable Filenames
+
+StarPlayer maintains centralized semantic versioning and build numbers embedded in PE resources (`FILEVERSION` / `PRODUCTVERSION`) and executable filenames:
+
+| File Name | Architecture | Purpose |
+|---|---|---|
+| `StarPlayer.exe` | Universal / x64 | Standard application entry point |
+| `StarPlayer_v1.8.0_Build_20261019.exe` | x64 | Explicitly versioned standalone executable |
+| `StarPlayer_v1.8.0.exe` | x64 | Semantic versioned standalone executable |
+| `StarPlayer_v1.8.0_Build_20261019_x64.exe` | 64-bit | Standalone 64-bit executable |
+| `StarPlayer_v1.8.0_Build_20261019_x86.exe` | 32-bit | Standalone 32-bit executable |
+| `StarPlayer_v1.8.0_Build_20261019_Setup.exe` | Universal / x64 | Full graphical setup wizard (supports `/S` silent mode) |
+| `StarPlayer_v1.8.0_Build_20261019_x64_Setup.exe` | 64-bit | Dedicated 64-bit setup installer |
+| `StarPlayer_v1.8.0_Build_20261019_x86_Setup.exe` | 32-bit | Dedicated 32-bit setup installer |
+| `StarPlayer_v1.8.0_Build_20261019_Portable.zip` | x64 & x86 | Portable archive containing both runtimes and FFmpeg DLLs |
+| `StarPlayer_v1.8.0_WindowsXP_Edition.zip` | x86 (XP SP3) | Standalone portable Windows XP SP3 edition with DirectSound 8 |
+| `StarPlayer_v1.8.0_XP_Setup.exe` | x86 (XP SP3) | Graphical installer dedicated for Windows XP SP3 systems |
+
+---
+
+## Installation & Setup
+
+### Graphical Setup Wizard
+Run `StarPlayer_v1.8.0_Build_20261019_Setup.exe` to launch the Setup Wizard:
+- Customizable destination path (defaults to `%LOCALAPPDATA%\Programs\StarPlayer`).
+- Automatically registers Windows Explorer Preview Handler and Thumbnails.
+- Configures file associations for common media formats (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, etc.).
+- Creates Desktop and Start Menu shortcuts.
+- Generates a clean uninstaller and Windows Add/Remove Programs entry.
+
+### Silent / Automated Deployment
+For unattended enterprise or script installations, execute the installer with the `/S` flag:
+```cmd
+StarPlayer_v1.8.0_Build_20261019_Setup.exe /S
+```
+
+### Portable Mode
+1. Extract `StarPlayer_v1.8.0_Build_20261019_Portable.zip` to any folder or USB flash drive.
+2. Launch `StarPlayer_x64\StarPlayer.exe` (or `StarPlayer_v1.8.0_Build_20261019.exe`).
+3. No administrative rights or registry modifications required.
+
+### Windows Explorer Shell Extension Registration
+To enable video playback directly inside the Windows File Explorer Preview Pane (`Alt + P`):
+1. Right-click `register.bat` and select **Run as Administrator**.
+2. Open Windows File Explorer and press <kbd>Alt + P</kbd>.
+3. Click any video to view and scrub preview playback directly in the pane.
+4. To unregister at any time, right-click `unregister.bat` and select **Run as Administrator**.
+
+---
+
+## Building From Source
+
+### Prerequisites
+- Windows 10 or 11 (64-bit or 32-bit)
+- Visual Studio 2022 (MSVC v143 toolset with C++ Desktop Development)
+- CMake 3.20 or newer
+
+### Build x64 Release
+```cmd
+cmake -B build -S . -A x64
+cmake --build build --config Release
+```
+
+### Build x86 Release
+```cmd
+cmake -B build32 -S . -A Win32
+cmake --build build32 --config Release
+```
+
+### Packaging Release Deliverables
+Run the automated packaging script to build portable archives and setup installers:
+```cmd
+python tools/package_release_v180.py
+```
+
+---
+
+## Architecture & Directory Layout
+
+```
+C:\StarPlayer\
+├── CMakeLists.txt              # Unified CMake build configuration (x64 & x86)
+├── README.md                   # Project documentation & user manual
+├── TUTORIAL.md                 # Complete feature tutorial & trimming manual
+├── build.bat                   # Convenience build script
+├── register.bat                # Administrator shell extension registration
+├── unregister.bat              # Administrator shell extension uninstaller
+├── deps/
+│   ├── ffmpeg/                 # x64 FFmpeg headers, import libs, and runtime DLLs
+│   ├── ffmpeg_x86/             # x86 FFmpeg headers, import libs, and runtime DLLs
+│   └── yt-dlp/                 # yt-dlp executable for online stream extraction
+├── dist/                       # Packaged release executables and installers
+├── src/
+│   ├── Version.h               # Centralized semantic version & build numbers
+│   ├── StarPlayer.rc           # Windows PE VERSIONINFO resources & icons
+│   ├── resource.h              # Resource identifiers
+│   ├── Common.h                # Core logging, string formatting, COM helpers
+│   ├── PlayerEngine.h / .cpp   # Multi-threaded FFmpeg decode pipeline & A/B looping
+│   ├── VideoRenderer.h / .cpp  # Hardware Direct3D 11 video renderer & pixel shaders
+│   ├── AudioRenderer.h / .cpp  # WASAPI low-latency shared-mode audio engine
+│   ├── UIOverlay.h / .cpp      # 9 skin engines, brushed metal rendering, HUDs
+│   ├── PreviewHandler.h / .cpp # Windows Explorer IPreviewHandler implementation
+│   ├── ThumbnailProvider.h/.cpp# Windows Explorer IThumbnailProvider implementation
+│   ├── App/
+│   │   ├── StarPlayerApp.h/.cpp# Win32 desktop player application & accelerators
+│   │   ├── PotPlayerMenu.h/.cpp# Dark-themed context menu with shortcuts
+│   │   ├── TutorialDialog.h/.cpp# Interactive F1 tutorial & trimming guide
+│   │   ├── MediaInfoDialog.h/.cpp# Stream & metadata properties inspector
+│   │   ├── QuickControlDialog.h/.cpp# 10-band EQ and color balance dialog
+│   │   └── FFmpegDownloader.h/.cpp# Stream & codec downloader helper
+│   └── Installer/
+│       └── StarPlayerSetup.cpp # Native Win32 Setup Wizard with /S silent support
+└── tools/
+    └── package_release_v180.py # Release packaging and installer generator
+```
+
+---
+
+## License
+
+StarPlayer is released under the **MIT License**. FFmpeg libraries are subject to LGPL v2.1+ / GPL v2+.

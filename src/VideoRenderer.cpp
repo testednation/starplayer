@@ -1,0 +1,1027 @@
+#include "VideoRenderer.h"
+
+CVideoRenderer::CVideoRenderer()
+    : m_hwnd(NULL), m_windowWidth(0), m_windowHeight(0),
+      m_videoWidth(0), m_videoHeight(0),
+      m_brightness(0), m_contrast(1.0f), m_saturation(1.0f),
+      m_colorFilter(FILTER_NORMAL),
+      m_pixelShader(SHADER_NONE),
+      m_rotationDegrees(0), m_flipHorizontal(false),
+      m_aspectRatioMode(ASPECT_ORIGINAL),
+      m_deinterlaceMode(DEINTERLACE_OFF),
+      m_zoomFactor(1.0f), m_panOffsetX(0), m_panOffsetY(0) {
+    ZeroMemory(&m_bmi, sizeof(m_bmi));
+    m_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    m_bmi.bmiHeader.biPlanes = 1;
+    m_bmi.bmiHeader.biBitCount = 32;
+    m_bmi.bmiHeader.biCompression = BI_RGB;
+}
+
+CVideoRenderer::~CVideoRenderer() {
+    Cleanup();
+}
+
+bool CVideoRenderer::Initialize(HWND hwnd) {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    m_hwnd = hwnd;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    m_windowWidth = (std::max)(1, (int)(rc.right - rc.left));
+    m_windowHeight = (std::max)(1, (int)(rc.bottom - rc.top));
+    return true;
+}
+
+void CVideoRenderer::Resize(int width, int height) {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    m_windowWidth = (std::max)(1, width);
+    m_windowHeight = (std::max)(1, height);
+}
+
+void CVideoRenderer::SetVideoDimensions(int width, int height) {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    m_videoWidth = width;
+    m_videoHeight = height;
+
+    m_bmi.bmiHeader.biWidth = m_videoWidth;
+    m_bmi.bmiHeader.biHeight = -m_videoHeight; // Top-down DIB
+}
+
+void CVideoRenderer::Rotate90() {
+    m_rotationDegrees = (m_rotationDegrees.load() + 90) % 360;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::ToggleFlipHorizontal() {
+    m_flipHorizontal = !m_flipHorizontal.load();
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::SetAspectRatioMode(AspectRatioMode mode) {
+    m_aspectRatioMode = mode;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+const wchar_t* CVideoRenderer::CycleAspectRatioMode() {
+    int next = ((int)m_aspectRatioMode.load() + 1) % ASPECT_COUNT;
+    m_aspectRatioMode = (AspectRatioMode)next;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+    return GetAspectRatioName((AspectRatioMode)next);
+}
+
+const wchar_t* CVideoRenderer::GetAspectRatioName(AspectRatioMode mode) {
+    switch (mode) {
+    case ASPECT_ORIGINAL: return L"Original (Auto)";
+    case ASPECT_16_9: return L"16:9 (Widescreen)";
+    case ASPECT_4_3: return L"4:3 (Standard TV)";
+    case ASPECT_21_9: return L"21:9 (UltraWide Cinema)";
+    case ASPECT_FILL: return L"Fill / Stretch to Window";
+    default: return L"Original (Auto)";
+    }
+}
+
+RECT CVideoRenderer::CalculateLetterboxRect(int destW, int destH, int srcW, int srcH) {
+    RECT r = { 0, 0, destW, destH };
+    if (srcW <= 0 || srcH <= 0 || destW <= 0 || destH <= 0) return r;
+
+    AspectRatioMode ar = m_aspectRatioMode.load();
+    if (ar == ASPECT_FILL) {
+        return r;
+    }
+
+    int rot = m_rotationDegrees.load();
+    if (rot == 90 || rot == 270) {
+        std::swap(srcW, srcH);
+    }
+
+    double srcAspect = (double)srcW / (double)srcH;
+    if (ar == ASPECT_16_9) srcAspect = 16.0 / 9.0;
+    else if (ar == ASPECT_4_3) srcAspect = 4.0 / 3.0;
+    else if (ar == ASPECT_21_9) srcAspect = 21.0 / 9.0;
+
+    double destAspect = (double)destW / (double)destH;
+
+    if (destAspect > srcAspect) {
+        int w = (int)(destH * srcAspect);
+        r.left = (destW - w) / 2;
+        r.right = r.left + w;
+        r.top = 0;
+        r.bottom = destH;
+    } else {
+        int h = (int)(destW / srcAspect);
+        r.top = (destH - h) / 2;
+        r.bottom = r.top + h;
+        r.left = 0;
+        r.right = destW;
+    }
+    return r;
+}
+
+void CVideoRenderer::AdjustBrightness(int delta) {
+    int b = (std::max)(-100, (std::min)(100, m_brightness.load() + delta));
+    m_brightness = b;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::AdjustContrast(float delta) {
+    float c = (std::max)(0.2f, (std::min)(2.5f, m_contrast.load() + delta));
+    m_contrast = c;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::AdjustSaturation(float delta) {
+    float s = (std::max)(0.0f, (std::min)(3.0f, m_saturation.load() + delta));
+    m_saturation = s;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::ResetColorAdjustments() {
+    m_brightness = 0;
+    m_contrast = 1.0f;
+    m_saturation = 1.0f;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::SetColorFilter(ColorFilterPreset filter) {
+    m_colorFilter = filter;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+const wchar_t* CVideoRenderer::GetColorFilterName(ColorFilterPreset filter) {
+    switch (filter) {
+    case FILTER_TEAL_ORANGE: return L"Teal & Orange (Cinematic)";
+    case FILTER_VINTAGE_WARM: return L"Vintage Warm";
+    case FILTER_TECHNICOLOR: return L"Technicolor 3-Strip";
+    case FILTER_FILM_NOIR: return L"Film Noir (B&W)";
+    default: return L"Normal (Default)";
+    }
+}
+
+const wchar_t* CVideoRenderer::CycleColorFilter() {
+    int next = ((int)m_colorFilter.load() + 1) % (int)FILTER_COUNT;
+    m_colorFilter = (ColorFilterPreset)next;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+    return GetColorFilterName((ColorFilterPreset)next);
+}
+
+void CVideoRenderer::SetPixelShader(PixelShaderEffect shader) {
+    m_pixelShader = shader;
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+const wchar_t* CVideoRenderer::GetPixelShaderName(PixelShaderEffect shader) {
+    switch (shader) {
+    case SHADER_SHARPEN: return L"PotPlayer 3x3 Sharpen";
+    case SHADER_DENOISE: return L"PotPlayer Spatial Denoise";
+    case SHADER_TEMPORAL_DENOISE: return L"PotPlayer Temporal Noise Reducer (Ctrl+M)";
+    case SHADER_3DNR: return L"PotPlayer 3D Noise Reduction (3DNR) (Ctrl+N)";
+    case SHADER_WARP_SHARP: return L"PotPlayer WarpSharp Edge Clarity";
+    case SHADER_DEBLOCK: return L"PotPlayer Adaptive Deblocking Filter";
+    case SHADER_NIGHT_VISION: return L"PotPlayer Night Vision";
+    case SHADER_INVERT: return L"PotPlayer Invert / Negative";
+    case SHADER_EMBOSS: return L"PotPlayer Emboss Relief";
+    case SHADER_REMAP_16_235: return L"KMPlayer Remap 16-235 (Full Range)";
+    case SHADER_CONTOUR: return L"KMPlayer Contour (Cartoon Outline)";
+    case SHADER_BRAVIA_ENGINE: return L"Sony Mobile BRAVIA Engine (Contrast & Triluminos)";
+    case SHADER_BRAVIA_ENGINE_2: return L"Sony Mobile BRAVIA Engine 2 (Adaptive Tone Curve & Clarity)";
+    case SHADER_X_REALITY: return L"Sony X-Reality (Super Resolution & Detail)";
+    default: return L"None (Disabled)";
+    }
+}
+
+const wchar_t* CVideoRenderer::CyclePixelShader() {
+    int next = ((int)m_pixelShader.load() + 1) % (int)SHADER_COUNT;
+    SetPixelShader((PixelShaderEffect)next);
+    return GetPixelShaderName((PixelShaderEffect)next);
+}
+
+void CVideoRenderer::ApplyPixelShader(uint8_t* pData, int width, int height) {
+    PixelShaderEffect shader = m_pixelShader.load();
+    if (shader == SHADER_NONE || width < 3 || height < 3) return;
+
+    size_t totalBytes = (size_t)width * height * 4;
+    if (m_shaderTempBuf.size() != totalBytes) {
+        m_shaderTempBuf.resize(totalBytes);
+    }
+    memcpy(m_shaderTempBuf.data(), pData, totalBytes);
+
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(m_shaderTempBuf.data());
+    uint32_t* dst = reinterpret_cast<uint32_t*>(pData);
+
+    if (shader == SHADER_INVERT) {
+        int total = width * height;
+        for (int i = 0; i < total; i++) {
+            uint32_t px = src[i];
+            uint8_t a = (px >> 24) & 0xFF;
+            uint8_t r = 255 - ((px >> 16) & 0xFF);
+            uint8_t g = 255 - ((px >> 8) & 0xFF);
+            uint8_t b = 255 - (px & 0xFF);
+            dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+
+    if (shader == SHADER_REMAP_16_235) {
+        int total = width * height;
+        for (int i = 0; i < total; i++) {
+            uint32_t px = src[i];
+            uint8_t a = (px >> 24) & 0xFF;
+            int r = (int)((((px >> 16) & 0xFF) - 16) * 255 / 219);
+            int g = (int)((((px >> 8) & 0xFF) - 16) * 255 / 219);
+            int b = (int)(((px & 0xFF) - 16) * 255 / 219);
+            r = (std::max)(0, (std::min)(255, r));
+            g = (std::max)(0, (std::min)(255, g));
+            b = (std::max)(0, (std::min)(255, b));
+            dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+
+    if (shader == SHADER_NIGHT_VISION) {
+        for (int y = 0; y < height; y++) {
+            int rowOffset = y * width;
+            float scanline = (y % 3 == 0) ? 0.82f : 1.0f;
+            for (int x = 0; x < width; x++) {
+                uint32_t px = src[rowOffset + x];
+                uint8_t a = (px >> 24) & 0xFF;
+                float r = (float)((px >> 16) & 0xFF);
+                float g = (float)((px >> 8) & 0xFF);
+                float b = (float)(px & 0xFF);
+                float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+
+                int ng = (std::min)(255, (int)((lum * 1.6f + 35.0f) * scanline));
+                int nr = (int)(lum * 0.15f);
+                int nb = (int)(lum * 0.15f);
+                dst[rowOffset + x] = (a << 24) | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+        return;
+    }
+
+    if (shader == SHADER_TEMPORAL_DENOISE) {
+        // PotPlayer Temporal Noise Reducer (Temporal frame averaging with motion threshold)
+        int totalPixels = width * height;
+        bool hasHistory = (m_prevFrameWidth == width && m_prevFrameHeight == height && m_prevFrameBuf.size() == totalBytes);
+        const uint32_t* pPrev = hasHistory ? reinterpret_cast<const uint32_t*>(m_prevFrameBuf.data()) : nullptr;
+
+        for (int i = 0; i < totalPixels; i++) {
+            uint32_t curPx = src[i];
+            if (!pPrev) {
+                dst[i] = curPx;
+                continue;
+            }
+            uint32_t prevPx = pPrev[i];
+
+            int cr = (curPx >> 16) & 0xFF, cg = (curPx >> 8) & 0xFF, cb = curPx & 0xFF;
+            int pr = (prevPx >> 16) & 0xFF, pg = (prevPx >> 8) & 0xFF, pb = prevPx & 0xFF;
+
+            int diff = (std::abs(cr - pr) + std::abs(cg - pg) + std::abs(cb - pb)) / 3;
+            if (diff < 32) {
+                // Static / slow-moving noisy area: temporal blend 65% current + 35% previous
+                int nr = (cr * 65 + pr * 35) / 100;
+                int ng = (cg * 65 + pg * 35) / 100;
+                int nb = (cb * 65 + pb * 35) / 100;
+                dst[i] = (curPx & 0xFF000000) | (nr << 16) | (ng << 8) | nb;
+            } else {
+                // High motion: preserve sharp edges without ghosting
+                dst[i] = curPx;
+            }
+        }
+
+        // Save current frame for next temporal iteration
+        if (m_prevFrameBuf.size() != totalBytes) m_prevFrameBuf.resize(totalBytes);
+        memcpy(m_prevFrameBuf.data(), pData, totalBytes);
+        m_prevFrameWidth = width;
+        m_prevFrameHeight = height;
+        return;
+    }
+
+    if (shader == SHADER_DEBLOCK) {
+        // PotPlayer Adaptive In-Loop Deblocking Filter:
+        // Smooths 8x8 block boundary compression artifacts across macroblock edges
+        memcpy(pData, m_shaderTempBuf.data(), totalBytes);
+        for (int y = 4; y < height - 4; y += 8) {
+            for (int x = 1; x < width - 1; x++) {
+                int idxA = (y - 1) * width + x;
+                int idxB = y * width + x;
+                uint32_t pxA = src[idxA], pxB = src[idxB];
+                int diff = std::abs((int)((pxA >> 8) & 0xFF) - (int)((pxB >> 8) & 0xFF));
+                if (diff > 2 && diff < 22) { // Macroblock boundary step artifact
+                    int rA = (pxA >> 16) & 0xFF, gA = (pxA >> 8) & 0xFF, bA = pxA & 0xFF;
+                    int rB = (pxB >> 16) & 0xFF, gB = (pxB >> 8) & 0xFF, bB = pxB & 0xFF;
+                    dst[idxA] = (pxA & 0xFF000000) | (((rA * 3 + rB) >> 2) << 16) | (((gA * 3 + gB) >> 2) << 8) | ((bA * 3 + bB) >> 2);
+                    dst[idxB] = (pxB & 0xFF000000) | (((rB * 3 + rA) >> 2) << 16) | (((gB * 3 + gA) >> 2) << 8) | ((bB * 3 + bA) >> 2);
+                }
+            }
+        }
+        for (int x = 4; x < width - 4; x += 8) {
+            for (int y = 1; y < height - 1; y++) {
+                int idxA = y * width + x - 1;
+                int idxB = y * width + x;
+                uint32_t pxA = src[idxA], pxB = src[idxB];
+                int diff = std::abs((int)((pxA >> 8) & 0xFF) - (int)((pxB >> 8) & 0xFF));
+                if (diff > 2 && diff < 22) {
+                    int rA = (pxA >> 16) & 0xFF, gA = (pxA >> 8) & 0xFF, bA = pxA & 0xFF;
+                    int rB = (pxB >> 16) & 0xFF, gB = (pxB >> 8) & 0xFF, bB = pxB & 0xFF;
+                    dst[idxA] = (pxA & 0xFF000000) | (((rA * 3 + rB) >> 2) << 16) | (((gA * 3 + gB) >> 2) << 8) | ((bA * 3 + bB) >> 2);
+                    dst[idxB] = (pxB & 0xFF000000) | (((rB * 3 + rA) >> 2) << 16) | (((gB * 3 + gA) >> 2) << 8) | ((bB * 3 + bA) >> 2);
+                }
+            }
+        }
+        return;
+    }
+
+    // 3x3 Convolution Kernels (Sharpen, Denoise, Emboss)
+    for (int y = 1; y < height - 1; y++) {
+        int rowPrev = (y - 1) * width;
+        int rowCurr = y * width;
+        int rowNext = (y + 1) * width;
+
+        for (int x = 1; x < width - 1; x++) {
+            uint32_t c00 = src[rowPrev + x - 1], c01 = src[rowPrev + x], c02 = src[rowPrev + x + 1];
+            uint32_t c10 = src[rowCurr + x - 1], c11 = src[rowCurr + x], c12 = src[rowCurr + x + 1];
+            uint32_t c20 = src[rowNext + x - 1], c21 = src[rowNext + x], c22 = src[rowNext + x + 1];
+
+            uint8_t a = (c11 >> 24) & 0xFF;
+
+            if (shader == SHADER_SHARPEN) {
+                // PotPlayer 3x3 Sharpen Kernel from Sharpen.txt:
+                // [-0.125, -0.125, -0.125]
+                // [-0.125,  2.000, -0.125]
+                // [-0.125, -0.125, -0.125]
+                #define EXTRACT_CH_F(c, s) (float)((c >> s) & 0xFF)
+                float rSum = EXTRACT_CH_F(c11, 16) * 2.0f - 0.125f * (
+                    EXTRACT_CH_F(c00, 16) + EXTRACT_CH_F(c01, 16) + EXTRACT_CH_F(c02, 16) +
+                    EXTRACT_CH_F(c10, 16)                          + EXTRACT_CH_F(c12, 16) +
+                    EXTRACT_CH_F(c20, 16) + EXTRACT_CH_F(c21, 16) + EXTRACT_CH_F(c22, 16));
+
+                float gSum = EXTRACT_CH_F(c11, 8) * 2.0f - 0.125f * (
+                    EXTRACT_CH_F(c00, 8) + EXTRACT_CH_F(c01, 8) + EXTRACT_CH_F(c02, 8) +
+                    EXTRACT_CH_F(c10, 8)                         + EXTRACT_CH_F(c12, 8) +
+                    EXTRACT_CH_F(c20, 8) + EXTRACT_CH_F(c21, 8) + EXTRACT_CH_F(c22, 8));
+
+                float bSum = EXTRACT_CH_F(c11, 0) * 2.0f - 0.125f * (
+                    EXTRACT_CH_F(c00, 0) + EXTRACT_CH_F(c01, 0) + EXTRACT_CH_F(c02, 0) +
+                    EXTRACT_CH_F(c10, 0)                         + EXTRACT_CH_F(c12, 0) +
+                    EXTRACT_CH_F(c20, 0) + EXTRACT_CH_F(c21, 0) + EXTRACT_CH_F(c22, 0));
+                #undef EXTRACT_CH_F
+
+                int r = (std::max)(0, (std::min)(255, (int)rSum));
+                int g = (std::max)(0, (std::min)(255, (int)gSum));
+                int b = (std::max)(0, (std::min)(255, (int)bSum));
+                dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            } else if (shader == SHADER_DENOISE) {
+                // PotPlayer 3x3 Spatial Denoise / Smoothing Kernel from Denoise.txt:
+                #define EXTRACT_CH_I(c, s) ((c >> s) & 0xFF)
+                int rSum = EXTRACT_CH_I(c00, 16) + EXTRACT_CH_I(c01, 16)*2 + EXTRACT_CH_I(c02, 16) +
+                           EXTRACT_CH_I(c10, 16)*2 + EXTRACT_CH_I(c11, 16)*4 + EXTRACT_CH_I(c12, 16)*2 +
+                           EXTRACT_CH_I(c20, 16) + EXTRACT_CH_I(c21, 16)*2 + EXTRACT_CH_I(c22, 16);
+
+                int gSum = EXTRACT_CH_I(c00, 8) + EXTRACT_CH_I(c01, 8)*2 + EXTRACT_CH_I(c02, 8) +
+                           EXTRACT_CH_I(c10, 8)*2 + EXTRACT_CH_I(c11, 8)*4 + EXTRACT_CH_I(c12, 8)*2 +
+                           EXTRACT_CH_I(c20, 8) + EXTRACT_CH_I(c21, 8)*2 + EXTRACT_CH_I(c22, 8);
+
+                int bSum = EXTRACT_CH_I(c00, 0) + EXTRACT_CH_I(c01, 0)*2 + EXTRACT_CH_I(c02, 0) +
+                           EXTRACT_CH_I(c10, 0)*2 + EXTRACT_CH_I(c11, 0)*4 + EXTRACT_CH_I(c12, 0)*2 +
+                           EXTRACT_CH_I(c20, 0) + EXTRACT_CH_I(c21, 0)*2 + EXTRACT_CH_I(c22, 0);
+                #undef EXTRACT_CH_I
+
+                dst[rowCurr + x] = (a << 24) | ((rSum >> 4) << 16) | ((gSum >> 4) << 8) | (bSum >> 4);
+            } else if (shader == SHADER_3DNR) {
+                // PotPlayer 3D Noise Reduction (3DNR):
+                // Spatial bilateral Gaussian low-pass + Temporal recursive integration
+                #define EXTRACT_CH_I(c, s) ((c >> s) & 0xFF)
+                int rSpatial = (EXTRACT_CH_I(c00, 16) + EXTRACT_CH_I(c01, 16)*2 + EXTRACT_CH_I(c02, 16) +
+                                EXTRACT_CH_I(c10, 16)*2 + EXTRACT_CH_I(c11, 16)*4 + EXTRACT_CH_I(c12, 16)*2 +
+                                EXTRACT_CH_I(c20, 16) + EXTRACT_CH_I(c21, 16)*2 + EXTRACT_CH_I(c22, 16)) >> 4;
+                int gSpatial = (EXTRACT_CH_I(c00, 8)  + EXTRACT_CH_I(c01, 8)*2  + EXTRACT_CH_I(c02, 8)  +
+                                EXTRACT_CH_I(c10, 8)*2  + EXTRACT_CH_I(c11, 8)*4  + EXTRACT_CH_I(c12, 8)*2  +
+                                EXTRACT_CH_I(c20, 8)  + EXTRACT_CH_I(c21, 8)*2  + EXTRACT_CH_I(c22, 8)) >> 4;
+                int bSpatial = (EXTRACT_CH_I(c00, 0)  + EXTRACT_CH_I(c01, 0)*2  + EXTRACT_CH_I(c02, 0)  +
+                                EXTRACT_CH_I(c10, 0)*2  + EXTRACT_CH_I(c11, 0)*4  + EXTRACT_CH_I(c12, 0)*2  +
+                                EXTRACT_CH_I(c20, 0)  + EXTRACT_CH_I(c21, 0)*2  + EXTRACT_CH_I(c22, 0)) >> 4;
+                #undef EXTRACT_CH_I
+
+                int currIdx = rowCurr + x;
+                bool hasHistory = (m_prevFrameWidth == width && m_prevFrameHeight == height && m_prevFrameBuf.size() == totalBytes);
+                if (hasHistory) {
+                    const uint32_t* pPrev = reinterpret_cast<const uint32_t*>(m_prevFrameBuf.data());
+                    uint32_t pPx = pPrev[currIdx];
+                    int pr = (pPx >> 16) & 0xFF, pg = (pPx >> 8) & 0xFF, pb = pPx & 0xFF;
+                    int diff = (std::abs(rSpatial - pr) + std::abs(gSpatial - pg) + std::abs(bSpatial - pb)) / 3;
+                    if (diff < 40) {
+                        rSpatial = (rSpatial * 60 + pr * 40) / 100;
+                        gSpatial = (gSpatial * 60 + pg * 40) / 100;
+                        bSpatial = (bSpatial * 60 + pb * 40) / 100;
+                    }
+                }
+                dst[currIdx] = (a << 24) | (rSpatial << 16) | (gSpatial << 8) | bSpatial;
+            } else if (shader == SHADER_WARP_SHARP) {
+                // PotPlayer WarpSharp Edge Clarity:
+                // Gradient-adaptive sharpening that enhances line clarity without adding noise to flat areas
+                #define EXTRACT_CH_D(c, s) ((int)((c >> s) & 0xFF))
+                int gxR = (EXTRACT_CH_D(c02, 16) + 2*EXTRACT_CH_D(c12, 16) + EXTRACT_CH_D(c22, 16)) -
+                          (EXTRACT_CH_D(c00, 16) + 2*EXTRACT_CH_D(c10, 16) + EXTRACT_CH_D(c20, 16));
+                int gyR = (EXTRACT_CH_D(c20, 16) + 2*EXTRACT_CH_D(c21, 16) + EXTRACT_CH_D(c22, 16)) -
+                          (EXTRACT_CH_D(c00, 16) + 2*EXTRACT_CH_D(c01, 16) + EXTRACT_CH_D(c02, 16));
+                int grad = (std::abs(gxR) + std::abs(gyR)) >> 2;
+
+                int r11 = EXTRACT_CH_D(c11, 16), g11 = EXTRACT_CH_D(c11, 8), b11 = EXTRACT_CH_D(c11, 0);
+                if (grad > 8 && grad < 90) { // Enhance true contours, skip flat noise
+                    int lapR = 4*r11 - EXTRACT_CH_D(c01, 16) - EXTRACT_CH_D(c10, 16) - EXTRACT_CH_D(c12, 16) - EXTRACT_CH_D(c21, 16);
+                    int lapG = 4*g11 - EXTRACT_CH_D(c01, 8)  - EXTRACT_CH_D(c10, 8)  - EXTRACT_CH_D(c12, 8)  - EXTRACT_CH_D(c21, 8);
+                    int lapB = 4*b11 - EXTRACT_CH_D(c01, 0)  - EXTRACT_CH_D(c10, 0)  - EXTRACT_CH_D(c12, 0)  - EXTRACT_CH_D(c21, 0);
+                    int r = (std::max)(0, (std::min)(255, r11 + (lapR * 35) / 100));
+                    int g = (std::max)(0, (std::min)(255, g11 + (lapG * 35) / 100));
+                    int b = (std::max)(0, (std::min)(255, b11 + (lapB * 35) / 100));
+                    dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                } else {
+                    dst[rowCurr + x] = c11;
+                }
+                #undef EXTRACT_CH_D
+            } else if (shader == SHADER_EMBOSS) {
+                // PotPlayer Emboss Relief Kernel from Emboss.txt:
+                #define EXTRACT_CH_D(c, s) ((int)((c >> s) & 0xFF))
+                int rDiff = (EXTRACT_CH_D(c00, 16)*2 + EXTRACT_CH_D(c01, 16) + EXTRACT_CH_D(c10, 16)) -
+                            (EXTRACT_CH_D(c22, 16)*2 + EXTRACT_CH_D(c21, 16) + EXTRACT_CH_D(c12, 16)) + 128;
+                int gDiff = (EXTRACT_CH_D(c00, 8)*2 + EXTRACT_CH_D(c01, 8) + EXTRACT_CH_D(c10, 8)) -
+                            (EXTRACT_CH_D(c22, 8)*2 + EXTRACT_CH_D(c21, 8) + EXTRACT_CH_D(c12, 8)) + 128;
+                int bDiff = (EXTRACT_CH_D(c00, 0)*2 + EXTRACT_CH_D(c01, 0) + EXTRACT_CH_D(c10, 0)) -
+                            (EXTRACT_CH_D(c22, 0)*2 + EXTRACT_CH_D(c21, 0) + EXTRACT_CH_D(c12, 0)) + 128;
+                #undef EXTRACT_CH_D
+
+                int r = (std::max)(0, (std::min)(255, rDiff));
+                int g = (std::max)(0, (std::min)(255, gDiff));
+                int b = (std::max)(0, (std::min)(255, bDiff));
+                dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            } else if (shader == SHADER_CONTOUR) {
+                // KMPlayer Contour / Cartoon Outline Kernel (Laplacian differential)
+                #define EXTRACT_CH_D(c, s) ((int)((c >> s) & 0xFF))
+                int rDiff = std::abs(4 * EXTRACT_CH_D(c11, 16) - EXTRACT_CH_D(c01, 16) - EXTRACT_CH_D(c10, 16) - EXTRACT_CH_D(c12, 16) - EXTRACT_CH_D(c21, 16));
+                int gDiff = std::abs(4 * EXTRACT_CH_D(c11, 8)  - EXTRACT_CH_D(c01, 8)  - EXTRACT_CH_D(c10, 8)  - EXTRACT_CH_D(c12, 8)  - EXTRACT_CH_D(c21, 8));
+                int bDiff = std::abs(4 * EXTRACT_CH_D(c11, 0)  - EXTRACT_CH_D(c01, 0)  - EXTRACT_CH_D(c10, 0)  - EXTRACT_CH_D(c12, 0)  - EXTRACT_CH_D(c21, 0));
+                #undef EXTRACT_CH_D
+                int edge = (rDiff + gDiff + bDiff) / 3;
+                if (edge > 28) {
+                    dst[rowCurr + x] = (a << 24) | 0x000000; // Deep ink outline
+                } else {
+                    dst[rowCurr + x] = (a << 24) | (c11 & 0x00FFFFFF); // Cel fill
+                }
+            } else if (shader == SHADER_BRAVIA_ENGINE) {
+                // SONY MOBILE BRAVIA ENGINE 1:
+                // 1. Dynamic S-Curve Contrast + 2. Live Colour Saturation + 3. Unsharp Masking
+                #define EXTRACT_CH_F(c, s) (float)((c >> s) & 0xFF)
+                float r11 = EXTRACT_CH_F(c11, 16), g11 = EXTRACT_CH_F(c11, 8), b11 = EXTRACT_CH_F(c11, 0);
+
+                // High-pass edge detail
+                float rNeighbors = (EXTRACT_CH_F(c00, 16) + EXTRACT_CH_F(c01, 16) + EXTRACT_CH_F(c02, 16) +
+                                    EXTRACT_CH_F(c10, 16)                          + EXTRACT_CH_F(c12, 16) +
+                                    EXTRACT_CH_F(c20, 16) + EXTRACT_CH_F(c21, 16) + EXTRACT_CH_F(c22, 16));
+                float gNeighbors = (EXTRACT_CH_F(c00, 8)  + EXTRACT_CH_F(c01, 8)  + EXTRACT_CH_F(c02, 8)  +
+                                    EXTRACT_CH_F(c10, 8)                           + EXTRACT_CH_F(c12, 8)  +
+                                    EXTRACT_CH_F(c20, 8)  + EXTRACT_CH_F(c21, 8)  + EXTRACT_CH_F(c22, 8));
+                float bNeighbors = (EXTRACT_CH_F(c00, 0)  + EXTRACT_CH_F(c01, 0)  + EXTRACT_CH_F(c02, 0)  +
+                                    EXTRACT_CH_F(c10, 0)                           + EXTRACT_CH_F(c12, 0)  +
+                                    EXTRACT_CH_F(c20, 0)  + EXTRACT_CH_F(c21, 0)  + EXTRACT_CH_F(c22, 0));
+
+                float rSharp = r11 * 1.35f - 0.04375f * rNeighbors;
+                float gSharp = g11 * 1.35f - 0.04375f * gNeighbors;
+                float bSharp = b11 * 1.35f - 0.04375f * bNeighbors;
+
+                // Dynamic S-Curve Luminance Mapping
+                float Y = 0.299f * rSharp + 0.587f * gSharp + 0.114f * bSharp;
+                float Ynorm = (std::max)(0.0f, (std::min)(1.0f, Y / 255.0f));
+                float Ycurved = Ynorm * Ynorm * (3.0f - 2.0f * Ynorm); // S-curve smoothstep
+                float cScale = (Ynorm > 0.001f) ? (Ycurved / Ynorm) : 1.0f;
+
+                float rTone = rSharp * cScale;
+                float gTone = gSharp * cScale;
+                float bTone = bSharp * cScale;
+                float Yt = 0.299f * rTone + 0.587f * gTone + 0.114f * bTone;
+
+                // Live Colour Creation / Saturation (boost greens and blues, protect skin tones)
+                bool isSkinTone = (r11 > g11 && g11 > b11 && (r11 - b11) < 85.0f && Y > 45.0f && Y < 215.0f);
+                float satBoost = isSkinTone ? 1.05f : 1.22f;
+
+                float rFinal = (rTone - Yt) * satBoost + Yt;
+                float gFinal = (gTone - Yt) * (isSkinTone ? 1.05f : 1.25f) + Yt;
+                float bFinal = (bTone - Yt) * (isSkinTone ? 1.05f : 1.26f) + Yt;
+
+                int r = (std::max)(0, (std::min)(255, (int)(rFinal + 0.5f)));
+                int g = (std::max)(0, (std::min)(255, (int)(gFinal + 0.5f)));
+                int b = (std::max)(0, (std::min)(255, (int)(bFinal + 0.5f)));
+                dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                #undef EXTRACT_CH_F
+            } else if (shader == SHADER_BRAVIA_ENGINE_2) {
+                // SONY MOBILE BRAVIA ENGINE 2 (IQI2 Engine from Xperia Album):
+                // Adaptive 256-level Tone Curve + Triluminos Vivid Gamut + Noise Filtered Edge Sharpening
+                #define EXTRACT_CH_F(c, s) (float)((c >> s) & 0xFF)
+                float r11 = EXTRACT_CH_F(c11, 16), g11 = EXTRACT_CH_F(c11, 8), b11 = EXTRACT_CH_F(c11, 0);
+
+                // Local contrast & texture variance check
+                float rLap = std::abs(4.0f * r11 - EXTRACT_CH_F(c01, 16) - EXTRACT_CH_F(c10, 16) - EXTRACT_CH_F(c12, 16) - EXTRACT_CH_F(c21, 16));
+                float gLap = std::abs(4.0f * g11 - EXTRACT_CH_F(c01, 8)  - EXTRACT_CH_F(c10, 8)  - EXTRACT_CH_F(c12, 8)  - EXTRACT_CH_F(c21, 8));
+                float bLap = std::abs(4.0f * b11 - EXTRACT_CH_F(c01, 0)  - EXTRACT_CH_F(c10, 0)  - EXTRACT_CH_F(c12, 0)  - EXTRACT_CH_F(c21, 0));
+                float edgeMag = (rLap + gLap + bLap) / 3.0f;
+
+                float rSharp, gSharp, bSharp;
+                if (edgeMag > 8.0f) {
+                    // True edge / texture detail: enhance sharpness
+                    rSharp = r11 * 1.48f - 0.06f * (EXTRACT_CH_F(c01, 16) + EXTRACT_CH_F(c10, 16) + EXTRACT_CH_F(c12, 16) + EXTRACT_CH_F(c21, 16));
+                    gSharp = g11 * 1.48f - 0.06f * (EXTRACT_CH_F(c01, 8)  + EXTRACT_CH_F(c10, 8)  + EXTRACT_CH_F(c12, 8)  + EXTRACT_CH_F(c21, 8));
+                    bSharp = b11 * 1.48f - 0.06f * (EXTRACT_CH_F(c01, 0)  + EXTRACT_CH_F(c10, 0)  + EXTRACT_CH_F(c12, 0)  + EXTRACT_CH_F(c21, 0));
+                } else {
+                    // Flat gradient surface: gentle noise reduction to eliminate compression blocking
+                    rSharp = (r11 * 2.0f + EXTRACT_CH_F(c01, 16) + EXTRACT_CH_F(c10, 16) + EXTRACT_CH_F(c12, 16) + EXTRACT_CH_F(c21, 16)) / 6.0f;
+                    gSharp = (g11 * 2.0f + EXTRACT_CH_F(c01, 8)  + EXTRACT_CH_F(c10, 8)  + EXTRACT_CH_F(c12, 8)  + EXTRACT_CH_F(c21, 8)) / 6.0f;
+                    bSharp = (b11 * 2.0f + EXTRACT_CH_F(c01, 0)  + EXTRACT_CH_F(c10, 0)  + EXTRACT_CH_F(c12, 0)  + EXTRACT_CH_F(c21, 0)) / 6.0f;
+                }
+
+                // Dynamic Black Level Expansion + High-Key Tone Preservation (BRAVIA 2 S-Curve)
+                float Y = 0.299f * rSharp + 0.587f * gSharp + 0.114f * bSharp;
+                float Ynorm = (std::max)(0.0f, (std::min)(1.0f, Y / 255.0f));
+                float Ycurved;
+                if (Ynorm < 0.25f) {
+                    Ycurved = Ynorm * Ynorm * 2.0f; // Deep rich blacks
+                } else if (Ynorm > 0.75f) {
+                    float inv = 1.0f - Ynorm;
+                    Ycurved = 1.0f - (inv * inv * 2.0f); // High-key contrast
+                } else {
+                    Ycurved = Ynorm * Ynorm * (3.15f - 2.15f * Ynorm);
+                }
+                float cScale = (Ynorm > 0.001f) ? (Ycurved / Ynorm) : 1.0f;
+
+                float rTone = rSharp * cScale;
+                float gTone = gSharp * cScale;
+                float bTone = bSharp * cScale;
+                float Yt = 0.299f * rTone + 0.587f * gTone + 0.114f * bTone;
+
+                // Sony Triluminos Color Engine (Selective Memory Color Enhancement)
+                bool isSkinTone = (r11 > g11 && g11 > b11 && (r11 - b11) < 80.0f && Y > 50.0f && Y < 220.0f);
+                bool isFoliage = (g11 > r11 && g11 > b11);
+                bool isSkyBlue = (b11 > r11 && (b11 - r11) > 20.0f);
+
+                float rBoost = isSkinTone ? 1.03f : (isSkyBlue ? 1.15f : 1.25f);
+                float gBoost = isSkinTone ? 1.03f : (isFoliage ? 1.34f : 1.25f);
+                float bBoost = isSkinTone ? 1.03f : (isSkyBlue ? 1.35f : 1.25f);
+
+                float rFinal = (rTone - Yt) * rBoost + Yt;
+                float gFinal = (gTone - Yt) * gBoost + Yt;
+                float bFinal = (bTone - Yt) * bBoost + Yt;
+
+                int r = (std::max)(0, (std::min)(255, (int)(rFinal + 0.5f)));
+                int g = (std::max)(0, (std::min)(255, (int)(gFinal + 0.5f)));
+                int b = (std::max)(0, (std::min)(255, (int)(bFinal + 0.5f)));
+                dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                #undef EXTRACT_CH_F
+            } else if (shader == SHADER_X_REALITY) {
+                // SONY X-REALITY FOR MOBILE:
+                // Super Resolution Texture Synthesis + Multi-Band Detail Reconstruction + Anti-Ringing
+                #define EXTRACT_CH_F(c, s) (float)((c >> s) & 0xFF)
+                float r11 = EXTRACT_CH_F(c11, 16), g11 = EXTRACT_CH_F(c11, 8), b11 = EXTRACT_CH_F(c11, 0);
+
+                // Laplacian 2nd order high-pass filter for micro-texture detail
+                float rLap = 4.0f * r11 - EXTRACT_CH_F(c01, 16) - EXTRACT_CH_F(c10, 16) - EXTRACT_CH_F(c12, 16) - EXTRACT_CH_F(c21, 16);
+                float gLap = 4.0f * g11 - EXTRACT_CH_F(c01, 8)  - EXTRACT_CH_F(c10, 8)  - EXTRACT_CH_F(c12, 8)  - EXTRACT_CH_F(c21, 8);
+                float bLap = 4.0f * b11 - EXTRACT_CH_F(c01, 0)  - EXTRACT_CH_F(c10, 0)  - EXTRACT_CH_F(c12, 0)  - EXTRACT_CH_F(c21, 0);
+
+                // Anti-ringing clamp: don't let sharpened micro-detail exceed local min/max
+                float rMin = (std::min)({ EXTRACT_CH_F(c01, 16), EXTRACT_CH_F(c10, 16), EXTRACT_CH_F(c12, 16), EXTRACT_CH_F(c21, 16) });
+                float rMax = (std::max)({ EXTRACT_CH_F(c01, 16), EXTRACT_CH_F(c10, 16), EXTRACT_CH_F(c12, 16), EXTRACT_CH_F(c21, 16) });
+                float gMin = (std::min)({ EXTRACT_CH_F(c01, 8),  EXTRACT_CH_F(c10, 8),  EXTRACT_CH_F(c12, 8),  EXTRACT_CH_F(c21, 8) });
+                float gMax = (std::max)({ EXTRACT_CH_F(c01, 8),  EXTRACT_CH_F(c10, 8),  EXTRACT_CH_F(c12, 8),  EXTRACT_CH_F(c21, 8) });
+                float bMin = (std::min)({ EXTRACT_CH_F(c01, 0),  EXTRACT_CH_F(c10, 0),  EXTRACT_CH_F(c12, 0),  EXTRACT_CH_F(c21, 0) });
+                float bMax = (std::max)({ EXTRACT_CH_F(c01, 0),  EXTRACT_CH_F(c10, 0),  EXTRACT_CH_F(c12, 0),  EXTRACT_CH_F(c21, 0) });
+
+                float rDetail = (std::max)(rMin - 8.0f, (std::min)(rMax + 8.0f, r11 + rLap * 0.42f));
+                float gDetail = (std::max)(gMin - 8.0f, (std::min)(gMax + 8.0f, g11 + gLap * 0.42f));
+                float bDetail = (std::max)(bMin - 8.0f, (std::min)(bMax + 8.0f, b11 + bLap * 0.42f));
+
+                // Super Resolution Contrast Curve
+                float Y = 0.299f * rDetail + 0.587f * gDetail + 0.114f * bDetail;
+                float Ynorm = (std::max)(0.0f, (std::min)(1.0f, Y / 255.0f));
+                float Ycurved = Ynorm * Ynorm * (3.12f - 2.12f * Ynorm);
+                float cScale = (Ynorm > 0.001f) ? (Ycurved / Ynorm) : 1.0f;
+
+                float rTone = rDetail * cScale;
+                float gTone = gDetail * cScale;
+                float bTone = bDetail * cScale;
+                float Yt = 0.299f * rTone + 0.587f * gTone + 0.114f * bTone;
+
+                // Triluminos Memory Color Creation
+                bool isSkinTone = (r11 > g11 && g11 > b11 && (r11 - b11) < 80.0f && Y > 50.0f && Y < 220.0f);
+                float sat = isSkinTone ? 1.04f : 1.28f;
+
+                float rFinal = (rTone - Yt) * sat + Yt;
+                float gFinal = (gTone - Yt) * sat + Yt;
+                float bFinal = (bTone - Yt) * sat + Yt;
+
+                int r = (std::max)(0, (std::min)(255, (int)(rFinal + 0.5f)));
+                int g = (std::max)(0, (std::min)(255, (int)(gFinal + 0.5f)));
+                int b = (std::max)(0, (std::min)(255, (int)(bFinal + 0.5f)));
+                dst[rowCurr + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                #undef EXTRACT_CH_F
+            }
+        }
+    }
+
+    if (shader == SHADER_3DNR) {
+        if (m_prevFrameBuf.size() != totalBytes) m_prevFrameBuf.resize(totalBytes);
+        memcpy(m_prevFrameBuf.data(), pData, totalBytes);
+        m_prevFrameWidth = width;
+        m_prevFrameHeight = height;
+    }
+}
+
+const wchar_t* CVideoRenderer::GetDeinterlaceModeName(DeinterlaceMode mode) {
+    switch (mode) {
+    case DEINTERLACE_BLEND:  return L"KMPlayer Field Blend";
+    case DEINTERLACE_BOB:    return L"KMPlayer Bob (Line Doubler)";
+    case DEINTERLACE_LINEAR: return L"KMPlayer Linear Adaptive";
+    default: return L"Off (Progressive)";
+    }
+}
+
+const wchar_t* CVideoRenderer::CycleDeinterlaceMode() {
+    int next = ((int)m_deinterlaceMode.load() + 1) % (int)DEINTERLACE_COUNT;
+    SetDeinterlaceMode((DeinterlaceMode)next);
+    return GetDeinterlaceModeName((DeinterlaceMode)next);
+}
+
+void CVideoRenderer::AdjustZoom(float delta) {
+    float cur = m_zoomFactor.load() + delta;
+    m_zoomFactor = (std::max)(0.5f, (std::min)(3.0f, cur));
+}
+
+void CVideoRenderer::AdjustPan(int deltaX, int deltaY) {
+    m_panOffsetX += deltaX;
+    m_panOffsetY += deltaY;
+}
+
+void CVideoRenderer::ResetPanAndScan() {
+    m_zoomFactor = 1.0f;
+    m_panOffsetX = 0;
+    m_panOffsetY = 0;
+}
+
+void CVideoRenderer::ApplyDeinterlacing(uint8_t* pData, int width, int height) {
+    DeinterlaceMode mode = m_deinterlaceMode.load();
+    if (mode == DEINTERLACE_OFF || width <= 0 || height <= 2) return;
+
+    uint32_t* pPixels = reinterpret_cast<uint32_t*>(pData);
+
+    if (mode == DEINTERLACE_BLEND) {
+        // KMPlayer Field Blending:
+        // Averages even and odd scanlines to cancel horizontal comb artifacts
+        for (int y = 0; y < height - 1; y += 2) {
+            int rowEven = y * width;
+            int rowOdd  = (y + 1) * width;
+            for (int x = 0; x < width; x++) {
+                uint32_t pxE = pPixels[rowEven + x];
+                uint32_t pxO = pPixels[rowOdd + x];
+
+                int r = (((pxE >> 16) & 0xFF) + ((pxO >> 16) & 0xFF)) >> 1;
+                int g = (((pxE >> 8)  & 0xFF) + ((pxO >> 8)  & 0xFF)) >> 1;
+                int b = ((pxE & 0xFF)         + (pxO & 0xFF))         >> 1;
+                uint32_t blended = (pxE & 0xFF000000) | (r << 16) | (g << 8) | b;
+                pPixels[rowEven + x] = blended;
+                pPixels[rowOdd + x]  = blended;
+            }
+        }
+    } else if (mode == DEINTERLACE_BOB) {
+        // KMPlayer Bob (Line Doubling):
+        // Reconstructs odd fields by interpolating adjacent even scanlines
+        for (int y = 1; y < height - 1; y += 2) {
+            int rowPrev = (y - 1) * width;
+            int rowCurr = y * width;
+            int rowNext = (y + 1) * width;
+            for (int x = 0; x < width; x++) {
+                uint32_t pPrev = pPixels[rowPrev + x];
+                uint32_t pNext = pPixels[rowNext + x];
+
+                int r = (((pPrev >> 16) & 0xFF) + ((pNext >> 16) & 0xFF)) >> 1;
+                int g = (((pPrev >> 8)  & 0xFF) + ((pNext >> 8)  & 0xFF)) >> 1;
+                int b = ((pPrev & 0xFF)         + (pNext & 0xFF))         >> 1;
+                pPixels[rowCurr + x] = (pPrev & 0xFF000000) | (r << 16) | (g << 8) | b;
+            }
+        }
+    } else if (mode == DEINTERLACE_LINEAR) {
+        // KMPlayer Directional Motion-Adaptive Edge Interpolation
+        for (int y = 1; y < height - 1; y += 2) {
+            int rowPrev = (y - 1) * width;
+            int rowCurr = y * width;
+            int rowNext = (y + 1) * width;
+            for (int x = 1; x < width - 1; x++) {
+                // Check vertical vs diagonal gradients to track slanted edge motion
+                int dVert = std::abs((int)((pPixels[rowPrev + x] >> 8) & 0xFF) - (int)((pPixels[rowNext + x] >> 8) & 0xFF));
+                int dLeft = std::abs((int)((pPixels[rowPrev + x - 1] >> 8) & 0xFF) - (int)((pPixels[rowNext + x + 1] >> 8) & 0xFF));
+                int dRight = std::abs((int)((pPixels[rowPrev + x + 1] >> 8) & 0xFF) - (int)((pPixels[rowNext + x - 1] >> 8) & 0xFF));
+
+                uint32_t pA, pB;
+                if (dLeft < dVert && dLeft < dRight) {
+                    pA = pPixels[rowPrev + x - 1]; pB = pPixels[rowNext + x + 1];
+                } else if (dRight < dVert && dRight < dLeft) {
+                    pA = pPixels[rowPrev + x + 1]; pB = pPixels[rowNext + x - 1];
+                } else {
+                    pA = pPixels[rowPrev + x]; pB = pPixels[rowNext + x];
+                }
+
+                int r = (((pA >> 16) & 0xFF) + ((pB >> 16) & 0xFF)) >> 1;
+                int g = (((pA >> 8)  & 0xFF) + ((pB >> 8)  & 0xFF)) >> 1;
+                int b = ((pA & 0xFF)         + (pB & 0xFF))         >> 1;
+                pPixels[rowCurr + x] = (pA & 0xFF000000) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+void CVideoRenderer::ApplyColorAdjustments(uint8_t* pData, int width, int height) {
+    int b = m_brightness.load();
+    float c = m_contrast.load();
+    float s = m_saturation.load();
+    ColorFilterPreset filter = m_colorFilter.load();
+
+    // Skip if all at defaults and no filter
+    if (b == 0 && c == 1.0f && s == 1.0f && filter == FILTER_NORMAL) return;
+
+    int totalPixels = width * height;
+    uint32_t* pPixel = reinterpret_cast<uint32_t*>(pData);
+
+    for (int i = 0; i < totalPixels; ++i) {
+        uint32_t bgra = pPixel[i];
+        int blue  = (bgra) & 0xFF;
+        int green = (bgra >> 8) & 0xFF;
+        int red   = (bgra >> 16) & 0xFF;
+        uint32_t alpha = (bgra >> 24) & 0xFF;
+
+        // Apply contrast & brightness
+        if (c != 1.0f || b != 0) {
+            red   = (int)((red - 128) * c + 128 + b);
+            green = (int)((green - 128) * c + 128 + b);
+            blue  = (int)((blue - 128) * c + 128 + b);
+        }
+
+        // Apply saturation
+        if (s != 1.0f) {
+            int gray = (red * 38 + green * 75 + blue * 15) >> 7; // Fast approx: 0.299R + 0.587G + 0.114B
+            red   = (int)(gray + (red - gray) * s);
+            green = (int)(gray + (green - gray) * s);
+            blue  = (int)(gray + (blue - gray) * s);
+        }
+
+        // Apply Cinematic Color Filter Presets
+        switch (filter) {
+        case FILTER_TEAL_ORANGE: {
+            int lum = (red * 54 + green * 183 + blue * 19) >> 8;
+            if (lum < 128) { // Teal shadows
+                int diff = 128 - lum;
+                blue  = (std::min)(255, blue + diff / 4);
+                green = (std::min)(255, green + diff / 8);
+                red   = (std::max)(0, red - diff / 6);
+            } else { // Orange highlights
+                int diff = lum - 128;
+                red   = (std::min)(255, red + diff / 3);
+                green = (std::min)(255, green + diff / 8);
+                blue  = (std::max)(0, blue - diff / 4);
+            }
+            break;
+        }
+        case FILTER_VINTAGE_WARM: {
+            int r = (int)(red * 0.393f + green * 0.769f + blue * 0.189f);
+            int g = (int)(red * 0.349f + green * 0.686f + blue * 0.168f);
+            int bl = (int)(red * 0.272f + green * 0.534f + blue * 0.131f);
+            red   = (red + r) / 2;
+            green = (green + g) / 2;
+            blue  = (blue + bl) / 2;
+            break;
+        }
+        case FILTER_TECHNICOLOR: {
+            red   = (std::min)(255, (int)(red * 1.25f - 10));
+            green = (std::min)(255, (int)(green * 1.15f - 5));
+            blue  = (std::max)(0, (int)(blue * 0.90f));
+            break;
+        }
+        case FILTER_FILM_NOIR: {
+            int gray = (red * 77 + green * 150 + blue * 29) >> 8;
+            // High-contrast S-curve
+            if (gray < 128) gray = (gray * gray) / 128;
+            else gray = 255 - ((255 - gray) * (255 - gray)) / 128;
+            red = green = blue = (std::max)(0, (std::min)(255, gray));
+            break;
+        }
+        default:
+            break;
+        }
+
+        // Clamp
+        red   = (std::max)(0, (std::min)(255, red));
+        green = (std::max)(0, (std::min)(255, green));
+        blue  = (std::max)(0, (std::min)(255, blue));
+
+        pPixel[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+    }
+}
+
+void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
+    if (!frame) return;
+
+    int srcW = frame->width;
+    int srcH = frame->height;
+    if (srcW <= 0 || srcH <= 0) return;
+
+    {
+        std::lock_guard<std::mutex> lock(m_renderLock);
+
+        if (m_videoWidth != srcW || m_videoHeight != srcH) {
+            m_videoWidth = srcW;
+            m_videoHeight = srcH;
+            m_bmi.bmiHeader.biWidth = srcW;
+            m_bmi.bmiHeader.biHeight = -srcH;
+        }
+
+        if (!swsCtx) {
+            AVPixelFormat srcFormat = (AVPixelFormat)frame->format;
+            swsCtx = sws_getContext(
+                srcW, srcH, srcFormat,
+                srcW, srcH, AV_PIX_FMT_BGRA,
+                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        }
+
+        if (!swsCtx) return;
+
+        int linesize = srcW * 4;
+        int bufSize = linesize * srcH;
+        if ((int)m_frameData.size() != bufSize) {
+            m_frameData.resize(bufSize);
+        }
+
+        uint8_t* dstData[4] = { m_frameData.data(), nullptr, nullptr, nullptr };
+        int dstLinesize[4] = { linesize, 0, 0, 0 };
+
+        sws_scale(swsCtx, frame->data, frame->linesize, 0, srcH, dstData, dstLinesize);
+        ApplyDeinterlacing(m_frameData.data(), srcW, srcH);
+        ApplyColorAdjustments(m_frameData.data(), srcW, srcH);
+        ApplyPixelShader(m_frameData.data(), srcW, srcH);
+    }
+
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int dstW) {
+    if (dstW <= 0 || dstX < 0 || dstX + dstW > destWidth) { dstX = 0; dstW = destWidth; }
+    std::lock_guard<std::mutex> lock(m_renderLock);
+
+    if (m_frameData.empty() || m_videoWidth <= 0 || m_videoHeight <= 0) {
+        RECT rc = { dstX, 0, dstX + dstW, destHeight };
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        return;
+    }
+
+    RECT viewRect = CalculateLetterboxRect(dstW, destHeight, m_videoWidth, m_videoHeight);
+    viewRect.left  += dstX;
+    viewRect.right += dstX;
+
+    if (viewRect.left > dstX) {
+        RECT rLeft = { dstX, 0, viewRect.left, destHeight };
+        RECT rRight = { viewRect.right, 0, dstX + dstW, destHeight };
+        FillRect(hdc, &rLeft, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        FillRect(hdc, &rRight, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    }
+    if (viewRect.top > 0) {
+        RECT rTop = { dstX, 0, dstX + dstW, viewRect.top };
+        RECT rBottom = { dstX, viewRect.bottom, dstX + dstW, destHeight };
+        FillRect(hdc, &rTop, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        FillRect(hdc, &rBottom, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    }
+
+    int effW = m_videoWidth;
+    int effH = m_videoHeight;
+    int rot = m_rotationDegrees.load();
+    bool flipH = m_flipHorizontal.load();
+    if (rot == 90 || rot == 270) {
+        std::swap(effW, effH);
+    }
+
+    const uint8_t* pSrc = m_frameData.data();
+    BITMAPINFO bmi = m_bmi;
+    bmi.bmiHeader.biWidth = effW;
+    bmi.bmiHeader.biHeight = -effH;
+
+    if (rot != 0) {
+        m_transformedFrameData.resize(effW * effH * 4);
+        const uint32_t* src32 = (const uint32_t*)m_frameData.data();
+        uint32_t* dst32 = (uint32_t*)m_transformedFrameData.data();
+        int W = m_videoWidth;
+        int H = m_videoHeight;
+
+        if (rot == 90) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    dst32[x * H + (H - 1 - y)] = src32[y * W + x];
+                }
+            }
+        } else if (rot == 180) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    dst32[(H - 1 - y) * W + (W - 1 - x)] = src32[y * W + x];
+                }
+            }
+        } else if (rot == 270) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    dst32[(W - 1 - x) * H + y] = src32[y * W + x];
+                }
+            }
+        }
+        pSrc = m_transformedFrameData.data();
+    }
+
+    SetStretchBltMode(hdc, COLORONCOLOR);
+    int dw = viewRect.right - viewRect.left;
+    int dh = viewRect.bottom - viewRect.top;
+
+    // KMPlayer Pan & Scan Zoom & Offsets
+    float zoom = m_zoomFactor.load();
+    int panX = m_panOffsetX.load();
+    int panY = m_panOffsetY.load();
+
+    int targetW = (int)(dw * zoom);
+    int targetH = (int)(dh * zoom);
+    int targetX = viewRect.left + (dw - targetW) / 2 + panX;
+    int targetY = viewRect.top  + (dh - targetH) / 2 + panY;
+
+    if (flipH) {
+        StretchDIBits(
+            hdc,
+            targetX + targetW, targetY, -targetW, targetH,
+            0, 0, effW, effH,
+            pSrc,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY);
+    } else {
+        StretchDIBits(
+            hdc,
+            targetX, targetY, targetW, targetH,
+            0, 0, effW, effH,
+            pSrc,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY);
+    }
+}
+
+void CVideoRenderer::Clear(COLORREF bgColor) {
+    if (!m_hwnd) return;
+    HDC hdc = GetDC(m_hwnd);
+    if (hdc) {
+        RECT rc = { 0, 0, m_windowWidth, m_windowHeight };
+        HBRUSH hbr = CreateSolidBrush(bgColor);
+        FillRect(hdc, &rc, hbr);
+        DeleteObject(hbr);
+        ReleaseDC(m_hwnd, hdc);
+    }
+}
+
+void CVideoRenderer::Cleanup() {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    m_frameData.clear();
+    m_prevFrameBuf.clear();
+    m_prevFrameWidth = 0;
+    m_prevFrameHeight = 0;
+}
+
+bool CVideoRenderer::GetThumbnail(int outW, int outH, std::vector<uint8_t>& outBgra) {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    if (m_frameData.empty() || m_videoWidth <= 0 || m_videoHeight <= 0 || outW <= 0 || outH <= 0) {
+        return false;
+    }
+
+    outBgra.resize(outW * outH * 4);
+    const uint32_t* srcPixels = reinterpret_cast<const uint32_t*>(m_frameData.data());
+    uint32_t* dstPixels = reinterpret_cast<uint32_t*>(outBgra.data());
+
+    for (int y = 0; y < outH; ++y) {
+        int srcY = (y * m_videoHeight) / outH;
+        if (srcY >= m_videoHeight) srcY = m_videoHeight - 1;
+        const uint32_t* srcRow = srcPixels + srcY * m_videoWidth;
+        uint32_t* dstRow = dstPixels + y * outW;
+
+        for (int x = 0; x < outW; ++x) {
+            int srcX = (x * m_videoWidth) / outW;
+            if (srcX >= m_videoWidth) srcX = m_videoWidth - 1;
+            dstRow[x] = srcRow[srcX];
+        }
+    }
+    return true;
+}
+
+bool CVideoRenderer::GetCurrentFrameCopy(std::vector<uint8_t>& outBgra, int& outW, int& outH) {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    if (m_frameData.empty() || m_videoWidth <= 0 || m_videoHeight <= 0) {
+        return false;
+    }
+    outW = m_videoWidth;
+    outH = m_videoHeight;
+    outBgra = m_frameData;
+    return true;
+}

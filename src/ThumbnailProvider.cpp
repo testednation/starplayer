@@ -1,0 +1,215 @@
+#include "ThumbnailProvider.h"
+
+template<typename T, typename U>
+static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
+template<typename T, typename U>
+static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a : b; }
+
+CStarPlayerThumbnailProvider::CStarPlayerThumbnailProvider() : m_cRef(1) {
+    DllAddRef();
+}
+
+CStarPlayerThumbnailProvider::~CStarPlayerThumbnailProvider() {
+    DllRelease();
+}
+
+IFACEMETHODIMP CStarPlayerThumbnailProvider::QueryInterface(REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IThumbnailProvider)) {
+        *ppv = static_cast<IThumbnailProvider*>(this);
+    }
+    else if (riid == __uuidof(IInitializeWithFile)) {
+        *ppv = static_cast<IInitializeWithFile*>(this);
+    }
+    else if (riid == __uuidof(IInitializeWithItem)) {
+        *ppv = static_cast<IInitializeWithItem*>(this);
+    }
+    else if (riid == __uuidof(IInitializeWithStream)) {
+        *ppv = static_cast<IInitializeWithStream*>(this);
+    }
+    else {
+        return E_NOINTERFACE;
+    }
+
+    AddRef();
+    return S_OK;
+}
+
+IFACEMETHODIMP_(ULONG) CStarPlayerThumbnailProvider::AddRef() {
+    return InterlockedIncrement(&m_cRef);
+}
+
+IFACEMETHODIMP_(ULONG) CStarPlayerThumbnailProvider::Release() {
+    LONG cRef = InterlockedDecrement(&m_cRef);
+    if (0 == cRef) {
+        delete this;
+    }
+    return cRef;
+}
+
+IFACEMETHODIMP CStarPlayerThumbnailProvider::Initialize(LPCWSTR pszFilePath, DWORD grfMode) {
+    if (!pszFilePath) return E_INVALIDARG;
+    m_filePath = pszFilePath;
+    return S_OK;
+}
+
+IFACEMETHODIMP CStarPlayerThumbnailProvider::Initialize(IShellItem *psi, DWORD grfMode) {
+    if (!psi) return E_INVALIDARG;
+    LPWSTR pszPath = nullptr;
+    HRESULT hr = psi->GetDisplayName(SIGDN_FILESYSPATH, &pszPath);
+    if (SUCCEEDED(hr) && pszPath) {
+        m_filePath = pszPath;
+        CoTaskMemFree(pszPath);
+        return S_OK;
+    }
+    return hr;
+}
+
+IFACEMETHODIMP CStarPlayerThumbnailProvider::Initialize(IStream *pStream, DWORD grfMode) {
+    if (!pStream) return E_INVALIDARG;
+    STATSTG stat = {};
+    if (SUCCEEDED(pStream->Stat(&stat, STATFLAG_DEFAULT)) && stat.pwcsName) {
+        m_filePath = stat.pwcsName;
+        CoTaskMemFree(stat.pwcsName);
+        return S_OK;
+    }
+    return S_OK;
+}
+
+IFACEMETHODIMP CStarPlayerThumbnailProvider::GetThumbnail(UINT cx, HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha) {
+    if (!phbmp || !pdwAlpha || m_filePath.empty() || cx == 0) return E_INVALIDARG;
+    *phbmp = NULL;
+    *pdwAlpha = WTSAT_UNKNOWN;
+
+    std::string utf8Path = WideToUtf8(m_filePath);
+    AVFormatContext* fmtCtx = nullptr;
+    if (avformat_open_input(&fmtCtx, utf8Path.c_str(), nullptr, nullptr) < 0) {
+        return E_FAIL;
+    }
+
+    if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
+        avformat_close_input(&fmtCtx);
+        return E_FAIL;
+    }
+
+    int videoStreamIdx = -1;
+    AVCodecParameters* codecPar = nullptr;
+    for (unsigned int i = 0; i < fmtCtx->nb_streams; i++) {
+        if (fmtCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            videoStreamIdx = i;
+            codecPar = fmtCtx->streams[i]->codecpar;
+            break;
+        }
+    }
+
+    if (videoStreamIdx < 0 || !codecPar) {
+        avformat_close_input(&fmtCtx);
+        return E_FAIL;
+    }
+
+    const AVCodec* codec = avcodec_find_decoder(codecPar->codec_id);
+    if (!codec) {
+        avformat_close_input(&fmtCtx);
+        return E_FAIL;
+    }
+
+    AVCodecContext* codecCtx = avcodec_alloc_context3(codec);
+    avcodec_parameters_to_context(codecCtx, codecPar);
+    if (avcodec_open2(codecCtx, codec, nullptr) < 0) {
+        avcodec_free_context(&codecCtx);
+        avformat_close_input(&fmtCtx);
+        return E_FAIL;
+    }
+
+    // Seek to 10% duration to avoid black intros
+    int64_t seekTarget = (fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0)
+        ? (int64_t)(fmtCtx->duration * 0.1)
+        : 0;
+    if (seekTarget > 0) {
+        av_seek_frame(fmtCtx, -1, seekTarget, AVSEEK_FLAG_BACKWARD);
+    }
+
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    bool frameDecoded = false;
+
+    while (av_read_frame(fmtCtx, packet) >= 0) {
+        if (packet->stream_index == videoStreamIdx) {
+            if (avcodec_send_packet(codecCtx, packet) == 0) {
+                if (avcodec_receive_frame(codecCtx, frame) == 0) {
+                    frameDecoded = true;
+                    av_packet_unref(packet);
+                    break;
+                }
+            }
+        }
+        av_packet_unref(packet);
+    }
+
+    HRESULT hr = E_FAIL;
+
+    if (frameDecoded && frame->width > 0 && frame->height > 0) {
+        int thumbW = cx;
+        int thumbH = cx;
+        double aspect = (double)frame->width / (double)frame->height;
+
+        if (aspect > 1.0) {
+            thumbH = (int)(cx / aspect);
+        } else {
+            thumbW = (int)(cx * aspect);
+        }
+        thumbW = max(1, thumbW);
+        thumbH = max(1, thumbH);
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = thumbW;
+        bmi.bmiHeader.biHeight = -thumbH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* pBits = nullptr;
+        HDC hdc = GetDC(nullptr);
+        HBITMAP hBmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+        ReleaseDC(nullptr, hdc);
+
+        if (hBmp && pBits) {
+            SwsContext* sws = sws_getContext(
+                frame->width, frame->height, (AVPixelFormat)frame->format,
+                thumbW, thumbH, AV_PIX_FMT_BGRA,
+                SWS_BICUBIC, nullptr, nullptr, nullptr);
+
+            if (sws) {
+                uint8_t* dstData[4] = { (uint8_t*)pBits, nullptr, nullptr, nullptr };
+                int dstLinesize[4] = { thumbW * 4, 0, 0, 0 };
+
+                sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
+                sws_freeContext(sws);
+
+                uint32_t* pPixels = (uint32_t*)pBits;
+                int totalPixels = thumbW * thumbH;
+                for (int i = 0; i < totalPixels; i++) {
+                    pPixels[i] |= 0xFF000000;
+                }
+
+                *phbmp = hBmp;
+                *pdwAlpha = WTSAT_ARGB;
+                hr = S_OK;
+            } else {
+                DeleteObject(hBmp);
+            }
+        }
+    }
+
+    av_frame_free(&frame);
+    av_packet_free(&packet);
+    avcodec_free_context(&codecCtx);
+    avformat_close_input(&fmtCtx);
+
+    return hr;
+}
+
+

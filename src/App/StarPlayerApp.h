@@ -1,0 +1,178 @@
+#pragma once
+#include "../Common.h"
+#include "../PlayerEngine.h"
+#include "../UIOverlay.h"
+#include <vector>
+#include <string>
+
+#define WM_TRAYICON (WM_USER + 101)
+
+class CStarPlayerApp {
+private:
+    HWND m_hwnd;
+    HINSTANCE m_hInst;
+    CPlayerEngine m_playerEngine;
+    CUIOverlay m_uiOverlay;
+
+    std::wstring m_currentFile;
+    std::vector<std::wstring> m_playlist;
+    int m_playlistIndex;
+
+    bool m_isAlwaysOnTop;
+    bool m_isFullscreen;
+    bool m_isMiniPlayer;
+    RECT m_rcRestore;
+    RECT m_rcNormalPlacement;
+
+    // System Tray & Audio Ripper
+    NOTIFYICONDATAW m_nid;
+    bool m_inTray;
+
+    // Chapter transition OSD tracking
+    int m_lastChapterIndex;
+
+public:
+    CStarPlayerApp(HINSTANCE hInst);
+    ~CStarPlayerApp();
+
+    bool Create(int nCmdShow, int initialW = 960, int initialH = 540);
+    void OpenFile(const std::wstring& path, double startTime = 0.0, float startVol = 1.0f);
+    // Append files to the running playlist (shell "Enqueue" / second instance)
+    void EnqueueFiles(const std::vector<std::wstring>& files);
+    // Audio CD track list (also invoked by AutoPlay on CD arrival)
+    void ShowAudioCDDialog();
+
+    HWND GetHwnd() const { return m_hwnd; }
+    void RunMessageLoop();
+
+private:
+    void BuildPlaylistFromFolder(const std::wstring& filePath);
+    void PlayIndex(int index);
+    void NextTrack();
+    void PrevTrack();
+    void ToggleAlwaysOnTop();
+    void ToggleFullscreen();
+    void CycleMultiMonitorFullscreen();
+    void OpenSubtitleFileDialog();
+    std::vector<HMONITOR> GetMonitors();
+
+    // VideoPeek & RealPlayer Features: File Operations, Storyboard, GIF, MediaInfo, Video Trimmer
+    void RenameCurrentFile();
+    void DeleteCurrentFile();
+    void CopyFileToClipboard();
+    void RevealInExplorer();
+    void GenerateStoryboard();
+    void ExportAnimatedGif();
+    void TrimCurrentVideo();
+    void ShowMediaInfo();
+
+    // System Tray & Audio Ripper
+    void MinimizeToTray();
+    void RestoreFromTray();
+    void ShowTrayNotification(const std::wstring& title, const std::wstring& msg);
+    void RipAudioTrack();
+
+    void SaveWindowSettings();
+    void LoadWindowSettings(int& outW, int& outH, int& outX, int& outY);
+
+    // KMPlayer Suite: URL / Streamer and Quick Control Box
+    void OpenUrlDialog();
+    void ToggleQuickControlBox();
+    std::wstring ResolveStreamUrl(const std::wstring& inputUrl);
+
+    // RealDownloader: download streaming video / audio via FFmpeg
+    void ShowDownloadDialog();
+
+    // Playback Suite: Jump-to-Time, Chapters, Recorder
+    void JumpToTime();
+    void ShowChapterList();
+    void ToggleRecording();
+
+    // PotPlayer-style Mouse Gestures (right-button drag)
+    void ToggleMouseGestures();
+    void HandleGestureAction(const std::wstring& gesture);
+    bool m_gesturesEnabled;
+    bool m_gestureTracking;
+    POINT m_gestureLastSample;
+    std::wstring m_gestureSequence;
+
+    // Winamp-style Radio Browser (SHOUTcast / Icecast)
+    void ShowRadioBrowser();
+
+    // MilkDrop-style Fullscreen Visualizer
+    void ToggleFullscreenVisualizer();
+    void CycleVisualizerPreset();
+    bool m_showFullscreenVis;
+    class CFullscreenVisualizer* m_pVis;
+
+    // Online Subtitle Auto-Search (SubDB)
+    void SearchSubtitlesOnline();
+
+    // v1.10 Suite: Sleep Timer, Bookmarks, Burst, Lyrics, Refresh Rate
+    void ShowSleepTimerDialog();
+    void ExecuteSleepAction();
+    void ShowBookmarkManager();
+    void AddNamedBookmark();
+    void SaveBookmarks();
+    void LoadBookmarks();
+    void CaptureBurstFrames();
+    void LoadLyricsForCurrentFile();
+    void OpenLyricsFileDialog();
+    void ApplyFullscreenRefresh();
+    void RestoreDisplayMode();
+
+    // Screen Recording & Auto-Deinterlace Detection
+    void ToggleScreenRecording();
+    void TriggerAutoDeinterlaceCheck();
+    bool m_autoDeinterlace;
+    bool m_userDeinterlaceSet;
+
+    // Dual-Video Comparison (A|B split screen)
+    void StartVideoComparison();
+    void StopVideoComparison();
+    void SyncComparisonEngine();
+    bool m_compareMode;
+    CPlayerEngine* m_compareEngine;
+    std::wstring m_compareFile;
+
+    // v1.14: AppBar dock, Audio CD, Update check
+    void ToggleAppbarDock();
+    void LayoutAppbar();
+    bool m_appbarDocked;
+    void CheckForUpdates(bool manual);
+
+    // Subtitle styling & Custom EQ (v1.13)
+    void ShowEqEditor();
+    void ToggleSubtitleBold();
+    void CycleSubtitleOutline();
+    void ApplySubtitleStyleToOverlay();
+    void SaveSubtitleStyle();
+
+    // Sleep timer state (0=off, 1=timed, 2=after file)
+    int m_sleepMode;
+    int m_sleepAction;
+    DWORD m_sleepDeadlineTick;
+    bool m_sleepWarned;
+
+    // Fullscreen refresh-rate switching (0=off, 1=auto, else Hz)
+    int m_refreshRateMode;
+    DEVMODEW m_savedDevMode;
+    bool m_displayModeChanged;
+
+    // Next-Gen Features: Context Menu, Shell Associations, Playlist Drawer, Resume History, PiP
+    void ShowContextMenu(int screenX, int screenY);
+    void TogglePlaylistDrawer();
+    void ToggleMiniPlayer();
+    void SavePlaybackPosition();
+    double CheckAndResumePlayback(const std::wstring& path);
+    void AddRecentFile(const std::wstring& path);
+    std::vector<std::wstring> GetRecentFiles();
+public:
+    static void RegisterFileAssociations();
+    static void UnregisterFileAssociations();
+private:
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+    bool HandleShortcut(WPARAM key, LPARAM lParam);
+};

@@ -1,0 +1,131 @@
+#pragma once
+#include "Common.h"
+#include "TimeStretcher.h"
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <vector>
+
+enum EQPreset {
+    EQ_FLAT = 0,
+    EQ_ROCK,
+    EQ_POP,
+    EQ_BASS_BOOST,
+    EQ_VOCAL,
+    EQ_CINEMA,
+    EQ_TECHNO,
+    EQ_PRESET_COUNT
+};
+
+struct BiquadFilter {
+    float b0, b1, b2, a1, a2;
+    float x1, x2, y1, y2;
+    BiquadFilter() : b0(1), b1(0), b2(0), a1(0), a2(0), x1(0), x2(0), y1(0), y2(0) {}
+    void Reset() { x1 = x2 = y1 = y2 = 0; }
+    inline float Process(float in) {
+        float out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = in;
+        y2 = y1; y1 = out;
+        return out;
+    }
+};
+
+class CAudioRenderer {
+private:
+    ComPtr<IAudioClient> m_audioClient;
+    ComPtr<IAudioRenderClient> m_renderClient;
+    WAVEFORMATEX* m_mixFormat;
+    UINT32 m_bufferFrameCount;
+    std::atomic<bool> m_isInitialized;
+    std::atomic<bool> m_isPlaying;
+    std::atomic<bool> m_isMuted;
+    std::atomic<float> m_volume;
+    std::mutex m_audioLock;
+
+    // Audio Normalizer (Night Mode)
+    std::atomic<bool> m_normalizerEnabled;
+    float m_envGain;
+
+    // PotPlayer Audio Clarity / Noise Reduction / Voice Emphasis
+    std::atomic<bool> m_noiseReductionEnabled;
+    std::atomic<bool> m_voiceEmphasisEnabled;
+    std::atomic<bool> m_crystalityEnabled;
+
+    // Filter states for Noise Reduction & Voice Emphasis
+    std::vector<BiquadFilter> m_hissFilters;  // [channel] Low-pass for noise reduction
+    std::vector<BiquadFilter> m_humFilters;   // [channel] Notch filter for 50/60Hz AC hum
+    std::vector<BiquadFilter> m_voiceFilters; // [channel] Peak bandpass for vocal emphasis
+    std::vector<BiquadFilter> m_crystalFilters; // [channel] High shelf for Crystality brilliance
+
+    // 10-Band Equalizer
+    std::atomic<int> m_eqPreset;   // -1 = custom gains
+    float m_customEqGains[10];
+    std::vector<std::vector<BiquadFilter>> m_eqFilters; // [channel][band]
+    int m_lastSampleRate;
+
+    // Playback Speed & Pitch Preservation (WSOLA / rate resample)
+    std::atomic<float> m_speed;
+    std::atomic<bool> m_pitchPreserve;
+    CTimeStretcher m_stretcher;
+    std::vector<float> m_scratch;   // swr output staging (interleaved float)
+    std::vector<float> m_drainBuf;  // stretcher output staging
+
+    // Real-Time Audio Spectrum
+    float m_spectrumBands[16];
+    std::mutex m_spectrumLock;
+
+    // Recent waveform ring (mono) for visualizer oscilloscope presets
+    static const int WAVE_POINTS = 2048;
+    float m_waveBuf[WAVE_POINTS];
+    int m_wavePos;
+
+    void UpdateEqualizerCoeffs(int sampleRate);
+
+public:
+    CAudioRenderer();
+    ~CAudioRenderer();
+
+    bool Initialize();
+    void Play();
+    void Pause();
+    void Stop();
+    void Flush();
+    void Cleanup();
+
+    void WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx);
+    void SetMuted(bool muted) { m_isMuted = muted; }
+    bool IsMuted() const { return m_isMuted; }
+    void SetVolume(float vol) { m_volume = (std::max)(0.0f, (std::min)(1.0f, vol)); }
+    float GetVolume() const { return m_volume; }
+
+    // Playback Speed & Pitch Preservation
+    void SetSpeed(float speed) { m_speed = speed; }
+    float GetSpeed() const { return m_speed; }
+    void SetPitchPreserve(bool on) { m_pitchPreserve = on; }
+    bool IsPitchPreserveEnabled() const { return m_pitchPreserve; }
+    void TogglePitchPreserve() { m_pitchPreserve = !m_pitchPreserve.load(); }
+
+    void ToggleNormalizer() { m_normalizerEnabled = !m_normalizerEnabled.load(); }
+    bool IsNormalizerEnabled() const { return m_normalizerEnabled.load(); }
+
+    // PotPlayer Audio DSP Effects
+    void ToggleNoiseReduction() { m_noiseReductionEnabled = !m_noiseReductionEnabled.load(); }
+    bool IsNoiseReductionEnabled() const { return m_noiseReductionEnabled.load(); }
+
+    void ToggleVoiceEmphasis() { m_voiceEmphasisEnabled = !m_voiceEmphasisEnabled.load(); }
+    bool IsVoiceEmphasisEnabled() const { return m_voiceEmphasisEnabled.load(); }
+
+    void ToggleCrystality() { m_crystalityEnabled = !m_crystalityEnabled.load(); }
+    bool IsCrystalityEnabled() const { return m_crystalityEnabled.load(); }
+
+    // 10-Band Equalizer API
+    void SetEqualizerPreset(int preset);
+    int GetEqualizerPreset() const { return m_eqPreset.load(); }
+    int CycleEqualizer();
+    const wchar_t* GetEqualizerPresetName() const;
+    void SetEqGains(const float gains[10]);
+    void GetEqGains(float outGains[10]) const;
+
+    // Audio Spectrum API
+    void GetSpectrum(float* outBands, int count);
+    void GetWaveform(float* out, int count);
+};

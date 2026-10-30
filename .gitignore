@@ -1,0 +1,36 @@
+# Build output
+build/
+build32/
+build_xp/
+dist/
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+
+# Heavy binary dependencies & prebuilts (downloaded via script / release package)
+deps/ffmpeg/bin/
+deps/ffmpeg/doc/
+deps/ffmpeg_x86/bin/
+deps/ffmpeg_x86/doc/
+deps/yt-dlp/yt-dlp.exe
+
+# Third-party reference directories
+KMP64_2026.7.24.12/
+PotPlayer/
+RealPlayer/
+{app}/
+
+# Logs and temp files
+*.log
+test.txt
+starplayer_debug.log
+
+# VS / OS metadata
+.vs/
+*.user
+Thumbs.db

@@ -1,0 +1,51 @@
+Windows Registry Editor Version 5.00
+
+; ====================================================================
+; StarPlayer: Windows Explorer Standalone Media Preview & Thumbnailer
+; ====================================================================
+
+; 1. Register StarPlayer Preview Handler COM Class
+[HKEY_CLASSES_ROOT\CLSID\{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}]
+@="StarPlayer Standalone Media Preview Handler"
+"AppID"="{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}"
+"DisplayName"="StarPlayer Media Preview Handler"
+
+[HKEY_CLASSES_ROOT\CLSID\{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}\InProcServer32]
+@="C:\\Windows\\System32\\StarPlayerShellExt.dll"
+"ThreadingModel"="Apartment"
+
+; 2. Register into Explorer PreviewHandlers
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\PreviewHandlers]
+"{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}"="StarPlayer Media Preview Handler"
+
+; 3. Register StarPlayer Thumbnail Provider
+[HKEY_CLASSES_ROOT\CLSID\{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}]
+@="StarPlayer Video Thumbnail Provider"
+
+[HKEY_CLASSES_ROOT\CLSID\{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}\InProcServer32]
+@="C:\\Windows\\System32\\StarPlayerShellExt.dll"
+"ThreadingModel"="Apartment"
+
+; 4. Explorer Preview & Thumbnail Associations
+[HKEY_CLASSES_ROOT\.mkv\ShellEx\{8895b1c6-b41f-4c1c-a562-0d564250836f}]
+@="{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}"
+[HKEY_CLASSES_ROOT\.mkv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}]
+@="{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"
+
+[HKEY_CLASSES_ROOT\.mp4\ShellEx\{8895b1c6-b41f-4c1c-a562-0d564250836f}]
+@="{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}"
+[HKEY_CLASSES_ROOT\.mp4\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}]
+@="{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"
+
+[HKEY_CLASSES_ROOT\.webm\ShellEx\{8895b1c6-b41f-4c1c-a562-0d564250836f}]
+@="{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}"
+[HKEY_CLASSES_ROOT\.webm\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}]
+@="{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"
+
+; 5. Standalone Player Explorer Context Menu: "Play in StarPlayer"
+[HKEY_CLASSES_ROOT\SystemFileAssociations\video\shell\StarPlayer]
+@="Play in StarPlayer"
+"Icon"="C:\\StarPlayer\\build\\Release\\StarPlayer.exe,0"
+
+[HKEY_CLASSES_ROOT\SystemFileAssociations\video\shell\StarPlayer\command]
+@="\"C:\\StarPlayer\\build\\Release\\StarPlayer.exe\" \"%1\""

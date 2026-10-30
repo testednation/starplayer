@@ -1,0 +1,166 @@
+; ============================================================================
+;  StarPlayer Inno Setup installer  –  v1.14.0 (Build 20261030)
+; ============================================================================
+;  Performs EVERYTHING the manual registration flow does, machine-wide:
+;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
+;               (preview handler, thumbnail provider, Explorer context menu
+;                "Play / Enqueue in StarPlayer", extension ShellEx mappings)
+;    [Registry] ProgID + DefaultIcon + open command, SystemFileAssociations
+;               verbs (video/audio), Directory "Play with StarPlayer",
+;               OpenWithProgids for every supported extension, Windows
+;               AutoPlay handlers (audio CD + music files arrival), and the
+;               shell "Approved" extension entries.
+;    Bundles the FFmpeg runtime so no download prompt appears on first run.
+;  Uninstall reverses all of it (unregserver + uninsdeletekey flags).
+;  Build:  ISCC installer\StarPlayer.iss     (output -> dist\)
+; ============================================================================
+
+#define MyAppName "StarPlayer"
+#define MyAppVersion "1.14.0"
+#define MyAppBuild "20261030"
+#define MyAppPublisher "StarPlayer Project"
+#define MyAppURL "https://gitflic.ru/project/starware/starplayer"
+#define MyAppExe "StarPlayer.exe"
+
+[Setup]
+AppId={{8E4F21A6-93C2-4B7D-AD51-2F8E6C0B7A42}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}.{#MyAppBuild}
+AppVerName={#MyAppName} v{#MyAppVersion} (Build {#MyAppBuild})
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+UninstallDisplayIcon={app}\{#MyAppExe}
+ChangesAssociations=yes
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
+OutputDir=..\dist
+OutputBaseFilename=StarPlayer_v{#MyAppVersion}_Setup
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=admin
+UsedUserAreasWarning=no
+; (the [UninstallDelete] entry below intentionally clears the per-user radio
+;  cache; per-user association fallback is re-created by the app on first run)
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"
+Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+[Files]
+; --- Application ---
+Source: "..\build\Release\StarPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
+Source: "..\build\Release\StarPlayerShellExt.dll"; DestDir: "{app}"; DestName: "StarPlayerShellExt.dll"; Flags: regserver restartreplace uninsrestartdelete ignoreversion uninsremovereadonly
+; --- Bundled FFmpeg runtime (engine delay-load + tools; ffplay/ffprobe excluded) ---
+Source: "..\deps\ffmpeg\bin\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\avutil-61.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\swresample-7.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\swscale-10.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\avdevice-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\bin\avfilter-12.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\ffmpeg\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
+Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: quicklaunchicon
+
+; ============================================================================
+;  ProgID  (mirrors RegisterFileAssociations, machine-wide)
+; ============================================================================
+[Registry]
+Root: HKLM; Subkey: "SOFTWARE\Classes\StarPlayer.MediaFile"; ValueType: string; ValueData: "StarPlayer Media File"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\StarPlayer.MediaFile\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExe},0"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\StarPlayer.MediaFile\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""; Flags: uninsdeletekey
+
+; --- "Play with StarPlayer" verbs (video / audio / folders) ---
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\video\shell\StarPlayer.Play"; ValueType: string; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\video\shell\StarPlayer.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\video\shell\StarPlayer.Play\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\audio\shell\StarPlayer.Play"; ValueType: string; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\audio\shell\StarPlayer.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\audio\shell\StarPlayer.Play\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\StarPlayer.Play"; ValueType: string; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\StarPlayer.Play"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\StarPlayer.Play\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
+
+; --- OpenWithProgids for every supported extension ---
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mp4\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mkv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.webm\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.avi\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mov\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.flv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.wmv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ts\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.m2ts\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mts\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.vob\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ogv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.3gp\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.3g2\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.f4v\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.rm\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.rmvb\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ra\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ram\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.rv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.rpm\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mp3\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.wav\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.flac\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.m4a\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.aac\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ogg\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.oga\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.opus\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.wma\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ape\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.wv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.wvc\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mpc\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mpp\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.tta\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ofr\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.shn\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mka\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.ac3\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dts\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dtshd\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.eac3\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.m3u\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.m3u8\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.pls\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.xspf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+
+; --- Windows AutoPlay handlers (audio CD + music files arrival) ---
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "Action"; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "Provider"; ValueData: "{#MyAppName}"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "InvokeProgID"; ValueData: "StarPlayer.MediaFile"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "InvokeVerb"; ValueData: "open"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "DefaultIcon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayMusicFilesOnArrival"; ValueType: string; ValueName: "Action"; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayMusicFilesOnArrival"; ValueType: string; ValueName: "Provider"; ValueData: "{#MyAppName}"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayMusicFilesOnArrival"; ValueType: string; ValueName: "InvokeProgID"; ValueData: "StarPlayer.MediaFile"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayMusicFilesOnArrival"; ValueType: string; ValueName: "InvokeVerb"; ValueData: "open"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayMusicFilesOnArrival"; ValueType: string; ValueName: "DefaultIcon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\EventHandlers\PlayCDAudioOnArrival"; ValueType: string; ValueName: "StarPlayer.PlayCDAudioOnArrival"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\EventHandlers\PlayMusicFilesOnArrival"; ValueType: string; ValueName: "StarPlayer.PlayMusicFilesOnArrival"; ValueData: ""; Flags: uninsdeletevalue
+
+; --- Shell "Approved" extensions (kills the unregistered-handler prompt) ---
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"; ValueType: string; ValueName: "{{7F5A2C10-6E3D-4B8A-9C21-5D4E8F0A1B33}"; ValueData: "StarPlayer Context Menu Handler"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"; ValueType: string; ValueName: "{{D85A7E20-3A2B-4F1E-9C3E-A5B2D1C8E901}"; ValueData: "StarPlayer Media Preview Handler"
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"; ValueType: string; ValueName: "{{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"; ValueData: "StarPlayer Video Thumbnail Provider"
+
+[Run]
+Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; User caches created at runtime (radio directory cache, extracted CD tracks)
+Type: filesandordirs; Name: "{userappdata}\StarPlayer"

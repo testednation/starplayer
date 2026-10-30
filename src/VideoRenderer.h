@@ -1,0 +1,159 @@
+#pragma once
+#include "Common.h"
+
+enum ColorFilterPreset {
+    FILTER_NORMAL = 0,
+    FILTER_TEAL_ORANGE = 1,
+    FILTER_VINTAGE_WARM = 2,
+    FILTER_TECHNICOLOR = 3,
+    FILTER_FILM_NOIR = 4,
+    FILTER_COUNT = 5
+};
+
+enum PixelShaderEffect {
+    SHADER_NONE = 0,
+    SHADER_SHARPEN,         // PotPlayer 3x3 Unsharp Mask
+    SHADER_DENOISE,         // PotPlayer 3x3 Spatial Smoothing
+    SHADER_TEMPORAL_DENOISE,// PotPlayer Temporal Frame-Averaging Noise Reduction (Ctrl+M)
+    SHADER_3DNR,            // PotPlayer 3D Noise Reduction (Spatial + Temporal 3DNR) (Ctrl+N)
+    SHADER_WARP_SHARP,      // PotPlayer WarpSharp Edge Clarity
+    SHADER_DEBLOCK,         // PotPlayer Adaptive Deblocking Filter
+    SHADER_NIGHT_VISION,    // PotPlayer Night Vision Phosphor Green
+    SHADER_INVERT,          // PotPlayer Invert / Negative
+    SHADER_EMBOSS,          // PotPlayer Emboss Relief
+    SHADER_REMAP_16_235,    // KMPlayer 16-235 TV to 0-255 PC Dynamic Range Expander
+    SHADER_CONTOUR,         // KMPlayer Contour / Cartoon Edge Outline Filter
+    SHADER_BRAVIA_ENGINE,   // Sony Mobile BRAVIA Engine (Contrast S-Curve + Live Colour)
+    SHADER_BRAVIA_ENGINE_2, // Sony Mobile BRAVIA Engine 2 (Adaptive Tone Curve + Edge Sharpen + Triluminos)
+    SHADER_X_REALITY,       // Sony X-Reality for Mobile (Super Resolution + Texture Detail Reconstruction)
+    SHADER_COUNT
+};
+
+enum AspectRatioMode {
+    ASPECT_ORIGINAL = 0,
+    ASPECT_16_9,
+    ASPECT_4_3,
+    ASPECT_21_9,
+    ASPECT_FILL,
+    ASPECT_COUNT
+};
+
+enum DeinterlaceMode {
+    DEINTERLACE_OFF = 0,
+    DEINTERLACE_BLEND,   // Field blending (comb artifact cancellation)
+    DEINTERLACE_BOB,     // Line doubling / Field interpolation
+    DEINTERLACE_LINEAR,  // Linear directional motion-adaptive
+    DEINTERLACE_COUNT
+};
+
+class CVideoRenderer {
+private:
+    HWND m_hwnd;
+    int m_windowWidth;
+    int m_windowHeight;
+    int m_videoWidth;
+    int m_videoHeight;
+
+    std::vector<uint8_t> m_frameData;
+    BITMAPINFO m_bmi;
+    std::mutex m_renderLock;
+
+    // Color processing (Brightness, Contrast, Saturation)
+    std::atomic<int> m_brightness; // -100 to +100, default 0
+    std::atomic<float> m_contrast; // 0.0 to 2.0, default 1.0f
+    std::atomic<float> m_saturation; // 0.0 to 2.0, default 1.0f
+    std::atomic<ColorFilterPreset> m_colorFilter; // Cinematic LUT / Filter Presets
+
+    // PotPlayer Pixel Shaders (PxShader)
+    std::atomic<PixelShaderEffect> m_pixelShader;
+    std::vector<uint8_t> m_shaderTempBuf;
+    std::vector<uint8_t> m_prevFrameBuf;
+    int m_prevFrameWidth = 0;
+    int m_prevFrameHeight = 0;
+
+    // Option D: Rotation & Flip
+    std::atomic<int> m_rotationDegrees; // 0, 90, 180, 270
+    std::atomic<bool> m_flipHorizontal;
+    std::vector<uint8_t> m_transformedFrameData;
+
+    // Aspect Ratio Overrides
+    std::atomic<AspectRatioMode> m_aspectRatioMode;
+
+    // KMPlayer Motion-Adaptive Deinterlacer
+    std::atomic<DeinterlaceMode> m_deinterlaceMode;
+
+    // KMPlayer Digital Pan & Scan (Zoom: 50% - 300%, Pan X/Y offsets)
+    std::atomic<float> m_zoomFactor; // 0.5f to 3.0f, default 1.0f
+    std::atomic<int> m_panOffsetX;  // in pixels
+    std::atomic<int> m_panOffsetY;  // in pixels
+
+public:
+    CVideoRenderer();
+    ~CVideoRenderer();
+
+    bool Initialize(HWND hwnd);
+    void Resize(int width, int height);
+    void SetVideoDimensions(int width, int height);
+    void RenderFrame(AVFrame* frame, SwsContext*& swsCtx);
+    void Paint(HDC hdc, int destWidth, int destHeight, int dstX = 0, int dstW = -1);
+    void Clear(COLORREF bgColor);
+    void Cleanup();
+    bool GetThumbnail(int outW, int outH, std::vector<uint8_t>& outBgra);
+    bool GetCurrentFrameCopy(std::vector<uint8_t>& outBgra, int& outW, int& outH);
+
+    // Color Adjustments
+    void AdjustBrightness(int delta);
+    void AdjustContrast(float delta);
+    void AdjustSaturation(float delta);
+    void ResetColorAdjustments();
+    int GetBrightness() const { return m_brightness.load(); }
+    float GetContrast() const { return m_contrast.load(); }
+    float GetSaturation() const { return m_saturation.load(); }
+
+    // Cinematic Color Grading Presets
+    void SetColorFilter(ColorFilterPreset filter);
+    const wchar_t* CycleColorFilter();
+    ColorFilterPreset GetColorFilter() const { return m_colorFilter.load(); }
+    static const wchar_t* GetColorFilterName(ColorFilterPreset filter);
+
+    // PotPlayer Pixel Shaders
+    void SetPixelShader(PixelShaderEffect shader);
+    const wchar_t* CyclePixelShader();
+    PixelShaderEffect GetPixelShader() const { return m_pixelShader.load(); }
+    const wchar_t* GetPixelShaderName() const { return GetPixelShaderName(m_pixelShader.load()); }
+    static const wchar_t* GetPixelShaderName(PixelShaderEffect shader);
+
+    // Option D: Video Rotation & Mirror
+    void Rotate90();
+    void ToggleFlipHorizontal();
+    int GetRotationDegrees() const { return m_rotationDegrees.load(); }
+    bool IsFlippedHorizontal() const { return m_flipHorizontal.load(); }
+
+    // Aspect Ratio Overrides
+    void SetAspectRatioMode(AspectRatioMode mode);
+    const wchar_t* CycleAspectRatioMode();
+    AspectRatioMode GetAspectRatioMode() const { return m_aspectRatioMode.load(); }
+    const wchar_t* GetAspectRatioName() const { return GetAspectRatioName(m_aspectRatioMode.load()); }
+    static const wchar_t* GetAspectRatioName(AspectRatioMode mode);
+
+    RECT CalculateLetterboxRect(int destW, int destH, int srcW, int srcH);
+
+    // KMPlayer Deinterlacer API
+    void SetDeinterlaceMode(DeinterlaceMode mode) { m_deinterlaceMode = mode; }
+    DeinterlaceMode GetDeinterlaceMode() const { return m_deinterlaceMode.load(); }
+    const wchar_t* CycleDeinterlaceMode();
+    static const wchar_t* GetDeinterlaceModeName(DeinterlaceMode mode);
+
+    // KMPlayer Digital Pan & Scan (Zoom & Pan)
+    void AdjustZoom(float delta);
+    void AdjustPan(int deltaX, int deltaY);
+    void ResetPanAndScan();
+    float GetZoomFactor() const { return m_zoomFactor.load(); }
+    int GetPanOffsetX() const { return m_panOffsetX.load(); }
+    int GetPanOffsetY() const { return m_panOffsetY.load(); }
+
+private:
+    void ApplyDeinterlacing(uint8_t* pData, int width, int height);
+    void ApplyColorAdjustments(uint8_t* pData, int width, int height);
+    void ApplyPixelShader(uint8_t* pData, int width, int height);
+};
