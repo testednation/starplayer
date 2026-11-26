@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v1.15.0 (Build 20261126)
+;  StarPlayer Inno Setup installer  –  v1.9.0 (Build 20261126)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,7 +16,7 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "1.15.0"
+#define MyAppVersion "1.9.0"
 #define MyAppBuild "20261126"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitflic.ru/project/starware/starplayer"
@@ -43,6 +43,8 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
 UsedUserAreasWarning=no
+CloseApplications=force
+RestartApplications=no
 ; (the [UninstallDelete] entry below intentionally clears the per-user radio
 ;  cache; per-user association fallback is re-created by the app on first run)
 
@@ -54,8 +56,9 @@ Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescript
 ; --- Application ---
 Source: "..\build\Release\StarPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
 Source: "..\build\Release\StarPlayerShellExt.dll"; DestDir: "{app}"; DestName: "StarPlayerShellExt.dll"; Flags: regserver restartreplace uninsrestartdelete ignoreversion uninsremovereadonly
-; --- Bundled FFmpeg runtime (engine delay-load + tools; ffplay/ffprobe excluded) ---
-Source: "..\deps\ffmpeg\bin\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\Release\StarPlayerSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\src\starplayer.ico"; DestDir: "{app}"; Flags: ignoreversion
+; --- Bundled FFmpeg runtime (engine delay-load + tools) ---
 Source: "..\deps\ffmpeg\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\bin\avutil-61.dll"; DestDir: "{app}"; Flags: ignoreversion
