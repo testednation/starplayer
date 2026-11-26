@@ -55,6 +55,12 @@ private:
     std::vector<BiquadFilter> m_humFilters;   // [channel] Notch filter for 50/60Hz AC hum
     std::vector<BiquadFilter> m_voiceFilters; // [channel] Peak bandpass for vocal emphasis
     std::vector<BiquadFilter> m_crystalFilters; // [channel] High shelf for Crystality brilliance
+    std::atomic<bool> m_virtualSurroundEnabled;
+    std::atomic<bool> m_dialogueClarifierEnabled;
+    std::vector<float> m_surroundDelayRingL;
+    std::vector<float> m_surroundDelayRingR;
+    int m_surroundDelayPos;
+    std::vector<BiquadFilter> m_dialogueFilters;
 
     // 10-Band Equalizer
     std::atomic<int> m_eqPreset;   // -1 = custom gains
@@ -137,6 +143,13 @@ public:
 
     void ToggleCrystality() { m_crystalityEnabled = !m_crystalityEnabled.load(); }
     bool IsCrystalityEnabled() const { return m_crystalityEnabled.load(); }
+
+    // PowerDVD & WinDVD Audio DSP Effects
+    void ToggleVirtualSurround() { m_virtualSurroundEnabled = !m_virtualSurroundEnabled.load(); }
+    bool IsVirtualSurroundEnabled() const { return m_virtualSurroundEnabled.load(); }
+
+    void ToggleDialogueClarifier() { m_dialogueClarifierEnabled = !m_dialogueClarifierEnabled.load(); }
+    bool IsDialogueClarifierEnabled() const { return m_dialogueClarifierEnabled.load(); }
 
     // 10-Band Equalizer API
     void SetEqualizerPreset(int preset);

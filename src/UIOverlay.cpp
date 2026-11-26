@@ -267,13 +267,17 @@ void CUIOverlay::SetSkin(SkinType skin) {
         m_overlayHeight = 52;
     } else if (skin == SKIN_SONY_XPERIA) {
         m_overlayHeight = 54;
+    } else if (skin == SKIN_POWERDVD) {
+        m_overlayHeight = 56;
+    } else if (skin == SKIN_CINEPLAYER) {
+        m_overlayHeight = 54;
     } else {
         m_overlayHeight = 50;
     }
 }
 
 void CUIOverlay::CycleSkin() {
-    int next = ((int)m_skinType + 1) % 10;
+    int next = ((int)m_skinType + 1) % (int)SKIN_COUNT;
     SetSkin((SkinType)next);
     if (m_skinType == SKIN_WMP_CLASSIC) ShowOSD(L"Skin: Windows Media Player");
     else if (m_skinType == SKIN_MODERN_DARK) ShowOSD(L"Skin: Modern Dark");
@@ -285,6 +289,8 @@ void CUIOverlay::CycleSkin() {
     else if (m_skinType == SKIN_VLC) ShowOSD(L"Skin: VLC Minimalist (Safety Orange)");
     else if (m_skinType == SKIN_QUICKTIME) ShowOSD(L"Skin: QuickTime 7 Pro (Brushed Metal & Cobalt)");
     else if (m_skinType == SKIN_SONY_XPERIA) ShowOSD(L"Skin: Sony Xperia Album (Obsidian & BRAVIA Engine)");
+    else if (m_skinType == SKIN_POWERDVD) ShowOSD(L"Skin: CyberLink PowerDVD (Cobalt Chrome & LCD)");
+    else if (m_skinType == SKIN_CINEPLAYER) ShowOSD(L"Skin: Sonic CinePlayer (Brushed Gunmetal Cinema)");
 }
 
 void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
@@ -1001,6 +1007,136 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         m_rcSeekBar.right = (std::max)((int)m_rcSeekBar.left + 20, (int)(rX - 8));
         m_rcSeekBar.top = cy - 5;
         m_rcSeekBar.bottom = cy + 5;
+    } else if (m_skinType == SKIN_POWERDVD) {
+        // PowerDVD Layout: circular disc shuttle wheel on left, LCD segment display, center scrubber
+        int cy = top + m_overlayHeight / 2;
+        int btnH = 22;
+
+        m_rcPlayButton.left = 18;
+        m_rcPlayButton.right = 54;
+        m_rcPlayButton.top = cy - 18;
+        m_rcPlayButton.bottom = cy + 18;
+
+        m_rcStopButton.left = 60;
+        m_rcStopButton.right = 80;
+        m_rcStopButton.top = cy - 10;
+        m_rcStopButton.bottom = cy + 10;
+
+        m_rcPrevButton.left = 84;
+        m_rcPrevButton.right = 104;
+        m_rcPrevButton.top = cy - 10;
+        m_rcPrevButton.bottom = cy + 10;
+
+        m_rcNextButton.left = 108;
+        m_rcNextButton.right = 128;
+        m_rcNextButton.top = cy - 10;
+        m_rcNextButton.bottom = cy + 10;
+
+        m_rcTimeText.left = 134;
+        m_rcTimeText.right = 236;
+        m_rcTimeText.top = cy - 12;
+        m_rcTimeText.bottom = cy + 12;
+
+        int rX = winWidth - pad;
+        m_rcFullscreenButton.right = rX;
+        m_rcFullscreenButton.left = rX - btnH;
+        m_rcFullscreenButton.top = cy - 11;
+        m_rcFullscreenButton.bottom = cy + 11;
+        rX = m_rcFullscreenButton.left - pad;
+
+        m_rcPlaylistToggleBtn.right = rX;
+        m_rcPlaylistToggleBtn.left = rX - 24;
+        m_rcPlaylistToggleBtn.top = cy - 10;
+        m_rcPlaylistToggleBtn.bottom = cy + 10;
+        rX = m_rcPlaylistToggleBtn.left - pad;
+
+        m_rcSkinButton.right = rX;
+        m_rcSkinButton.left = rX - 52;
+        m_rcSkinButton.top = cy - 10;
+        m_rcSkinButton.bottom = cy + 10;
+        rX = m_rcSkinButton.left - pad;
+
+        m_rcVolumeSlider.right = rX;
+        m_rcVolumeSlider.left = rX - 44;
+        m_rcVolumeSlider.top = cy - 4;
+        m_rcVolumeSlider.bottom = cy + 4;
+        rX = m_rcVolumeSlider.left - 2;
+
+        m_rcMuteButton.right = rX;
+        m_rcMuteButton.left = rX - 22;
+        m_rcMuteButton.top = cy - 11;
+        m_rcMuteButton.bottom = cy + 11;
+        rX = m_rcMuteButton.left - pad;
+
+        m_rcSeekBar.left = m_rcTimeText.right + 12;
+        m_rcSeekBar.right = (std::max)((int)m_rcSeekBar.left + 20, (int)(rX - 8));
+        m_rcSeekBar.top = cy - 5;
+        m_rcSeekBar.bottom = cy + 5;
+    } else if (m_skinType == SKIN_CINEPLAYER) {
+        // Sonic CinePlayer Layout: brushed gunmetal titanium with sapphire blue LED and cinema cluster
+        int cy = top + m_overlayHeight / 2;
+        int btnH = 22;
+
+        m_rcPlayButton.left = 22;
+        m_rcPlayButton.right = 52;
+        m_rcPlayButton.top = cy - 15;
+        m_rcPlayButton.bottom = cy + 15;
+
+        m_rcPrevButton.left = 58;
+        m_rcPrevButton.right = 78;
+        m_rcPrevButton.top = cy - 10;
+        m_rcPrevButton.bottom = cy + 10;
+
+        m_rcStopButton.left = 82;
+        m_rcStopButton.right = 102;
+        m_rcStopButton.top = cy - 10;
+        m_rcStopButton.bottom = cy + 10;
+
+        m_rcNextButton.left = 106;
+        m_rcNextButton.right = 126;
+        m_rcNextButton.top = cy - 10;
+        m_rcNextButton.bottom = cy + 10;
+
+        m_rcTimeText.left = 132;
+        m_rcTimeText.right = 230;
+        m_rcTimeText.top = cy - 11;
+        m_rcTimeText.bottom = cy + 11;
+
+        int rX = winWidth - pad;
+        m_rcFullscreenButton.right = rX;
+        m_rcFullscreenButton.left = rX - btnH;
+        m_rcFullscreenButton.top = cy - 11;
+        m_rcFullscreenButton.bottom = cy + 11;
+        rX = m_rcFullscreenButton.left - pad;
+
+        m_rcPlaylistToggleBtn.right = rX;
+        m_rcPlaylistToggleBtn.left = rX - 24;
+        m_rcPlaylistToggleBtn.top = cy - 10;
+        m_rcPlaylistToggleBtn.bottom = cy + 10;
+        rX = m_rcPlaylistToggleBtn.left - pad;
+
+        m_rcSkinButton.right = rX;
+        m_rcSkinButton.left = rX - 52;
+        m_rcSkinButton.top = cy - 10;
+        m_rcSkinButton.bottom = cy + 10;
+        rX = m_rcSkinButton.left - pad;
+
+        m_rcVolumeSlider.right = rX;
+        m_rcVolumeSlider.left = rX - 44;
+        m_rcVolumeSlider.top = cy - 4;
+        m_rcVolumeSlider.bottom = cy + 4;
+        rX = m_rcVolumeSlider.left - 2;
+
+        m_rcMuteButton.right = rX;
+        m_rcMuteButton.left = rX - 22;
+        m_rcMuteButton.top = cy - 11;
+        m_rcMuteButton.bottom = cy + 11;
+        rX = m_rcMuteButton.left - pad;
+
+        m_rcSeekBar.left = m_rcTimeText.right + 12;
+        m_rcSeekBar.right = (std::max)((int)m_rcSeekBar.left + 20, (int)(rX - 8));
+        m_rcSeekBar.top = cy - 5;
+        m_rcSeekBar.bottom = cy + 5;
     } else {
         // Modern Dark / Minimal Layout
         int btnH = (m_skinType == SKIN_MINIMAL_COMPACT) ? 20 : 26;
@@ -1614,6 +1750,10 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
         PaintQuickTime(hdc, winWidth, winHeight, pThumbBgra, thumbW, thumbH);
     } else if (m_skinType == SKIN_SONY_XPERIA) {
         PaintSonyXperia(hdc, winWidth, winHeight, pThumbBgra, thumbW, thumbH);
+    } else if (m_skinType == SKIN_POWERDVD) {
+        PaintPowerDVD(hdc, winWidth, winHeight, pThumbBgra, thumbW, thumbH);
+    } else if (m_skinType == SKIN_CINEPLAYER) {
+        PaintCinePlayer(hdc, winWidth, winHeight, pThumbBgra, thumbW, thumbH);
     } else {
         PaintModernDark(hdc, winWidth, winHeight, pThumbBgra, thumbW, thumbH);
     }
@@ -4366,4 +4506,568 @@ void CUIOverlay::PaintSonyXperia(HDC hdc, int winWidth, int winHeight, const std
     }
 
     SelectObject(hdc, hOldFont);
+}
+
+void CUIOverlay::PaintPowerDVD(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH) {
+    int top = winHeight - m_overlayHeight;
+    int cy = top + m_overlayHeight / 2;
+
+    // 1. PowerDVD Cobalt Blue & Navy Aero Gradient
+    RECT rcBar = { 0, top, winWidth, winHeight };
+    TRIVERTEX vertex[2];
+    vertex[0].x     = 0;
+    vertex[0].y     = top;
+    vertex[0].Red   = 0x0a00; // Deep Cobalt #0a1630
+    vertex[0].Green = 0x1600;
+    vertex[0].Blue  = 0x3000;
+    vertex[0].Alpha = 0x0000;
+
+    vertex[1].x     = winWidth;
+    vertex[1].y     = winHeight;
+    vertex[1].Red   = 0x1400; // Royal Midnight #142850
+    vertex[1].Green = 0x2800;
+    vertex[1].Blue  = 0x5000;
+    vertex[1].Alpha = 0x0000;
+
+    GRADIENT_RECT gRect = { 0, 1 };
+    GradientFill(hdc, vertex, 2, &gRect, 1, GRADIENT_FILL_RECT_V);
+
+    // Top border: Chrome / Electric Cyan rim line
+    HPEN hTopPen = CreatePen(PS_SOLID, 1, RGB(0, 190, 245));
+    HGDIOBJ oldPen = SelectObject(hdc, hTopPen);
+    MoveToEx(hdc, 0, top, NULL);
+    LineTo(hdc, winWidth, top);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hTopPen);
+
+    // 2. Transport Controls: Circular Disc Shuttle Wheel (Play/Pause)
+    {
+        // Outer chrome bezel
+        HBRUSH hRimBg = CreateSolidBrush(RGB(140, 168, 205));
+        HPEN hRimPen = CreatePen(PS_SOLID, 1, RGB(210, 230, 255));
+        HGDIOBJ oldB = SelectObject(hdc, hRimBg);
+        HGDIOBJ oldP = SelectObject(hdc, hRimPen);
+        Ellipse(hdc, m_rcPlayButton.left - 2, m_rcPlayButton.top - 2, m_rcPlayButton.right + 2, m_rcPlayButton.bottom + 2);
+
+        // Inner disc face
+        HBRUSH hDiscBg = CreateSolidBrush(RGB(12, 24, 46));
+        HPEN hDiscPen = CreatePen(PS_SOLID, 1, RGB(35, 65, 110));
+        SelectObject(hdc, hDiscBg);
+        SelectObject(hdc, hDiscPen);
+        Ellipse(hdc, m_rcPlayButton.left, m_rcPlayButton.top, m_rcPlayButton.right, m_rcPlayButton.bottom);
+
+        // Concentric disc groove
+        HPEN hGroove = CreatePen(PS_SOLID, 1, RGB(25, 45, 80));
+        SelectObject(hdc, (HBRUSH)GetStockObject(NULL_BRUSH));
+        SelectObject(hdc, hGroove);
+        Ellipse(hdc, m_rcPlayButton.left + 4, m_rcPlayButton.top + 4, m_rcPlayButton.right - 4, m_rcPlayButton.bottom - 4);
+
+        SelectObject(hdc, oldB);
+        SelectObject(hdc, oldP);
+        DeleteObject(hRimBg);
+        DeleteObject(hRimPen);
+        DeleteObject(hDiscBg);
+        DeleteObject(hDiscPen);
+        DeleteObject(hGroove);
+
+        DrawPlayPauseIcon(hdc, m_rcPlayButton);
+    }
+
+    // Secondary transport buttons (Stop, Prev, Next)
+    {
+        auto drawPowerDvdBtn = [&](const RECT& rc) {
+            HBRUSH hBg = CreateSolidBrush(RGB(16, 32, 60));
+            HPEN hPen = CreatePen(PS_SOLID, 1, RGB(55, 95, 150));
+            HGDIOBJ oB = SelectObject(hdc, hBg);
+            HGDIOBJ oP = SelectObject(hdc, hPen);
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 4, 4);
+            SelectObject(hdc, oB);
+            SelectObject(hdc, oP);
+            DeleteObject(hBg);
+            DeleteObject(hPen);
+        };
+
+        drawPowerDvdBtn(m_rcStopButton);
+        DrawStopIcon(hdc, m_rcStopButton);
+
+        drawPowerDvdBtn(m_rcPrevButton);
+        DrawPrevNextIcon(hdc, m_rcPrevButton, false);
+
+        drawPowerDvdBtn(m_rcNextButton);
+        DrawPrevNextIcon(hdc, m_rcNextButton, true);
+    }
+
+    // 3. PowerDVD VFD / LCD Segment Display Window at m_rcTimeText
+    {
+        RECT rcLcd = m_rcTimeText;
+        HBRUSH hLcdBg = CreateSolidBrush(RGB(6, 12, 26));
+        HPEN hLcdPen = CreatePen(PS_SOLID, 1, RGB(30, 60, 105));
+        HGDIOBJ oB = SelectObject(hdc, hLcdBg);
+        HGDIOBJ oP = SelectObject(hdc, hLcdPen);
+        RoundRect(hdc, rcLcd.left, rcLcd.top, rcLcd.right, rcLcd.bottom, 4, 4);
+        SelectObject(hdc, oB);
+        SelectObject(hdc, oP);
+        DeleteObject(hLcdBg);
+        DeleteObject(hLcdPen);
+
+        // VFD Electric Cyan digital time text
+        HGDIOBJ hOldFont = SelectObject(hdc, m_hThumbFont);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(0, 240, 255));
+        std::wstring timeStr = FormatTime(m_currentSec) + L" / " + FormatTime(m_durationSec);
+        RECT rcText = rcLcd;
+        rcText.left += 6;
+        rcText.right -= 28;
+        DrawTextW(hdc, timeStr.c_str(), -1, &rcText, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+        // PowerDVD TrueTheater badge on right of LCD
+        RECT rcBadge = { rcLcd.right - 26, rcLcd.top + 2, rcLcd.right - 2, rcLcd.bottom - 2 };
+        SetTextColor(hdc, RGB(0, 185, 220));
+        DrawTextW(hdc, L"CL", -1, &rcBadge, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        SelectObject(hdc, hOldFont);
+    }
+
+    // 4. Seek Bar with CyberLink Neon Blue Glow
+    int barW = m_rcSeekBar.right - m_rcSeekBar.left;
+    int barH = m_rcSeekBar.bottom - m_rcSeekBar.top;
+    int barY = m_rcSeekBar.top;
+
+    if (barW > 0) {
+        // Track
+        RECT rcTrack = m_rcSeekBar;
+        HBRUSH hTrackBg = CreateSolidBrush(RGB(14, 26, 50));
+        HPEN hTrackBrd = CreatePen(PS_SOLID, 1, RGB(35, 65, 110));
+        SelectObject(hdc, hTrackBg);
+        SelectObject(hdc, hTrackBrd);
+        RoundRect(hdc, rcTrack.left, rcTrack.top, rcTrack.right, rcTrack.bottom, 3, 3);
+        DeleteObject(hTrackBg);
+        DeleteObject(hTrackBrd);
+
+        // Progress Fill in Neon Blue
+        double ratio = 0.0;
+        if (m_isScrubbing) ratio = m_scrubRatio;
+        else if (m_durationSec > 0.0) ratio = m_currentSec / m_durationSec;
+        ratio = (std::max)(0.0, (std::min)(1.0, ratio));
+
+        int fillW = (int)(barW * ratio);
+        if (fillW > 0) {
+            RECT rcFill = { m_rcSeekBar.left, barY, m_rcSeekBar.left + fillW, barY + barH };
+            HBRUSH hFill = CreateSolidBrush(RGB(0, 190, 255));
+            SelectObject(hdc, hFill);
+            SelectObject(hdc, (HPEN)GetStockObject(NULL_PEN));
+            RoundRect(hdc, rcFill.left, rcFill.top, rcFill.right, rcFill.bottom, 3, 3);
+            DeleteObject(hFill);
+        }
+
+        // Chapters
+        for (double cr : m_chapterRatios) {
+            if (cr >= 0.0 && cr <= 1.0) {
+                int cx2 = m_rcSeekBar.left + (int)(cr * barW);
+                RECT rcCh = { cx2 - 1, barY - 1, cx2 + 1, barY + barH + 1 };
+                HBRUSH hChB = CreateSolidBrush(RGB(180, 230, 255));
+                FillRect(hdc, &rcCh, hChB);
+                DeleteObject(hChB);
+            }
+        }
+
+        // Bookmarks
+        for (double br : m_bookmarkRatios) {
+            if (br >= 0.0 && br <= 1.0) {
+                int bx = m_rcSeekBar.left + (int)(br * barW);
+                POINT diamond[4] = { { bx, barY - 3 }, { bx + 3, barY + barH/2 }, { bx, barY + barH + 3 }, { bx - 3, barY + barH/2 } };
+                HBRUSH hBmB = CreateSolidBrush(RGB(255, 205, 50));
+                HGDIOBJ oldBmB = SelectObject(hdc, hBmB);
+                HPEN hBmP = CreatePen(PS_SOLID, 1, RGB(180, 130, 0));
+                HGDIOBJ oldBmP = SelectObject(hdc, hBmP);
+                Polygon(hdc, diamond, 4);
+                SelectObject(hdc, oldBmB);
+                SelectObject(hdc, oldBmP);
+                DeleteObject(hBmB);
+                DeleteObject(hBmP);
+            }
+        }
+
+        // Metallic Circular Disc Thumb
+        int thumbX = m_rcSeekBar.left + fillW;
+        int thumbY = barY + barH / 2;
+        int tr = 6;
+        HBRUSH hThumbBg = CreateSolidBrush(RGB(0, 230, 255));
+        HPEN hThumbPen = CreatePen(PS_SOLID, 2, RGB(220, 240, 255));
+        SelectObject(hdc, hThumbBg);
+        SelectObject(hdc, hThumbPen);
+        Ellipse(hdc, thumbX - tr, thumbY - tr, thumbX + tr, thumbY + tr);
+        DeleteObject(hThumbBg);
+        DeleteObject(hThumbPen);
+    }
+
+    // 5. Volume Slider
+    int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
+    int vH = 4;
+    int vY = (m_rcVolumeSlider.top + m_rcVolumeSlider.bottom - vH) / 2;
+    RECT rcVTrack = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.right, vY + vH };
+    HBRUSH hVTrackBg = CreateSolidBrush(RGB(16, 28, 52));
+    FillRect(hdc, &rcVTrack, hVTrackBg);
+    DeleteObject(hVTrackBg);
+
+    float effectiveVol = m_isMuted ? 0.0f : m_volume;
+    int vFillW = (int)(vW * effectiveVol);
+    if (vFillW > 0) {
+        RECT rcVFill = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.left + vFillW, vY + vH };
+        HBRUSH hVFill = CreateSolidBrush(RGB(0, 210, 255));
+        FillRect(hdc, &rcVFill, hVFill);
+        DeleteObject(hVFill);
+    }
+
+    // 6. Right Control Badges
+    DrawSpeakerIcon(hdc, m_rcMuteButton);
+
+    // Playlist button
+    {
+        HBRUSH hPlBg = CreateSolidBrush(RGB(16, 32, 60));
+        HPEN hPlBrd = CreatePen(PS_SOLID, 1, m_showPlaylist ? RGB(0, 220, 255) : RGB(50, 85, 140));
+        SelectObject(hdc, hPlBg);
+        SelectObject(hdc, hPlBrd);
+        RoundRect(hdc, m_rcPlaylistToggleBtn.left, m_rcPlaylistToggleBtn.top, m_rcPlaylistToggleBtn.right, m_rcPlaylistToggleBtn.bottom, 4, 4);
+        DeleteObject(hPlBg);
+        DeleteObject(hPlBrd);
+
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, m_showPlaylist ? RGB(0, 240, 255) : RGB(180, 215, 255));
+        DrawTextW(hdc, L"LIST", -1, &m_rcPlaylistToggleBtn, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    // Skin Badge
+    {
+        HBRUSH hSkinBg = CreateSolidBrush(RGB(16, 32, 60));
+        HPEN hSkinBrd = CreatePen(PS_SOLID, 1, RGB(0, 180, 240));
+        SelectObject(hdc, hSkinBg);
+        SelectObject(hdc, hSkinBrd);
+        RoundRect(hdc, m_rcSkinButton.left, m_rcSkinButton.top, m_rcSkinButton.right, m_rcSkinButton.bottom, 4, 4);
+        DeleteObject(hSkinBg);
+        DeleteObject(hSkinBrd);
+
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, RGB(0, 235, 255));
+        DrawTextW(hdc, L"POWERDVD", -1, &m_rcSkinButton, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    // Fullscreen
+    DrawFullscreenIcon(hdc, m_rcFullscreenButton);
+
+    // 7. Hover Preview Thumbnail Card
+    if (m_isHoveringSeek && m_durationSec > 0.0) {
+        int cardW = thumbW + 8;
+        int cardH = thumbH + 24;
+        int cardX = m_hoverMouseX - cardW / 2;
+        cardX = (std::max)(10, (std::min)(winWidth - cardW - 10, cardX));
+        int cardY = top - cardH - 10;
+
+        HBRUSH hCardBg = CreateSolidBrush(RGB(8, 16, 32));
+        HPEN hCardBorder = CreatePen(PS_SOLID, 1, RGB(0, 190, 255));
+        SelectObject(hdc, hCardBg);
+        SelectObject(hdc, hCardBorder);
+        RoundRect(hdc, cardX, cardY, cardX + cardW, cardY + cardH, 8, 8);
+        DeleteObject(hCardBg);
+        DeleteObject(hCardBorder);
+
+        if (pThumbBgra && !pThumbBgra->empty()) {
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = thumbW;
+            bmi.bmiHeader.biHeight = -thumbH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            StretchDIBits(
+                hdc, cardX + 4, cardY + 4, thumbW, thumbH,
+                0, 0, thumbW, thumbH,
+                pThumbBgra->data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        }
+
+        double hoverSec = m_hoverRatio * m_durationSec;
+        std::wstring hoverTimeStr = FormatTime(hoverSec);
+        RECT rcTimecode = { cardX, cardY + thumbH + 4, cardX + cardW, cardY + cardH };
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, RGB(0, 240, 255));
+        DrawTextW(hdc, hoverTimeStr.c_str(), -1, &rcTimecode, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+}
+
+void CUIOverlay::PaintCinePlayer(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH) {
+    int top = winHeight - m_overlayHeight;
+    int cy = top + m_overlayHeight / 2;
+
+    // 1. Sonic CinePlayer Brushed Gunmetal / Titanium Gradient
+    RECT rcBar = { 0, top, winWidth, winHeight };
+    TRIVERTEX vertex[2];
+    vertex[0].x     = 0;
+    vertex[0].y     = top;
+    vertex[0].Red   = 0x1600; // Gunmetal Titanium #16181e
+    vertex[0].Green = 0x1800;
+    vertex[0].Blue  = 0x1e00;
+    vertex[0].Alpha = 0x0000;
+
+    vertex[1].x     = winWidth;
+    vertex[1].y     = winHeight;
+    vertex[1].Red   = 0x2400; // Dark Slate Steel #242830
+    vertex[1].Green = 0x2800;
+    vertex[1].Blue  = 0x3000;
+    vertex[1].Alpha = 0x0000;
+
+    GRADIENT_RECT gRect = { 0, 1 };
+    GradientFill(hdc, vertex, 2, &gRect, 1, GRADIENT_FILL_RECT_V);
+
+    // Fine brushed-metal horizontal texture grain lines
+    HPEN hGrainPen = CreatePen(PS_SOLID, 1, RGB(38, 42, 50));
+    HGDIOBJ oldPen = SelectObject(hdc, hGrainPen);
+    for (int y = top + 2; y < winHeight; y += 4) {
+        MoveToEx(hdc, 0, y, NULL);
+        LineTo(hdc, winWidth, y);
+    }
+    SelectObject(hdc, oldPen);
+    DeleteObject(hGrainPen);
+
+    // Top border: Theater Gold rim line
+    HPEN hTopPen = CreatePen(PS_SOLID, 1, RGB(212, 175, 55));
+    oldPen = SelectObject(hdc, hTopPen);
+    MoveToEx(hdc, 0, top, NULL);
+    LineTo(hdc, winWidth, top);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hTopPen);
+
+    // 2. Cinema Transport Controls: Titanium buttons with Theater Gold accents
+    {
+        auto drawCineBtn = [&](const RECT& rc, bool isMain = false) {
+            HBRUSH hBg = CreateSolidBrush(RGB(28, 32, 40));
+            HPEN hPen = CreatePen(PS_SOLID, 1, isMain ? RGB(230, 185, 50) : RGB(80, 88, 105));
+            HGDIOBJ oB = SelectObject(hdc, hBg);
+            HGDIOBJ oP = SelectObject(hdc, hPen);
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 4, 4);
+            SelectObject(hdc, oB);
+            SelectObject(hdc, oP);
+            DeleteObject(hBg);
+            DeleteObject(hPen);
+        };
+
+        drawCineBtn(m_rcPlayButton, true);
+        DrawPlayPauseIcon(hdc, m_rcPlayButton);
+
+        drawCineBtn(m_rcPrevButton);
+        DrawPrevNextIcon(hdc, m_rcPrevButton, false);
+
+        drawCineBtn(m_rcStopButton);
+        DrawStopIcon(hdc, m_rcStopButton);
+
+        drawCineBtn(m_rcNextButton);
+        DrawPrevNextIcon(hdc, m_rcNextButton, true);
+    }
+
+    // 3. Sapphire Blue LED Digital Time Display at m_rcTimeText
+    {
+        RECT rcLed = m_rcTimeText;
+        HBRUSH hLedBg = CreateSolidBrush(RGB(12, 14, 18));
+        HPEN hLedPen = CreatePen(PS_SOLID, 1, RGB(45, 52, 65));
+        HGDIOBJ oB = SelectObject(hdc, hLedBg);
+        HGDIOBJ oP = SelectObject(hdc, hLedPen);
+        RoundRect(hdc, rcLed.left, rcLed.top, rcLed.right, rcLed.bottom, 4, 4);
+        SelectObject(hdc, oB);
+        SelectObject(hdc, oP);
+        DeleteObject(hLedBg);
+        DeleteObject(hLedPen);
+
+        // Sapphire blue LED glow text
+        HGDIOBJ hOldFont = SelectObject(hdc, m_hThumbFont);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(75, 170, 255));
+        std::wstring timeStr = FormatTime(m_currentSec) + L" / " + FormatTime(m_durationSec);
+        RECT rcText = rcLed;
+        rcText.left += 6;
+        rcText.right -= 30;
+        DrawTextW(hdc, timeStr.c_str(), -1, &rcText, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+        // Theater 35mm Scope badge
+        RECT rcBadge = { rcLed.right - 28, rcLed.top + 2, rcLed.right - 2, rcLed.bottom - 2 };
+        SetTextColor(hdc, RGB(225, 180, 50));
+        DrawTextW(hdc, L"35mm", -1, &rcBadge, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        SelectObject(hdc, hOldFont);
+    }
+
+    // 4. Seek Bar with 35mm Celluloid Film-Strip Notches
+    int barW = m_rcSeekBar.right - m_rcSeekBar.left;
+    int barH = m_rcSeekBar.bottom - m_rcSeekBar.top;
+    int barY = m_rcSeekBar.top;
+
+    if (barW > 0) {
+        // Track
+        RECT rcTrack = m_rcSeekBar;
+        HBRUSH hTrackBg = CreateSolidBrush(RGB(18, 20, 24));
+        HPEN hTrackBrd = CreatePen(PS_SOLID, 1, RGB(48, 54, 66));
+        SelectObject(hdc, hTrackBg);
+        SelectObject(hdc, hTrackBrd);
+        RoundRect(hdc, rcTrack.left, rcTrack.top, rcTrack.right, rcTrack.bottom, 3, 3);
+        DeleteObject(hTrackBg);
+        DeleteObject(hTrackBrd);
+
+        // Film-strip sprocket notches along track
+        HPEN hNotchPen = CreatePen(PS_SOLID, 1, RGB(65, 72, 85));
+        HGDIOBJ oP = SelectObject(hdc, hNotchPen);
+        for (int nx = m_rcSeekBar.left + 6; nx < m_rcSeekBar.right - 6; nx += 10) {
+            MoveToEx(hdc, nx, barY, NULL);
+            LineTo(hdc, nx, barY + 2);
+            MoveToEx(hdc, nx, barY + barH - 2, NULL);
+            LineTo(hdc, nx, barY + barH);
+        }
+        SelectObject(hdc, oP);
+        DeleteObject(hNotchPen);
+
+        // Progress Fill in Warm Theater Gold
+        double ratio = 0.0;
+        if (m_isScrubbing) ratio = m_scrubRatio;
+        else if (m_durationSec > 0.0) ratio = m_currentSec / m_durationSec;
+        ratio = (std::max)(0.0, (std::min)(1.0, ratio));
+
+        int fillW = (int)(barW * ratio);
+        if (fillW > 0) {
+            RECT rcFill = { m_rcSeekBar.left, barY + 1, m_rcSeekBar.left + fillW, barY + barH - 1 };
+            HBRUSH hFill = CreateSolidBrush(RGB(230, 180, 45));
+            SelectObject(hdc, hFill);
+            SelectObject(hdc, (HPEN)GetStockObject(NULL_PEN));
+            RoundRect(hdc, rcFill.left, rcFill.top, rcFill.right, rcFill.bottom, 2, 2);
+            DeleteObject(hFill);
+        }
+
+        // Chapters
+        for (double cr : m_chapterRatios) {
+            if (cr >= 0.0 && cr <= 1.0) {
+                int cx2 = m_rcSeekBar.left + (int)(cr * barW);
+                RECT rcCh = { cx2 - 1, barY - 1, cx2 + 1, barY + barH + 1 };
+                HBRUSH hChB = CreateSolidBrush(RGB(100, 190, 255));
+                FillRect(hdc, &rcCh, hChB);
+                DeleteObject(hChB);
+            }
+        }
+
+        // Bookmarks
+        for (double br : m_bookmarkRatios) {
+            if (br >= 0.0 && br <= 1.0) {
+                int bx = m_rcSeekBar.left + (int)(br * barW);
+                POINT diamond[4] = { { bx, barY - 3 }, { bx + 3, barY + barH/2 }, { bx, barY + barH + 3 }, { bx - 3, barY + barH/2 } };
+                HBRUSH hBmB = CreateSolidBrush(RGB(245, 195, 55));
+                HGDIOBJ oldBmB = SelectObject(hdc, hBmB);
+                HPEN hBmP = CreatePen(PS_SOLID, 1, RGB(180, 130, 0));
+                HGDIOBJ oldBmP = SelectObject(hdc, hBmP);
+                Polygon(hdc, diamond, 4);
+                SelectObject(hdc, oldBmB);
+                SelectObject(hdc, oldBmP);
+                DeleteObject(hBmB);
+                DeleteObject(hBmP);
+            }
+        }
+
+        // Cinemascope Thumb
+        int thumbX = m_rcSeekBar.left + fillW;
+        int thumbY = barY + barH / 2;
+        int tr = 6;
+        HBRUSH hThumbBg = CreateSolidBrush(RGB(245, 195, 55));
+        HPEN hThumbPen = CreatePen(PS_SOLID, 2, RGB(255, 235, 160));
+        SelectObject(hdc, hThumbBg);
+        SelectObject(hdc, hThumbPen);
+        Ellipse(hdc, thumbX - tr, thumbY - tr, thumbX + tr, thumbY + tr);
+        DeleteObject(hThumbBg);
+        DeleteObject(hThumbPen);
+    }
+
+    // 5. Volume Slider with Gold Accents
+    int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
+    int vH = 4;
+    int vY = (m_rcVolumeSlider.top + m_rcVolumeSlider.bottom - vH) / 2;
+    RECT rcVTrack = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.right, vY + vH };
+    HBRUSH hVTrackBg = CreateSolidBrush(RGB(22, 24, 30));
+    FillRect(hdc, &rcVTrack, hVTrackBg);
+    DeleteObject(hVTrackBg);
+
+    float effectiveVol = m_isMuted ? 0.0f : m_volume;
+    int vFillW = (int)(vW * effectiveVol);
+    if (vFillW > 0) {
+        RECT rcVFill = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.left + vFillW, vY + vH };
+        HBRUSH hVFill = CreateSolidBrush(RGB(230, 180, 45));
+        FillRect(hdc, &rcVFill, hVFill);
+        DeleteObject(hVFill);
+    }
+
+    // 6. Right Control Badges
+    DrawSpeakerIcon(hdc, m_rcMuteButton);
+
+    // Playlist button
+    {
+        HBRUSH hPlBg = CreateSolidBrush(RGB(26, 30, 38));
+        HPEN hPlBrd = CreatePen(PS_SOLID, 1, m_showPlaylist ? RGB(235, 185, 50) : RGB(60, 68, 80));
+        SelectObject(hdc, hPlBg);
+        SelectObject(hdc, hPlBrd);
+        RoundRect(hdc, m_rcPlaylistToggleBtn.left, m_rcPlaylistToggleBtn.top, m_rcPlaylistToggleBtn.right, m_rcPlaylistToggleBtn.bottom, 4, 4);
+        DeleteObject(hPlBg);
+        DeleteObject(hPlBrd);
+
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, m_showPlaylist ? RGB(245, 195, 55) : RGB(190, 195, 205));
+        DrawTextW(hdc, L"LIST", -1, &m_rcPlaylistToggleBtn, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    // Skin Badge
+    {
+        HBRUSH hSkinBg = CreateSolidBrush(RGB(26, 30, 38));
+        HPEN hSkinBrd = CreatePen(PS_SOLID, 1, RGB(212, 175, 55));
+        SelectObject(hdc, hSkinBg);
+        SelectObject(hdc, hSkinBrd);
+        RoundRect(hdc, m_rcSkinButton.left, m_rcSkinButton.top, m_rcSkinButton.right, m_rcSkinButton.bottom, 4, 4);
+        DeleteObject(hSkinBg);
+        DeleteObject(hSkinBrd);
+
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, RGB(245, 195, 55));
+        DrawTextW(hdc, L"CINEPLAYER", -1, &m_rcSkinButton, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    // Fullscreen
+    DrawFullscreenIcon(hdc, m_rcFullscreenButton);
+
+    // 7. Hover Preview Thumbnail Card
+    if (m_isHoveringSeek && m_durationSec > 0.0) {
+        int cardW = thumbW + 8;
+        int cardH = thumbH + 24;
+        int cardX = m_hoverMouseX - cardW / 2;
+        cardX = (std::max)(10, (std::min)(winWidth - cardW - 10, cardX));
+        int cardY = top - cardH - 10;
+
+        HBRUSH hCardBg = CreateSolidBrush(RGB(14, 16, 20));
+        HPEN hCardBorder = CreatePen(PS_SOLID, 1, RGB(212, 175, 55));
+        SelectObject(hdc, hCardBg);
+        SelectObject(hdc, hCardBorder);
+        RoundRect(hdc, cardX, cardY, cardX + cardW, cardY + cardH, 8, 8);
+        DeleteObject(hCardBg);
+        DeleteObject(hCardBorder);
+
+        if (pThumbBgra && !pThumbBgra->empty()) {
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = thumbW;
+            bmi.bmiHeader.biHeight = -thumbH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            StretchDIBits(
+                hdc, cardX + 4, cardY + 4, thumbW, thumbH,
+                0, 0, thumbW, thumbH,
+                pThumbBgra->data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        }
+
+        double hoverSec = m_hoverRatio * m_durationSec;
+        std::wstring hoverTimeStr = FormatTime(hoverSec);
+        RECT rcTimecode = { cardX, cardY + thumbH + 4, cardX + cardW, cardY + cardH };
+        SelectObject(hdc, m_hThumbFont);
+        SetTextColor(hdc, RGB(245, 195, 55));
+        DrawTextW(hdc, hoverTimeStr.c_str(), -1, &rcTimecode, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
 }

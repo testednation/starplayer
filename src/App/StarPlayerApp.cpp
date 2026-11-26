@@ -45,7 +45,8 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_autoDeinterlace(true), m_userDeinterlaceSet(false),
       m_compareMode(false), m_compareEngine(nullptr),
       m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
-      m_isDraggingCanvas(false) {
+      m_isDraggingCanvas(false),
+      m_isBossHidden(false), m_bossPrePaused(false), m_bossPreVolume(1.0f) {
     ZeroMemory(&m_dragLastMouse, sizeof(m_dragLastMouse));
     ZeroMemory(&m_savedDevMode, sizeof(m_savedDevMode));
     ZeroMemory(&m_rcRestore, sizeof(m_rcRestore));
@@ -629,6 +630,17 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             TrimCurrentVideo();
             return true;
         }
+        if (isShiftDown) { // Shift + T: CyberLink TrueTheater Lighting (CLEV)
+            PixelShaderEffect cur = m_playerEngine.GetVideoRenderer()->GetPixelShader();
+            PixelShaderEffect next = (cur == SHADER_TRUETHEATER_LIGHTING) ? SHADER_NONE : SHADER_TRUETHEATER_LIGHTING;
+            m_playerEngine.GetVideoRenderer()->SetPixelShader(next);
+            std::wstring osd = L"Pixel Shader: ";
+            osd += m_playerEngine.GetVideoRenderer()->GetPixelShaderName();
+            m_uiOverlay.ShowOSD(osd);
+            m_uiOverlay.SetBraviaEngineMode(m_playerEngine.GetVideoRenderer()->GetPixelShaderName());
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         ToggleAlwaysOnTop();
         return true;
 
@@ -666,8 +678,8 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         if (isShiftDown) {
-            m_playerEngine.ToggleNoiseReduction();
-            m_uiOverlay.ShowOSD(m_playerEngine.IsNoiseReductionEnabled() ? L"Audio Noise Reduction: ON" : L"Audio Noise Reduction: OFF");
+            m_playerEngine.ToggleDialogueClarifier();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsDialogueClarifierEnabled() ? L"Dialogue Clarifier (CyberLink): ON" : L"Dialogue Clarifier: OFF");
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
@@ -892,9 +904,7 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         if (isCtrlDown) {
-            bool added = m_playerEngine.ToggleBookmark();
-            m_uiOverlay.ShowOSD(added ? L"Bookmark Added" : L"Bookmark Removed");
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            ToggleBossKey();
             return true;
         }
         if (isShiftDown) {
@@ -995,6 +1005,12 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
                 m_uiOverlay.ShowOSD(L"Snapshot Saved & Copied to Clipboard");
             }
             m_uiOverlay.SetVisible(true);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
+        if (isShiftDown) { // Shift + S: CyberLink Headphone 3D Virtual Surround (CLHP)
+            m_playerEngine.ToggleVirtualSurround();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsVirtualSurroundEnabled() ? L"Headphone 3D Virtual Surround (CLHP): ON" : L"Headphone Surround: OFF");
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
@@ -1232,6 +1248,17 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             } else {
                 GenerateStoryboard();
             }
+            return true;
+        }
+        if (isShiftDown) { // Shift + G: Sonic CinePlayer 35mm Celluloid Film Grain
+            PixelShaderEffect cur = m_playerEngine.GetVideoRenderer()->GetPixelShader();
+            PixelShaderEffect next = (cur == SHADER_35MM_FILM_GRAIN) ? SHADER_NONE : SHADER_35MM_FILM_GRAIN;
+            m_playerEngine.GetVideoRenderer()->SetPixelShader(next);
+            std::wstring osd = L"Pixel Shader: ";
+            osd += m_playerEngine.GetVideoRenderer()->GetPixelShaderName();
+            m_uiOverlay.ShowOSD(osd);
+            m_uiOverlay.SetBraviaEngineMode(m_playerEngine.GetVideoRenderer()->GetPixelShaderName());
+            InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
         break;
@@ -1660,7 +1687,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6510: m_uiOverlay.SetSkin(SKIN_MODERN_DARK); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6511: m_uiOverlay.SetSkin(SKIN_WMP_CLASSIC); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6512: m_uiOverlay.SetSkin(SKIN_MINIMAL_COMPACT); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
-        case 6800: case 6801: case 6802: case 6803: case 6804: case 6805: case 6806: case 6807: case 6808: case 6809: case 6810: case 6811: case 6812: case 6813: case 6814: {
+        case 6800: case 6801: case 6802: case 6803: case 6804: case 6805: case 6806: case 6807: case 6808: case 6809: case 6810: case 6811: case 6812: case 6813: case 6814: case 6815: case 6816: {
             PixelShaderEffect effect = (PixelShaderEffect)(cmdId - 6800);
             m_playerEngine.GetVideoRenderer()->SetPixelShader(effect);
             std::wstring osd = L"Pixel Shader: ";
@@ -1685,6 +1712,18 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6273: {
             m_playerEngine.ToggleCrystality();
             m_uiOverlay.ShowOSD(m_playerEngine.IsCrystalityEnabled() ? L"Crystality: ON" : L"Crystality: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 6274: {
+            m_playerEngine.ToggleDialogueClarifier();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsDialogueClarifierEnabled() ? L"Dialogue Clarifier (CyberLink): ON" : L"Dialogue Clarifier: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 6275: {
+            m_playerEngine.ToggleVirtualSurround();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsVirtualSurroundEnabled() ? L"Headphone 3D Virtual Surround (CLHP): ON" : L"Headphone Surround: OFF");
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1716,15 +1755,21 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6517: m_uiOverlay.SetSkin(SKIN_VLC); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6518: m_uiOverlay.SetSkin(SKIN_QUICKTIME); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6519: m_uiOverlay.SetSkin(SKIN_SONY_XPERIA); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6530: m_uiOverlay.SetSkin(SKIN_POWERDVD); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6531: m_uiOverlay.SetSkin(SKIN_CINEPLAYER); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6509: ToggleBossKey(); return 0;
         case 6227: m_playerEngine.TogglePalindromeLoop(); m_uiOverlay.ShowOSD(m_playerEngine.IsPalindromeLoop() ? L"QuickTime Loop: Palindrome (Bounce)" : L"QuickTime Loop: Standard"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6508: MinimizeToTray(); return 0;
 
-        // Aspect Ratio presets (6700..6704)
+        // Aspect Ratio presets (6700..6707)
         case 6700: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_ORIGINAL); m_uiOverlay.ShowOSD(L"Aspect Ratio: Original (Auto)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6701: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_16_9); m_uiOverlay.ShowOSD(L"Aspect Ratio: 16:9 (Widescreen)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6702: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_4_3); m_uiOverlay.ShowOSD(L"Aspect Ratio: 4:3 (Standard TV)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6703: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_21_9); m_uiOverlay.ShowOSD(L"Aspect Ratio: 21:9 (UltraWide)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6704: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_FILL); m_uiOverlay.ShowOSD(L"Aspect Ratio: Fill / Stretch"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6705: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_CINEMASCOPE_235); m_uiOverlay.ShowOSD(L"Aspect Ratio: CinemaScope (2.35:1)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6706: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_CINEMASCOPE_240); m_uiOverlay.ShowOSD(L"Aspect Ratio: CinemaScope (2.40:1 Anamorphic)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6707: m_playerEngine.GetVideoRenderer()->SetAspectRatioMode(ASPECT_TRUETHEATER_STRETCH); m_uiOverlay.ShowOSD(L"Aspect Ratio: TrueTheater Non-Linear Stretch (16:9)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
 
         // KMPlayer Deinterlacing (6720..6723)
         case 6720: m_userDeinterlaceSet = true; m_playerEngine.GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_OFF); m_uiOverlay.ShowOSD(L"Deinterlace: Off"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
@@ -2479,9 +2524,19 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_HOTKEY:
+        if (wParam == 9001) {
+            ToggleBossKey();
+            return 0;
+        }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_DESTROY:
+        if (m_isBossHidden) {
+            UnregisterHotKey(m_hwnd, 9001);
+            m_isBossHidden = false;
+        }
         SaveWindowSettings();
         SaveBookmarks();
         SavePlaybackPosition();
@@ -3727,6 +3782,43 @@ double CStarPlayerApp::CheckAndResumePlayback(const std::wstring& path) {
     return 0.0;
 }
 
+void CStarPlayerApp::ToggleBossKey() {
+    if (!m_isBossHidden) {
+        m_bossPrePaused = !m_playerEngine.IsPlaying();
+        m_bossPreVolume = m_playerEngine.GetVolume();
+        m_playerEngine.Pause();
+        m_playerEngine.SetMuted(true);
+        ShowWindow(m_hwnd, SW_HIDE);
+        m_isBossHidden = true;
+        RegisterHotKey(m_hwnd, 9001, MOD_CONTROL, 'B');
+    } else {
+        UnregisterHotKey(m_hwnd, 9001);
+        m_isBossHidden = false;
+        ShowWindow(m_hwnd, SW_SHOW);
+        SetForegroundWindow(m_hwnd);
+        m_playerEngine.SetMuted(false);
+        m_playerEngine.SetVolume(m_bossPreVolume);
+        if (!m_bossPrePaused) {
+            m_playerEngine.Play();
+        }
+        m_uiOverlay.ShowOSD(L"Boss Key: Playback Restored");
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::SaveSmartResume() {
+    SavePlaybackPosition();
+}
+
+void CStarPlayerApp::CheckAndApplySmartResume() {
+    if (!m_currentFile.empty()) {
+        double pos = CheckAndResumePlayback(m_currentFile);
+        if (pos > 0.0) {
+            m_playerEngine.Seek(pos / (std::max)(1.0, m_playerEngine.GetDuration()));
+        }
+    }
+}
+
 void CStarPlayerApp::AddRecentFile(const std::wstring& path) {
     std::vector<std::wstring> recents = GetRecentFiles();
     recents.erase(std::remove(recents.begin(), recents.end(), path), recents.end());
@@ -3866,6 +3958,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hAudioMenu, 6271, L"Audio Noise Reduction (Hiss / Hum Filter)", L"Shift+D", m_playerEngine.IsNoiseReductionEnabled());
     menu.AddItem(hAudioMenu, 6272, L"Voice Emphasis (Dialogue Clarity)", L"Shift+A", m_playerEngine.IsVoiceEmphasisEnabled());
     menu.AddItem(hAudioMenu, 6273, L"Crystality (Harmonic Exciter)", L"Shift+Y", m_playerEngine.IsCrystalityEnabled());
+    menu.AddItem(hAudioMenu, 6274, L"CyberLink Dialogue Clarifier (Speech Lift)", L"Shift+D", m_playerEngine.IsDialogueClarifierEnabled());
+    menu.AddItem(hAudioMenu, 6275, L"CyberLink Headphone 3D Virtual Surround (CLHP)", L"Shift+S", m_playerEngine.IsVirtualSurroundEnabled());
     menu.AddSeparator(hAudioMenu);
 
     HMENU hEqMenu = menu.CreateSubMenu();
@@ -3951,6 +4045,9 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hArMenu, 6702, L"4:3 (Standard TV)", L"", (curAr == ASPECT_4_3));
     menu.AddItem(hArMenu, 6703, L"21:9 (UltraWide Cinema)", L"", (curAr == ASPECT_21_9));
     menu.AddItem(hArMenu, 6704, L"Fill / Stretch to Window", L"", (curAr == ASPECT_FILL));
+    menu.AddItem(hArMenu, 6705, L"CinemaScope 2.35:1 (Ultra-Widescreen)", L"", (curAr == ASPECT_CINEMASCOPE_235));
+    menu.AddItem(hArMenu, 6706, L"CinemaScope 2.40:1 (Anamorphic Matte)", L"", (curAr == ASPECT_CINEMASCOPE_240));
+    menu.AddItem(hArMenu, 6707, L"CyberLink TrueTheater Panoramic Stretch (4:3->16:9)", L"", (curAr == ASPECT_TRUETHEATER_STRETCH));
     menu.AddSubMenu(hVideoMenu, hArMenu, L"Aspect Ratio", L"Shift+A");
     menu.AddSeparator(hVideoMenu);
 
@@ -3989,6 +4086,9 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hShaderMenu, 6812, L"Sony Mobile BRAVIA Engine (Live Colour + S-Curve)", L"Shift+B", (curShader == SHADER_BRAVIA_ENGINE));
     menu.AddItem(hShaderMenu, 6813, L"Sony Mobile BRAVIA Engine 2 (Adaptive Tonecurve & Deep Black)", L"", (curShader == SHADER_BRAVIA_ENGINE_2));
     menu.AddItem(hShaderMenu, 6814, L"Sony X-Reality for Mobile (Super-Resolution Detail Synthesis)", L"", (curShader == SHADER_X_REALITY));
+    menu.AddSeparator(hShaderMenu);
+    menu.AddItem(hShaderMenu, 6815, L"CyberLink TrueTheater Lighting (CLEV Dynamic Luma)", L"Shift+T", (curShader == SHADER_TRUETHEATER_LIGHTING));
+    menu.AddItem(hShaderMenu, 6816, L"Sonic CinePlayer 35mm Celluloid Film Grain", L"Shift+G", (curShader == SHADER_35MM_FILM_GRAIN));
     menu.AddSubMenu(hVideoMenu, hShaderMenu, L"Pixel Shaders / Post-Processing", L"Ctrl+P");
     menu.AddSeparator(hVideoMenu);
 
@@ -4111,8 +4211,11 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hSkinMenu, 6517, L"VLC Minimalist (Safety Orange)", L"", (m_uiOverlay.GetSkin() == SKIN_VLC));
     menu.AddItem(hSkinMenu, 6518, L"QuickTime 7 Pro (Brushed Metal & Cobalt)", L"", (m_uiOverlay.GetSkin() == SKIN_QUICKTIME));
     menu.AddItem(hSkinMenu, 6519, L"Sony Xperia Album (Obsidian & BRAVIA)", L"", (m_uiOverlay.GetSkin() == SKIN_SONY_XPERIA));
+    menu.AddItem(hSkinMenu, 6530, L"CyberLink PowerDVD (Cobalt Blue & Chrome Disc)", L"", (m_uiOverlay.GetSkin() == SKIN_POWERDVD));
+    menu.AddItem(hSkinMenu, 6531, L"Sonic CinePlayer (Gunmetal & Sapphire LED)", L"", (m_uiOverlay.GetSkin() == SKIN_CINEPLAYER));
     menu.AddSubMenu(hViewMenu, hSkinMenu, L"Skin", L"K");
     menu.AddSeparator(hViewMenu);
+    menu.AddItem(hViewMenu, 6509, L"WinDVD Boss Key (Panic Hide & Mute)", L"Ctrl+B");
     menu.AddItem(hViewMenu, 6508, L"Minimize to Notification Area (Tray)", L"Ctrl+H");
     menu.AddSubMenu(hRoot, hViewMenu, L"&View");
 

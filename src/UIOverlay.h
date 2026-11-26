@@ -14,7 +14,10 @@ enum SkinType {
     SKIN_WINAMP,
     SKIN_VLC,
     SKIN_QUICKTIME,
-    SKIN_SONY_XPERIA
+    SKIN_SONY_XPERIA,
+    SKIN_POWERDVD,
+    SKIN_CINEPLAYER,
+    SKIN_COUNT
 };
 
 class CUIOverlay {
@@ -314,6 +317,8 @@ private:
     void PaintVLC(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintQuickTime(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintSonyXperia(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
+    void PaintPowerDVD(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
+    void PaintCinePlayer(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
 
     void DrawStatsHUD(HDC hdc, int winWidth, int winHeight);
     std::wstring GetHoverMarkerLabel(double hoverRatio) const;

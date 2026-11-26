@@ -26,6 +26,8 @@ enum PixelShaderEffect {
     SHADER_BRAVIA_ENGINE,   // Sony Mobile BRAVIA Engine (Contrast S-Curve + Live Colour)
     SHADER_BRAVIA_ENGINE_2, // Sony Mobile BRAVIA Engine 2 (Adaptive Tone Curve + Edge Sharpen + Triluminos)
     SHADER_X_REALITY,       // Sony X-Reality for Mobile (Super Resolution + Texture Detail Reconstruction)
+    SHADER_TRUETHEATER_LIGHTING, // CyberLink PowerDVD TrueTheater Lighting & CLEV (Dynamic Contrast & Detail)
+    SHADER_35MM_FILM_GRAIN,      // Sonic CinePlayer 35mm Celluloid Film Grain Simulation
     SHADER_COUNT
 };
 
@@ -34,6 +36,9 @@ enum AspectRatioMode {
     ASPECT_16_9,
     ASPECT_4_3,
     ASPECT_21_9,
+    ASPECT_CINEMASCOPE_235,     // Sonic CinePlayer 2.35:1 Anamorphic CinemaScope
+    ASPECT_CINEMASCOPE_240,     // Modern Theatrical 2.40:1 Anamorphic
+    ASPECT_TRUETHEATER_STRETCH, // CyberLink PowerDVD TrueTheater Smart Non-linear Stretch
     ASPECT_FILL,
     ASPECT_COUNT
 };

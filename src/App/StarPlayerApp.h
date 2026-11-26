@@ -148,6 +148,15 @@ private:
     bool m_isDraggingCanvas;
     POINT m_dragLastMouse;
 
+    // CinePlayer, PowerDVD & WinDVD Suite
+    void ToggleBossKey();
+    bool m_isBossHidden;
+    bool m_bossPrePaused;
+    float m_bossPreVolume;
+
+    void SaveSmartResume();
+    void CheckAndApplySmartResume();
+
     // Subtitle styling & Custom EQ (v1.13)
     void ShowEqEditor();
     void ToggleSubtitleBold();

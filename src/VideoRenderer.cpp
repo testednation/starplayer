@@ -74,6 +74,9 @@ const wchar_t* CVideoRenderer::GetAspectRatioName(AspectRatioMode mode) {
     case ASPECT_16_9: return L"16:9 (Widescreen)";
     case ASPECT_4_3: return L"4:3 (Standard TV)";
     case ASPECT_21_9: return L"21:9 (UltraWide Cinema)";
+    case ASPECT_CINEMASCOPE_235: return L"CinemaScope 2.35:1 (Anamorphic)";
+    case ASPECT_CINEMASCOPE_240: return L"CinemaScope 2.40:1 (Theatrical)";
+    case ASPECT_TRUETHEATER_STRETCH: return L"PowerDVD TrueTheater Stretch (Smart 4:3->16:9)";
     case ASPECT_FILL: return L"Fill / Stretch to Window";
     default: return L"Original (Auto)";
     }
@@ -97,6 +100,9 @@ RECT CVideoRenderer::CalculateLetterboxRect(int destW, int destH, int srcW, int 
     if (ar == ASPECT_16_9) srcAspect = 16.0 / 9.0;
     else if (ar == ASPECT_4_3) srcAspect = 4.0 / 3.0;
     else if (ar == ASPECT_21_9) srcAspect = 21.0 / 9.0;
+    else if (ar == ASPECT_CINEMASCOPE_235) srcAspect = 2.35;
+    else if (ar == ASPECT_CINEMASCOPE_240) srcAspect = 2.40;
+    else if (ar == ASPECT_TRUETHEATER_STRETCH) srcAspect = 16.0 / 9.0;
 
     double destAspect = (double)destW / (double)destH;
 
@@ -184,6 +190,8 @@ const wchar_t* CVideoRenderer::GetPixelShaderName(PixelShaderEffect shader) {
     case SHADER_BRAVIA_ENGINE: return L"Sony Mobile BRAVIA Engine (Contrast & Triluminos)";
     case SHADER_BRAVIA_ENGINE_2: return L"Sony Mobile BRAVIA Engine 2 (Adaptive Tone Curve & Clarity)";
     case SHADER_X_REALITY: return L"Sony X-Reality (Super Resolution & Detail)";
+    case SHADER_TRUETHEATER_LIGHTING: return L"PowerDVD TrueTheater Lighting & CLEV (Dynamic Contrast)";
+    case SHADER_35MM_FILM_GRAIN: return L"CinePlayer 35mm Celluloid Film Grain Simulation";
     default: return L"None (Disabled)";
     }
 }
@@ -624,6 +632,71 @@ void CVideoRenderer::ApplyPixelShader(uint8_t* pData, int width, int height) {
         }
     }
 
+    if (shader == SHADER_TRUETHEATER_LIGHTING) {
+        // CyberLink PowerDVD TrueTheater Lighting & CLEV (Dynamic Contrast & Shadow Detail)
+        int total = width * height;
+        for (int i = 0; i < total; i++) {
+            uint32_t px = src[i];
+            uint8_t a = (px >> 24) & 0xFF;
+            float r = (float)((px >> 16) & 0xFF);
+            float g = (float)((px >> 8) & 0xFF);
+            float b = (float)(px & 0xFF);
+
+            float Y = 0.299f * r + 0.587f * g + 0.114f * b;
+            float yNorm = Y / 255.0f;
+            // Adaptive S-curve with midtone luma lift
+            float yBoost = yNorm + 0.16f * sinf(3.14159265f * yNorm) * (1.0f - 0.45f * yNorm);
+            float scale = (Y > 1.0f) ? (yBoost * 255.0f / Y) : 1.0f;
+
+            // 8% vibrance lift
+            float rOut = (r - Y) * 1.08f + Y * scale;
+            float gOut = (g - Y) * 1.08f + Y * scale;
+            float bOut = (b - Y) * 1.08f + Y * scale;
+
+            int ir = (std::max)(0, (std::min)(255, (int)(rOut + 0.5f)));
+            int ig = (std::max)(0, (std::min)(255, (int)(gOut + 0.5f)));
+            int ib = (std::max)(0, (std::min)(255, (int)(bOut + 0.5f)));
+            dst[i] = (a << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+        return;
+    }
+
+    if (shader == SHADER_35MM_FILM_GRAIN) {
+        // Sonic CinePlayer 35mm Celluloid Film Grain Simulation
+        static uint32_t s_grainFrame = 0;
+        s_grainFrame++;
+        uint32_t fSeed = s_grainFrame * 1664525u + 1013904223u;
+
+        for (int y = 0; y < height; y++) {
+            int rowOffset = y * width;
+            uint32_t ySeed = fSeed ^ (uint32_t)(y * 1999);
+            for (int x = 0; x < width; x++) {
+                uint32_t px = src[rowOffset + x];
+                uint8_t a = (px >> 24) & 0xFF;
+                int r = (px >> 16) & 0xFF;
+                int g = (px >> 8) & 0xFF;
+                int b = px & 0xFF;
+
+                // High-performance Xorshift hash
+                uint32_t h = ySeed ^ (uint32_t)(x * 7919);
+                h ^= (h << 13); h ^= (h >> 17); h ^= (h << 5);
+                int grain = ((int)(h & 0x1F) - 15); // -15 to +16
+
+                // Film grain is most prominent in midtones, subtle in highlights
+                int Y = (r * 77 + g * 150 + b * 29) >> 8;
+                float weight = 1.0f - fabsf((float)Y - 110.0f) / 140.0f;
+                if (weight < 0.2f) weight = 0.2f;
+
+                int gVal = (int)(grain * weight);
+                r = (std::max)(0, (std::min)(255, r + gVal));
+                g = (std::max)(0, (std::min)(255, g + gVal));
+                b = (std::max)(0, (std::min)(255, b + gVal));
+                dst[rowOffset + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return;
+    }
+
     if (shader == SHADER_3DNR) {
         if (m_prevFrameBuf.size() != totalBytes) m_prevFrameBuf.resize(totalBytes);
         memcpy(m_prevFrameBuf.data(), pData, totalBytes);
@@ -969,6 +1042,33 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
                 for (int x = 0; x < W; ++x) {
                     dst32[(W - 1 - x) * H + y] = src32[y * W + x];
                 }
+            }
+        }
+        pSrc = m_transformedFrameData.data();
+    }
+
+    // CyberLink TrueTheater Smart Non-linear Stretch (center undistorted, edges stretched)
+    if (m_aspectRatioMode.load() == ASPECT_TRUETHEATER_STRETCH && effW > 10 && effH > 10) {
+        if (m_transformedFrameData.size() != (size_t)effW * effH * 4) {
+            m_transformedFrameData.resize((size_t)effW * effH * 4);
+        }
+        const uint32_t* srcRow = (const uint32_t*)pSrc;
+        uint32_t* dstRow = (uint32_t*)m_transformedFrameData.data();
+        float halfW = (float)effW * 0.5f;
+
+        std::vector<int> srcXMap(effW);
+        for (int x = 0; x < effW; ++x) {
+            float xNorm = ((float)x - halfW) / halfW;
+            float srcNorm = xNorm * (0.72f + 0.28f * xNorm * xNorm);
+            float sx = (srcNorm * halfW) + halfW;
+            srcXMap[x] = (std::max)(0, (std::min)(effW - 1, (int)roundf(sx)));
+        }
+
+        for (int y = 0; y < effH; ++y) {
+            const uint32_t* sLine = srcRow + (size_t)y * effW;
+            uint32_t* dLine = dstRow + (size_t)y * effW;
+            for (int x = 0; x < effW; ++x) {
+                dLine[x] = sLine[srcXMap[x]];
             }
         }
         pSrc = m_transformedFrameData.data();

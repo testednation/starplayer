@@ -275,6 +275,13 @@ public:
     void ToggleCrystality() { m_audioRenderer.ToggleCrystality(); }
     bool IsCrystalityEnabled() const { return m_audioRenderer.IsCrystalityEnabled(); }
 
+    // CyberLink & WinDVD Audio Enhancements (Headphone Virtual Surround & Dialogue Clarifier)
+    void ToggleVirtualSurround() { m_audioRenderer.ToggleVirtualSurround(); }
+    bool IsVirtualSurroundEnabled() const { return m_audioRenderer.IsVirtualSurroundEnabled(); }
+
+    void ToggleDialogueClarifier() { m_audioRenderer.ToggleDialogueClarifier(); }
+    bool IsDialogueClarifierEnabled() const { return m_audioRenderer.IsDialogueClarifierEnabled(); }
+
     // 10-Band Audio Equalizer & Real-time Spectrum
     int CycleEqualizer() { return m_audioRenderer.CycleEqualizer(); }
     void SetEqualizerPreset(int preset) { m_audioRenderer.SetEqualizerPreset(preset); }

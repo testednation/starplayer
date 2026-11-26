@@ -9,6 +9,9 @@ CAudioRenderer::CAudioRenderer()
       m_noiseReductionEnabled(false),
       m_voiceEmphasisEnabled(false),
       m_crystalityEnabled(false),
+      m_virtualSurroundEnabled(false),
+      m_dialogueClarifierEnabled(false),
+      m_surroundDelayPos(0),
       m_eqPreset(EQ_FLAT), m_lastSampleRate(48000),
       m_speed(1.0f), m_pitchPreserve(true),
       m_fifoReadPos(0), m_audioThreadRunning(false),
@@ -367,7 +370,59 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
-    // 5. Volume Normalizer
+    // 5. WinDVD / PowerDVD Dialogue Clarifier (dialogue band boost & intelligibility)
+    if (m_dialogueClarifierEnabled.load()) {
+        if ((int)m_dialogueFilters.size() < outChannels) {
+            m_dialogueFilters.resize(outChannels);
+            float wD = 2.0f * 3.1415926535f * 1800.0f / (float)outSampleRate;
+            float alphaD = sinf(wD) / (2.0f * 0.85f);
+            float coswD = cosf(wD);
+            float A = powf(10.0f, 6.5f / 40.0f);
+            float b0D = 1.0f + alphaD * A, b1D = -2.0f * coswD, b2D = 1.0f - alphaD * A;
+            float a0D = 1.0f + alphaD / A, a1D = -2.0f * coswD, a2D = 1.0f - alphaD / A;
+            for (int ch = 0; ch < outChannels; ch++) {
+                m_dialogueFilters[ch].b0 = b0D / a0D; m_dialogueFilters[ch].b1 = b1D / a0D; m_dialogueFilters[ch].b2 = b2D / a0D;
+                m_dialogueFilters[ch].a1 = a1D / a0D; m_dialogueFilters[ch].a2 = a2D / a0D;
+            }
+        }
+        for (int ch = 0; ch < outChannels; ch++) {
+            for (int s = 0; s < srcFrames; s++) {
+                int idx = s * outChannels + ch;
+                pSamples[idx] = m_dialogueFilters[ch].Process(pSamples[idx]);
+            }
+        }
+    }
+
+    // 6. CyberLink Headphone (CLHP) / 3D Virtual Surround
+    if (m_virtualSurroundEnabled.load() && outChannels >= 2) {
+        const int DELAY_SAMPLES = (int)(0.00028f * outSampleRate);
+        const int RING_SIZE = (std::max)(128, DELAY_SAMPLES * 4);
+        if ((int)m_surroundDelayRingL.size() != RING_SIZE) {
+            m_surroundDelayRingL.assign(RING_SIZE, 0.0f);
+            m_surroundDelayRingR.assign(RING_SIZE, 0.0f);
+            m_surroundDelayPos = 0;
+        }
+
+        for (int s = 0; s < srcFrames; s++) {
+            int idxL = s * outChannels + 0;
+            int idxR = s * outChannels + 1;
+            float inL = pSamples[idxL];
+            float inR = pSamples[idxR];
+
+            int readPos = (m_surroundDelayPos - DELAY_SAMPLES + RING_SIZE) % RING_SIZE;
+            float crossL = m_surroundDelayRingR[readPos] * 0.32f;
+            float crossR = m_surroundDelayRingL[readPos] * 0.32f;
+
+            m_surroundDelayRingL[m_surroundDelayPos] = inL;
+            m_surroundDelayRingR[m_surroundDelayPos] = inR;
+            m_surroundDelayPos = (m_surroundDelayPos + 1) % RING_SIZE;
+
+            pSamples[idxL] = inL * 0.82f + crossL;
+            pSamples[idxR] = inR * 0.82f + crossR;
+        }
+    }
+
+    // 7. Volume Normalizer
     if (m_normalizerEnabled.load()) {
         float peak = 0.0001f;
         for (int i = 0; i < totalFloats; i++) {
