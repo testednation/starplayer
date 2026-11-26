@@ -649,7 +649,42 @@ const wchar_t* CVideoRenderer::CycleDeinterlaceMode() {
 
 void CVideoRenderer::AdjustZoom(float delta) {
     float cur = m_zoomFactor.load() + delta;
-    m_zoomFactor = (std::max)(0.5f, (std::min)(3.0f, cur));
+    m_zoomFactor = (std::max)(0.25f, (std::min)(10.0f, cur));
+    if (fabs(m_zoomFactor.load() - 1.0f) < 0.01f) {
+        m_zoomFactor = 1.0f;
+        m_panOffsetX = 0;
+        m_panOffsetY = 0;
+    }
+}
+
+void CVideoRenderer::AdjustZoomAt(float delta, int mouseX, int mouseY, int winW, int winH) {
+    float oldZoom = m_zoomFactor.load();
+    float newZoom = (std::max)(0.25f, (std::min)(10.0f, oldZoom + delta));
+    if (fabs(newZoom - 1.0f) < 0.01f) {
+        ResetPanAndScan();
+        return;
+    }
+    if (oldZoom > 0.001f) {
+        int cx = winW / 2;
+        int cy = winH / 2;
+        int curPanX = m_panOffsetX.load();
+        int curPanY = m_panOffsetY.load();
+        float ratio = newZoom / oldZoom;
+        int newPanX = (int)((mouseX - cx) - (float)(mouseX - cx - curPanX) * ratio);
+        int newPanY = (int)((mouseY - cy) - (float)(mouseY - cy - curPanY) * ratio);
+        m_panOffsetX = newPanX;
+        m_panOffsetY = newPanY;
+    }
+    m_zoomFactor = newZoom;
+}
+
+void CVideoRenderer::SetZoom(float zoom) {
+    m_zoomFactor = (std::max)(0.25f, (std::min)(10.0f, zoom));
+    if (fabs(m_zoomFactor.load() - 1.0f) < 0.01f) {
+        m_zoomFactor = 1.0f;
+        m_panOffsetX = 0;
+        m_panOffsetY = 0;
+    }
 }
 
 void CVideoRenderer::AdjustPan(int deltaX, int deltaY) {
@@ -836,6 +871,10 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
             m_videoHeight = srcH;
             m_bmi.bmiHeader.biWidth = srcW;
             m_bmi.bmiHeader.biHeight = -srcH;
+            if (swsCtx) {
+                sws_freeContext(swsCtx);
+                swsCtx = nullptr;
+            }
         }
 
         if (!swsCtx) {

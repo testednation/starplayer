@@ -55,6 +55,7 @@ set(WIN_LIBS
     gdiplus
     urlmon
     wininet
+    winmm
 )
 
 set(COMMON_SOURCES
@@ -122,17 +123,17 @@ target_link_libraries(StarPlayerSetup PRIVATE ${WIN_LIBS})
 
 file(GLOB FFMPEG_DLLS "${FFMPEG_ROOT}/bin/*.dll")
 
-add_custom_command(TARGET StarPlayerShellExt POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayerShellExt>"
-)
+if(FFMPEG_DLLS)
+    add_custom_command(TARGET StarPlayerShellExt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayerShellExt>"
+    )
 
-add_custom_command(TARGET StarPlayer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayer>"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:StarPlayer>" "$<TARGET_FILE_DIR:StarPlayer>/StarPlayer_v1.8.0_Build_20261019.exe"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:StarPlayer>" "$<TARGET_FILE_DIR:StarPlayer>/StarPlayer_v1.8.0.exe"
-)
+    add_custom_command(TARGET StarPlayer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayer>"
+    )
 
-add_custom_command(TARGET StarPlayerTest POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayerTest>"
-)
+    add_custom_command(TARGET StarPlayerTest POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:StarPlayerTest>"
+    )
+endif()
 

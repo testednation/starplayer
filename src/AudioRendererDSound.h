@@ -95,6 +95,9 @@ public:
     void Cleanup();
 
     void WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx);
+    double GetAudioClock() const { return -1.0; }
+    void ResetClock(double = 0.0) {}
+    size_t GetQueuedAudioDurationMs() const { return 0; }
     void SetMuted(bool muted);
     bool IsMuted() const { return m_isMuted; }
     void SetVolume(float vol);

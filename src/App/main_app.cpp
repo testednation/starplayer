@@ -6,6 +6,7 @@ HMODULE g_hModule = NULL;
 
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
+    timeBeginPeriod(1);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     // Check for registration commands first
@@ -111,6 +112,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     }
 
     app.RunMessageLoop();
+    timeEndPeriod(1);
     CoUninitialize();
     return 0;
 }

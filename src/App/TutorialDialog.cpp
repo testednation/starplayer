@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <vector>
+#include <algorithm>
 
 static const wchar_t* SZ_TUTORIAL_CLASS = L"StarPlayerTutorialClass";
 
@@ -17,50 +18,61 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
         {
             L"🎬 1. Quick Start Guide",
             L"=========================================================================\r\n"
-            L"STARPLAYER v1.8.0 — QUICK START GUIDE\r\n"
+            L"STARPLAYER v1.15.0 — QUICK START GUIDE\r\n"
             L"=========================================================================\r\n\r\n"
             L"Welcome to StarPlayer! StarPlayer is a lightweight, ultra-fast Windows media\r\n"
             L"player and shell preview extension engineered with native Direct3D 11 hardware\r\n"
-            L"acceleration, FFmpeg decoding, and customizable retro/modern skins.\r\n\r\n"
+            L"acceleration, FFmpeg decoding, LosslessCut timeline zoom, and customizable skins.\r\n\r\n"
             L"1. OPENING FILES & STREAMS:\r\n"
             L"   • Drag & Drop: Simply drag any audio or video file directly into StarPlayer.\r\n"
             L"   • Open File: Press Ctrl + O to browse your local drives.\r\n"
             L"   • Open Stream: Press Ctrl + U to stream YouTube, Twitch, HLS, or direct HTTP/HTTPS URLs.\r\n"
             L"   • Windows Explorer: Right-click any video in Windows and choose 'Play with StarPlayer'.\r\n\r\n"
             L"2. BASIC PLAYBACK CONTROLS:\r\n"
-            L"   • Spacebar : Play / Pause\r\n"
-            L"   • X        : Stop and rewind to beginning\r\n"
-            L"   • Left / Right Arrow : Seek -5s / +5s (Shift+Ctrl+Arrow for -10s / +30s)\r\n"
-            L"   • Mouse Scroll Wheel : Smooth volume up / down (or Up/Down arrows)\r\n"
-            L"   • M                  : Mute / Unmute audio\r\n"
-            L"   • Enter (or F11)     : Toggle Fullscreen mode\r\n"
-            L"   • Shift + F          : Cycle Fullscreen across multiple monitors\r\n"
-            L"   • Ctrl + M           : Toggle Mini-Player (floating Picture-in-Picture)\r\n"
-            L"   • F6 (or Ctrl + L)   : Toggle Playlist drawer\r\n"
-            L"   • Tab                : Toggle Stats HUD overlay (codecs, bitrate, spectrum)\r\n"
-            L"   • K                  : Cycle through 10 iconic skins (Sony Xperia, QuickTime, PotPlayer, Winamp, VLC, etc.)\r\n"
-            L"   • Ctrl + H           : Minimize to System Tray for background audio playback\r\n"
+            L"   • Spacebar          : Play / Pause\r\n"
+            L"   • X                 : Stop and rewind to beginning\r\n"
+            L"   • Left / Right      : Seek -5s / +5s (Shift+Ctrl+Arrow for -10s / +30s)\r\n"
+            L"   • Mouse Scroll Wheel: Smooth volume up / down (or Up/Down arrows)\r\n"
+            L"   • M                 : Mute / Unmute audio\r\n"
+            L"   • Enter (or F11)    : Toggle Fullscreen mode\r\n"
+            L"   • Shift + F         : Cycle Fullscreen across multiple monitors\r\n"
+            L"   • Ctrl + M          : Toggle Mini-Player (floating Picture-in-Picture)\r\n"
+            L"   • Ctrl + Alt + T    : Dock Player to Windows Taskbar (TrayPlayer Mode)\r\n"
+            L"   • F6 (or Ctrl + L)  : Toggle Playlist drawer\r\n"
+            L"   • Tab               : Toggle Stats HUD overlay (codecs, bitrate, spectrum)\r\n"
+            L"   • K                 : Cycle through 10 iconic skins (Sony Xperia, QuickTime, PotPlayer, Winamp, VLC, etc.)\r\n"
+            L"   • Ctrl + H          : Minimize to System Tray for background audio playback\r\n"
         },
         {
             L"✂️ 2. How to Trim Videos (RealTrimmer)",
             L"=========================================================================\r\n"
-            L"HOW TO TRIM VIDEOS (REALTRIMMER WALKTHROUGH)\r\n"
+            L"HOW TO TRIM VIDEOS (REALTRIMMER & TIMELINE ZOOM WALKTHROUGH)\r\n"
             L"=========================================================================\r\n\r\n"
             L"StarPlayer includes 'RealTrimmer', a high-speed lossless video trimming engine\r\n"
-            L"inspired by RealPlayer. You can cut any clip in seconds with zero loss in quality!\r\n\r\n"
+            L"inspired by RealPlayer and LosslessCut. You can cut any clip in seconds with\r\n"
+            L"zero loss in quality and sub-frame timeline magnification!\r\n\r\n"
             L"STEP-BY-STEP TRIMMING INSTRUCTIONS:\r\n\r\n"
             L"Step 1: Set Clip Start Point (Loop Point A)\r\n"
             L"   • Play or scrub the video to where you want the trimmed clip to BEGIN.\r\n"
             L"   • Press '[' (Bracket Left) on your keyboard.\r\n"
+            L"   • TIP: Press 'Ctrl + [' to set Point A AND immediately zoom into Point A (8x zoom)!\r\n"
             L"   • An on-screen display (OSD) will confirm: 'Loop Point A Set ['.\r\n\r\n"
-            L"Step 2: Set Clip End Point (Loop Point B)\r\n"
-            L"   • Play or scrub the video to where you want the trimmed clip to END.\r\n"
-            L"   • Press ']' (Bracket Right) on your keyboard.\r\n"
+            L"Step 2: Zoom & Micro-Scrub to Precise Cut Frame\r\n"
+            L"   • Press 'Z' on your keyboard to toggle LosslessCut 8x comfortable timeline zoom.\r\n"
+            L"   • Hold 'Ctrl' and roll your Mouse Wheel over the seekbar to zoom dynamically (1x to 128x).\r\n"
+            L"   • Press 'Ctrl + Up' / 'Ctrl + Down' or 'Ctrl + +' / 'Ctrl + -' to adjust zoom level.\r\n"
+            L"   • Use '.' and ',' to step forward and backward frame-by-frame for 100% precision.\r\n\r\n"
+            L"Step 3: Set Clip End Point (Loop Point B)\r\n"
+            L"   • Scrub the video to where you want the trimmed clip to END.\r\n"
+            L"   • Press ']' (Bracket Right) on your keyboard (or 'Ctrl + ]' to set & zoom in).\r\n"
             L"   • An on-screen display (OSD) will confirm: 'Loop Point B Set ] (Loop Active)'.\r\n\r\n"
-            L"Step 3: Export the Trimmed Clip\r\n"
+            L"Step 4: Zoom to Trim Selection\r\n"
+            L"   • Press 'Ctrl + Z' (or Alt + Z) anytime to automatically scale the timeline\r\n"
+            L"     so your exact trim range (Point A to Point B) fills the seekbar!\r\n\r\n"
+            L"Step 5: Export the Trimmed Clip\r\n"
             L"   • Press 'Ctrl + T' (or right-click -> Tools -> Trim Video Clip).\r\n"
-            L"   • StarPlayer extracts the segment between Point A and Point B.\r\n\r\n"
-            L"Step 4: Locate Your Trimmed Clip\r\n"
+            L"   • StarPlayer extracts the segment between Point A and Point B losslessly.\r\n\r\n"
+            L"Step 6: Locate Your Trimmed Clip\r\n"
             L"   • The trimmed video is saved directly in the original video's folder.\r\n"
             L"   • It is automatically named: <OriginalFileName>_trim_<start>s_<end>s.<ext>\r\n"
             L"   • Example: 'vacation_trim_12s_45s.mp4'.\r\n\r\n"
@@ -72,6 +84,7 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   • Quick 30s Snip: If no A-B markers are set, pressing Ctrl+T automatically trims\r\n"
             L"     a 30-second highlight clip centered around your current playback position!\r\n"
             L"   • Clear Markers: Press '\\' (Backslash) anytime to clear Loop Points A and B.\r\n"
+            L"     Press 'Ctrl + \\' to clear markers AND reset timeline zoom back to 1x.\r\n"
         },
         {
             L"🎨 3. Animated GIF & Real-Time Storyboard",
@@ -127,21 +140,30 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"VIDEO TRANSFORMATIONS & POST-PROCESSING\r\n"
             L"=========================================================================\r\n\r\n"
             L"1. POTPLAYER VIDEO NOISE REDUCTION & CLARITY:\r\n"
-            L"   ? Temporal Noise Reducer (Ctrl + M): Dynamic inter-frame averaging eliminates grain.\r\n"
-            L"   ? 3DNR Noise Reduction (Ctrl + N): Spatial bilateral + temporal 3D filtering.\r\n"
-            L"   ? WarpSharp Edge Clarity: Contour gradient sharpening without flat noise amplification.\r\n"
-            L"   ? Adaptive Deblocking: Removes 8x8 MPEG/H.264 macroblock boundary compression artifacts.\r\n\r\n"
-            L"2. KMPLAYER DEINTERLACING & DIGITAL PAN / SCAN:\r\n"
-            L"   ? Motion-Adaptive Deinterlacing (Ctrl + D):\r\n"
+            L"   • Temporal Noise Reducer (Ctrl + M): Dynamic inter-frame averaging eliminates grain.\r\n"
+            L"   • 3DNR Noise Reduction (Ctrl + N): Spatial bilateral + temporal 3D filtering.\r\n"
+            L"   • WarpSharp Edge Clarity: Contour gradient sharpening without flat noise amplification.\r\n"
+            L"   • Adaptive Deblocking: Removes 8x8 MPEG/H.264 macroblock boundary compression artifacts.\r\n\r\n"
+            L"2. KMPLAYER DEINTERLACING:\r\n"
+            L"   • Motion-Adaptive Deinterlacing (Ctrl + D):\r\n"
             L"     - Off: Native progressive pass-through.\r\n"
             L"     - Field Blend: Blends odd/even lines to eliminate interlacing combs.\r\n"
             L"     - Bob (Line Doubler): Reconstructs missing fields via adjacent scanline interpolation.\r\n"
-            L"     - Linear Adaptive: Directional gradient interpolation along slanted edges.\r\n"
-            L"   ? Digital Pan & Scan (Screen Zoom):\r\n"
-            L"     - Num + / Num - : Zoom In / Out from 50% up to 300% without window resizing.\r\n"
-            L"     - Num 5         : Reset zoom back to 100% and re-center.\r\n"
+            L"     - Linear Adaptive: Directional gradient interpolation along slanted edges.\r\n\r\n"
+            L"3. LOSSLESSCUT TIMELINE ZOOM & CANVAS ZOOM:\r\n"
+            L"   • Timeline Zoom Shortcuts:\r\n"
+            L"     - Z                 : Toggle comfortable 8x Timeline Zoom on the seekbar.\r\n"
+            L"     - Ctrl + Z / Alt + Z: Zoom Timeline to fit current Trim Selection (A-B Range).\r\n"
+            L"     - Ctrl + Up / Down  : Zoom In / Out Timeline scale (1x up to 128x).\r\n"
+            L"     - Ctrl + + / -      : Zoom In / Out Timeline scale.\r\n"
+            L"     - Ctrl + Wheel      : Zoom Timeline (over seekbar) or Video Canvas (over video).\r\n"
+            L"     - Shift + Wheel     : Zoom Timeline In / Out anywhere.\r\n"
+            L"   • Canvas Zoom & Pan Shortcuts:\r\n"
+            L"     - + / - (or Num +/-): Zoom Video Canvas In / Out (25% up to 1000%).\r\n"
+            L"     - 0 / Ctrl + 0      : Reset Video Zoom & Timeline Zoom back to 100% / 1x.\r\n"
+            L"     - Mouse Drag        : Left-drag or Middle-drag to pan zoomed video canvas.\r\n"
             L"     - Num 4 / 6 / 8 / 2 : Pan video frame Left, Right, Up, and Down.\r\n\r\n"
-            L"3. SONY MOBILE BRAVIA ENGINE & X-REALITY (Shift + B):\r\n"
+            L"4. SONY MOBILE BRAVIA ENGINE & X-REALITY (Shift + B):\r\n"
             L"   • Ported directly from the Sony Xperia Album processing architecture:\r\n"
             L"     - Sony Mobile BRAVIA Engine 1: Contrast enhancement S-Curve + Live Colour.\r\n"
             L"     - Sony Mobile BRAVIA Engine 2: Adaptive tone curve, dynamic black level,\r\n"
@@ -149,20 +171,20 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"     - Sony X-Reality for Mobile: Intelligent noise reduction, micro-texture\r\n"
             L"       reconstruction and super-resolution edge crisping.\r\n"
             L"   • Click the 'BRAVIA' pill badge on the Sony Xperia skin to cycle engines!\r\n\r\n"
-            L"3. ASPECT RATIO OVERRIDES (Alt + A):\r\n"
+            L"5. ASPECT RATIO OVERRIDES (Alt + A):\r\n"
             L"   • Cycle through framing formats on the fly:\r\n"
             L"     - Original (Auto): Native container aspect ratio.\r\n"
             L"     - 16:9 Widescreen: Standard HDTV & 4K monitor framing.\r\n"
             L"     - 4:3 Standard TV: Retro CRT format for classic TV series & anime.\r\n"
             L"     - 21:9 UltraWide: Anamorphic cinema presentation.\r\n"
             L"     - Fill / Stretch: Fills the entire window with zero black bars.\r\n\r\n"
-            L"4. COLOR FILTER PRESETS (C):\r\n"
+            L"6. COLOR FILTER PRESETS (C):\r\n"
             L"   • Normal: Neutral true-to-source colors.\r\n"
             L"   • Teal & Orange: Modern Hollywood cinematic blockbuster color grade.\r\n"
             L"   • Vintage Warm: Golden nostalgic tone with softened highlights.\r\n"
             L"   • Technicolor: Hyper-saturated 3-strip vintage film look.\r\n"
             L"   • Film Noir: Classic high-contrast black and white.\r\n\r\n"
-            L"4. PIXEL SHADERS (Ctrl + P):\r\n"
+            L"7. PIXEL SHADERS (Ctrl + P):\r\n"
             L"   • PotPlayer Sharpen: 3x3 convolution edge enhancement.\r\n"
             L"   • PotPlayer Denoise: Smooth Gaussian blur noise reduction.\r\n"
             L"   • PotPlayer Night Vision: CRT green phosphor scanline simulation.\r\n"
@@ -170,7 +192,7 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   • PotPlayer Emboss: 3D relief texture filter.\r\n"
             L"   • KMPlayer Remap 16-235: Expands limited TV color range to full 0-255 RGB.\r\n"
             L"   • KMPlayer Contour: Cel-shaded cartoon outline effect.\r\n\r\n"
-            L"5. ROTATION & MIRRORING:\r\n"
+            L"8. ROTATION & MIRRORING:\r\n"
             L"   • Alt + R : Rotate video 90 degrees clockwise.\r\n"
             L"   • Ctrl + F : Flip video horizontally (mirror mode).\r\n"
             L"   • U : Reset brightness, contrast, and saturation adjustments.\r\n"
@@ -216,11 +238,24 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   Shift+[ / ]    : Speed -0.25x / Speed +0.25x (0.5x to 2.0x)\r\n"
             L"   Backspace      : Reset Speed (1.0x)\r\n"
             L"   B / N          : Previous Track / Next Track\r\n\r\n"
-            L"TRIMMING & A-B LOOP:\r\n"
+            L"LOSSLESSCUT TIMELINE ZOOM & TRIMMING:\r\n"
             L"   [              : Set Loop Point A (Trim Start)\r\n"
             L"   ]              : Set Loop Point B (Trim End)\r\n"
+            L"   Ctrl + [ / ]   : Set Loop Point A / B & Zoom into Point (8x)\r\n"
+            L"   Ctrl + Z       : Zoom Timeline to Trim Selection (A-B Range)\r\n"
+            L"   Alt + Z        : Zoom Timeline to Trim Range\r\n"
             L"   \\              : Clear A-B Loop\r\n"
-            L"   Ctrl + T       : Trim Video Clip (RealTrimmer)\r\n\r\n"
+            L"   Ctrl + \\       : Clear A-B Loop & Reset Timeline Zoom (1x)\r\n"
+            L"   Ctrl + T       : Trim Video Clip (RealTrimmer Lossless Cut)\r\n"
+            L"   Z              : Toggle Timeline Zoom (1x <-> 8x)\r\n"
+            L"   Ctrl + Up/Down : Timeline Zoom In / Out (1x - 128x)\r\n"
+            L"   Ctrl + + / -   : Timeline Zoom In / Out\r\n"
+            L"   Ctrl + Wheel   : Zoom Timeline (over seekbar) or Canvas (over video)\r\n"
+            L"   Shift + Wheel  : Zoom Timeline In / Out anywhere\r\n"
+            L"   + / -          : Zoom Video Canvas In / Out (25% - 1000%)\r\n"
+            L"   Ctrl + 0 / Num5: Reset Zoom & Pan (100% Centered)\r\n"
+            L"   Mouse Drag     : Pan Zoomed Video Canvas (Left / Middle drag)\r\n"
+            L"   Num 4/6/8/2    : Pan Video Frame Left / Right / Up / Down\r\n\r\n"
             L"AUDIO & EQUALIZER:\r\n"
             L"   M              : Mute / Unmute Audio\r\n"
             L"   Up / Down      : Volume Up / Volume Down (5%)\r\n"
@@ -241,9 +276,6 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   Ctrl + M       : Toggle PotPlayer Temporal Noise Reducer\r\n"
             L"   Ctrl + N       : Toggle PotPlayer 3D Noise Reduction (3DNR)\r\n"
             L"   Ctrl + D       : Cycle KMPlayer Motion-Adaptive Deinterlacing\r\n"
-            L"   Num + / Num -  : KMPlayer Pan & Scan Zoom In / Out (50% - 300%)\r\n"
-            L"   Num 5          : Reset Pan & Scan Zoom (100% Centered)\r\n"
-            L"   Num 4/6/8/2    : Pan Video Frame Left / Right / Up / Down\r\n"
             L"   Shift + B      : Cycle Sony BRAVIA Engine (BRAVIA 1, BRAVIA 2, X-Reality)\r\n"
             L"   Alt + A        : Cycle Aspect Ratio (Auto, 16:9, 4:3, 21:9, Stretch)\r\n"
             L"   H              : Cycle Hardware Acceleration (CPU, D3D11VA, DXVA2)\r\n"
@@ -255,6 +287,11 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   W / Q          : Brightness (+5 / -5)\r\n"
             L"   R / E          : Contrast (+5% / -5%)\r\n"
             L"   Y              : Saturation (+5%)\r\n\r\n"
+            L"TASKBAR & WINDOW MODES:\r\n"
+            L"   Ctrl + Alt + T : Dock Player to Windows Taskbar (TrayPlayer Mode)\r\n"
+            L"   Ctrl + M       : Toggle Mini-Player (Picture-in-Picture)\r\n"
+            L"   Ctrl + H       : Minimize to System Tray\r\n"
+            L"   T              : Toggle Always On Top\r\n\r\n"
             L"QUICKTIME 7 PRO CONTROLS:\r\n"
             L"   J              : Shuttle Backward / Reverse (-1 Frame)\r\n"
             L"   L              : Shuttle Forward (+1 Frame)\r\n"
@@ -268,15 +305,12 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   Ctrl + G       : Real-Time Interactive Storyboard (Click scene to seek)\r\n"
             L"   Ctrl+Shift+G   : Export Animated GIF Clip\r\n"
             L"   Ctrl + S / E   : Capture Pristine Snapshot Frame\r\n"
-            L"   T              : Toggle Always On Top\r\n"
-            L"   Ctrl + M       : Toggle Mini-Player (Picture-in-Picture)\r\n"
             L"   F6 / Ctrl + L  : Toggle Playlist Drawer\r\n"
             L"   Tab            : Toggle Stats HUD Overlay\r\n"
-            L"   K              : Cycle Player Skin (10 Iconic Skins incl. Sony Xperia Album)\r\n"
-            L"   Ctrl + H       : Minimize to System Tray\r\n"
+            L"   K              : Cycle Player Skin (10 Iconic Skins)\r\n"
             L"   Ctrl+Shift+E   : Reveal File in Windows Explorer\r\n"
             L"   F2             : Rename File\r\n"
-            L"   Ctrl + C       : Copy File to Clipboard\r\n"
+            L"   Ctrl + C       : Copy File / Frame to Clipboard\r\n"
             L"   Del            : Move File to Recycle Bin\r\n"
             L"   Alt + F4       : Exit StarPlayer\r\n"
         }
@@ -285,10 +319,16 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
 }
 
 struct TutorialDlgState {
+    HWND hHeader;
+    HWND hSubheader;
     HWND hList;
     HWND hEdit;
-    HFONT hFontUI;
+    HWND hFooter;
+    HFONT hFontTitle;
+    HFONT hFontSub;
+    HFONT hFontList;
     HFONT hFontText;
+    HFONT hFontFooter;
     HBRUSH hBrDark;
     HBRUSH hBrList;
     HBRUSH hBrEdit;
@@ -303,33 +343,60 @@ static LRESULT CALLBACK TutorialWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         state = new TutorialDlgState();
         SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
 
-        state->hFontUI = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        state->hFontText = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        // Modern, high-DPI crisp Segoe UI typography hierarchy
+        state->hFontTitle = CreateFontW(-19, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        state->hFontSub = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        state->hFontList = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
+                                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        state->hFontText = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        state->hFontFooter = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-        state->hBrDark = CreateSolidBrush(RGB(28, 28, 32));
-        state->hBrList = CreateSolidBrush(RGB(36, 36, 42));
-        state->hBrEdit = CreateSolidBrush(RGB(22, 22, 26));
+        // Professional dark slate brushes
+        state->hBrDark = CreateSolidBrush(RGB(22, 24, 30));
+        state->hBrList = CreateSolidBrush(RGB(28, 31, 40));
+        state->hBrEdit = CreateSolidBrush(RGB(15, 17, 22));
 
-        // Create Header label
-        HWND hHeader = CreateWindowExW(0, L"STATIC", STARPLAYER_FULL_NAME_W L" — Comprehensive Feature Tutorial & User Guide",
-                                       WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 16, 740, 24, hwnd, NULL, cs->hInstance, NULL);
-        SendMessage(hHeader, WM_SETFONT, (WPARAM)state->hFontUI, TRUE);
+        // Create Title and Subtitle labels
+        state->hHeader = CreateWindowExW(0, L"STATIC",
+                                         STARPLAYER_FULL_NAME_W L" — Feature Tutorial & Video Trimming Guide",
+                                         WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                         18, 12, 980, 26, hwnd, NULL, cs->hInstance, NULL);
+        SendMessageW(state->hHeader, WM_SETFONT, (WPARAM)state->hFontTitle, TRUE);
+
+        state->hSubheader = CreateWindowExW(0, L"STATIC",
+                                            L"Native Direct3D 11 Hardware Decoding • LosslessCut Timeline Zoom • RealTrimmer • Sony BRAVIA Engine",
+                                            WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                            18, 38, 980, 20, hwnd, NULL, cs->hInstance, NULL);
+        SendMessageW(state->hSubheader, WM_SETFONT, (WPARAM)state->hFontSub, TRUE);
 
         // Create Topic Listbox
         state->hList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                       20, 50, 240, 470, hwnd, (HMENU)201, cs->hInstance, NULL);
-        SendMessage(state->hList, WM_SETFONT, (WPARAM)state->hFontUI, TRUE);
+                                       18, 66, 290, 580, hwnd, (HMENU)201, cs->hInstance, NULL);
+        SendMessageW(state->hList, WM_SETFONT, (WPARAM)state->hFontList, TRUE);
 
         // Create Content Edit Box
         state->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-                                       270, 50, 520, 470, hwnd, (HMENU)202, cs->hInstance, NULL);
-        SendMessage(state->hEdit, WM_SETFONT, (WPARAM)state->hFontText, TRUE);
+                                       320, 66, 680, 580, hwnd, (HMENU)202, cs->hInstance, NULL);
+        SendMessageW(state->hEdit, WM_SETFONT, (WPARAM)state->hFontText, TRUE);
+        SendMessageW(state->hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(18, 18));
+
+        // Create Footer Status / Hint label
+        state->hFooter = CreateWindowExW(0, L"STATIC",
+                                         L"💡 Shortcuts: Press ESC to close • Press Z to toggle timeline zoom • Ctrl+Wheel over seekbar zooms timeline",
+                                         WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                         18, 660, 980, 22, hwnd, NULL, cs->hInstance, NULL);
+        SendMessageW(state->hFooter, WM_SETFONT, (WPARAM)state->hFontFooter, TRUE);
 
         // Populate topics
         const auto& topics = GetTutorialTopics();
@@ -342,13 +409,50 @@ static LRESULT CALLBACK TutorialWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         SendMessageW(state->hList, LB_SETCURSEL, initIdx, 0);
         SetWindowTextW(state->hEdit, topics[initIdx].content);
 
-        // Center on parent
+        // Center on parent with comfortable 1040 x 720 size
         RECT rcP;
         GetWindowRect(cs->hwndParent ? cs->hwndParent : GetDesktopWindow(), &rcP);
         int pw = rcP.right - rcP.left, ph = rcP.bottom - rcP.top;
-        int dw = 820, dh = 580;
+        int dw = 1040, dh = 720;
         SetWindowPos(hwnd, HWND_TOP, rcP.left + (pw - dw) / 2, rcP.top + (ph - dh) / 2, dw, dh, SWP_SHOWWINDOW);
 
+        return 0;
+    }
+    case WM_SIZE: {
+        if (state && wParam != SIZE_MINIMIZED) {
+            int w = LOWORD(lParam);
+            int h = HIWORD(lParam);
+            int pad = 18;
+            int listW = 290;
+            int headerH = 62;
+            int footerH = 26;
+            int contentY = headerH;
+            int contentH = (std::max)(120, h - contentY - footerH - 14);
+            int editX = pad + listW + 12;
+            int editW = (std::max)(220, w - editX - pad);
+
+            if (state->hHeader) {
+                SetWindowPos(state->hHeader, NULL, pad, 12, (std::max)(100, w - pad * 2), 24, SWP_NOZORDER);
+            }
+            if (state->hSubheader) {
+                SetWindowPos(state->hSubheader, NULL, pad, 36, (std::max)(100, w - pad * 2), 18, SWP_NOZORDER);
+            }
+            if (state->hList) {
+                SetWindowPos(state->hList, NULL, pad, contentY, listW, contentH, SWP_NOZORDER);
+            }
+            if (state->hEdit) {
+                SetWindowPos(state->hEdit, NULL, editX, contentY, editW, contentH, SWP_NOZORDER);
+            }
+            if (state->hFooter) {
+                SetWindowPos(state->hFooter, NULL, pad, h - footerH - 8, (std::max)(100, w - pad * 2), footerH, SWP_NOZORDER);
+            }
+        }
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = 800;
+        mmi->ptMinTrackSize.y = 540;
         return 0;
     }
     case WM_COMMAND: {
@@ -367,20 +471,29 @@ static LRESULT CALLBACK TutorialWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORDLG: {
         HDC hdc = (HDC)wParam;
-        SetBkColor(hdc, RGB(28, 28, 32));
-        SetTextColor(hdc, RGB(255, 187, 0)); // PotPlayer Amber header
+        HWND hCtrl = (HWND)lParam;
+        SetBkColor(hdc, RGB(22, 24, 30));
+        if (state && hCtrl == state->hHeader) {
+            SetTextColor(hdc, RGB(255, 195, 45)); // PotPlayer Amber accent
+        } else if (state && hCtrl == state->hSubheader) {
+            SetTextColor(hdc, RGB(150, 168, 192));
+        } else if (state && hCtrl == state->hFooter) {
+            SetTextColor(hdc, RGB(130, 146, 168));
+        } else {
+            SetTextColor(hdc, RGB(220, 228, 238));
+        }
         return (LRESULT)state->hBrDark;
     }
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = (HDC)wParam;
-        SetBkColor(hdc, RGB(36, 36, 42));
-        SetTextColor(hdc, RGB(234, 234, 234));
+        SetBkColor(hdc, RGB(28, 31, 40));
+        SetTextColor(hdc, RGB(235, 240, 248));
         return (LRESULT)state->hBrList;
     }
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
-        SetBkColor(hdc, RGB(22, 22, 26));
-        SetTextColor(hdc, RGB(220, 225, 230));
+        SetBkColor(hdc, RGB(15, 17, 22));
+        SetTextColor(hdc, RGB(225, 232, 242));
         return (LRESULT)state->hBrEdit;
     }
     case WM_KEYDOWN: {
@@ -392,8 +505,11 @@ static LRESULT CALLBACK TutorialWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
     }
     case WM_DESTROY: {
         if (state) {
-            if (state->hFontUI) DeleteObject(state->hFontUI);
+            if (state->hFontTitle) DeleteObject(state->hFontTitle);
+            if (state->hFontSub) DeleteObject(state->hFontSub);
+            if (state->hFontList) DeleteObject(state->hFontList);
             if (state->hFontText) DeleteObject(state->hFontText);
+            if (state->hFontFooter) DeleteObject(state->hFontFooter);
             if (state->hBrDark) DeleteObject(state->hBrDark);
             if (state->hBrList) DeleteObject(state->hBrList);
             if (state->hBrEdit) DeleteObject(state->hBrEdit);
@@ -424,11 +540,11 @@ void CTutorialDialog::Show(HWND hwndParent, int initialTopicIndex) {
     }
 
     HWND hwndDlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+        WS_EX_APPWINDOW,
         SZ_TUTORIAL_CLASS,
         STARPLAYER_FULL_NAME_W L" — Feature Tutorial & Video Trimming Guide",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 820, 580,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1040, 720,
         hwndParent, NULL, hInst, reinterpret_cast<LPVOID>(static_cast<INT_PTR>(initialTopicIndex)));
 
     if (hwndDlg) {

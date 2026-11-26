@@ -31,6 +31,8 @@ CUIOverlay::CUIOverlay()
     m_subBold = true;
     m_subOutlinePx = 2;
     m_isAppbarMode = false;
+    m_isTaskbarMode = false;
+    m_timelineZoom = 1.0f;
 
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     ZeroMemory(&m_rcPlaylistPanel, sizeof(RECT));
@@ -41,6 +43,14 @@ CUIOverlay::CUIOverlay()
     ZeroMemory(&m_rcPlaylistToggleBtn, sizeof(RECT));
     ZeroMemory(&m_rcMiniRestoreBtn, sizeof(RECT));
     ZeroMemory(&m_rcMiniCloseBtn, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarPrev, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarPlay, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarStop, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarNext, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarSeek, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarMute, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarUndock, sizeof(RECT));
+    ZeroMemory(&m_rcAppbarClose, sizeof(RECT));
     ZeroMemory(&m_rcPlayButton, sizeof(RECT));
     ZeroMemory(&m_rcStopButton, sizeof(RECT));
     ZeroMemory(&m_rcPrevButton, sizeof(RECT));
@@ -106,6 +116,104 @@ void CUIOverlay::SetPlaybackState(bool isPlaying, bool isMuted, float volume, do
     }
     m_durationSec = max(0.0, durationSec);
     m_playbackSpeed = speed;
+}
+
+void CUIOverlay::GetTimelineWindow(double& startSec, double& endSec) const {
+    if (m_timelineZoom <= 1.001f || m_durationSec <= 0.0) {
+        startSec = 0.0;
+        endSec = m_durationSec;
+        return;
+    }
+    double winDur = m_durationSec / m_timelineZoom;
+    startSec = (std::max)(0.0, m_currentSec - winDur / 2.0);
+    if (startSec + winDur > m_durationSec) {
+        startSec = (std::max)(0.0, m_durationSec - winDur);
+    }
+    endSec = (std::min)(m_durationSec, startSec + winDur);
+}
+
+double CUIOverlay::WindowRatioToMediaRatio(double winRatio) const {
+    if (m_timelineZoom <= 1.001f || m_durationSec <= 0.0) return winRatio;
+    double startSec = 0.0, endSec = m_durationSec;
+    GetTimelineWindow(startSec, endSec);
+    double sec = startSec + winRatio * (endSec - startSec);
+    return (std::max)(0.0, (std::min)(1.0, sec / m_durationSec));
+}
+
+double CUIOverlay::MediaRatioToWindowRatio(double mediaRatio) const {
+    if (m_timelineZoom <= 1.001f || m_durationSec <= 0.0) return mediaRatio;
+    double startSec = 0.0, endSec = m_durationSec;
+    GetTimelineWindow(startSec, endSec);
+    double winDur = endSec - startSec;
+    if (winDur <= 0.0) return 0.0;
+    double sec = mediaRatio * m_durationSec;
+    return (sec - startSec) / winDur;
+}
+
+void CUIOverlay::ZoomInTimeline() {
+    float next = m_timelineZoom * 2.0f;
+    if (next > 128.0f) next = 128.0f;
+    SetTimelineZoom(next);
+}
+
+void CUIOverlay::ZoomOutTimeline() {
+    float next = m_timelineZoom / 2.0f;
+    if (next < 1.0f) next = 1.0f;
+    SetTimelineZoom(next);
+}
+
+void CUIOverlay::ResetTimelineZoom() {
+    SetTimelineZoom(1.0f);
+}
+
+void CUIOverlay::ToggleTimelineZoom() {
+    if (m_timelineZoom > 1.001f) {
+        SetTimelineZoom(1.0f);
+    } else {
+        SetTimelineZoom(8.0f);
+    }
+}
+
+void CUIOverlay::ZoomToRange(double startSec, double endSec) {
+    if (m_durationSec <= 0.0) {
+        ToggleTimelineZoom();
+        return;
+    }
+    if (startSec < 0.0) startSec = 0.0;
+    if (endSec <= startSec || endSec > m_durationSec) endSec = m_durationSec;
+    double rangeDur = endSec - startSec;
+    if (rangeDur <= 0.05) {
+        SetTimelineZoom(16.0f);
+        return;
+    }
+    // Set zoom factor so the selection comfortably occupies ~75% of the seekbar width
+    float z = (float)(m_durationSec / (rangeDur * 1.35));
+    if (z < 1.0f) z = 1.0f;
+    if (z > 128.0f) z = 128.0f;
+    m_timelineZoom = z;
+    wchar_t buf[96];
+    swprintf_s(buf, L"Timeline Zoom: %dx (Selection: %s - %s)",
+               (int)m_timelineZoom,
+               FormatTime(startSec).c_str(),
+               FormatTime(endSec).c_str());
+    ShowOSD(buf, 2500);
+}
+
+void CUIOverlay::SetTimelineZoom(float z) {
+    m_timelineZoom = (std::max)(1.0f, (std::min)(128.0f, z));
+    if (m_timelineZoom <= 1.001f) {
+        m_timelineZoom = 1.0f;
+        ShowOSD(L"Timeline Zoom: 1x (Full)", 1500);
+    } else {
+        double startSec = 0.0, endSec = m_durationSec;
+        GetTimelineWindow(startSec, endSec);
+        wchar_t buf[96];
+        swprintf_s(buf, L"Timeline Zoom: %dx (%s - %s)",
+                   (int)m_timelineZoom,
+                   FormatTime(startSec).c_str(),
+                   FormatTime(endSec).c_str());
+        ShowOSD(buf, 2000);
+    }
 }
 
 void CUIOverlay::ShowOSD(const std::wstring& text, DWORD durationMs) {
@@ -991,7 +1099,7 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
         int barW = m_rcSeekBar.right - m_rcSeekBar.left;
         if (barW > 0) {
             int relX = max(0, min(x - m_rcSeekBar.left, barW));
-            m_hoverRatio = (double)relX / (double)barW;
+            m_hoverRatio = WindowRatioToMediaRatio((double)relX / (double)barW);
         }
     } else {
         m_isHoveringSeek = false;
@@ -1007,10 +1115,15 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
     }
 
     if (m_isScrubbing) {
-        int barW = m_rcSeekBar.right - m_rcSeekBar.left;
+        RECT rcSeek = (m_isAppbarMode || m_isTaskbarMode) ? m_rcAppbarSeek : m_rcSeekBar;
+        int barW = rcSeek.right - rcSeek.left;
         if (barW > 0) {
-            int relX = max(0, min(x - m_rcSeekBar.left, barW));
-            m_scrubRatio = (double)relX / (double)barW;
+            int relX = max(0, min(x - rcSeek.left, barW));
+            if (m_isAppbarMode || m_isTaskbarMode) {
+                m_scrubRatio = (double)relX / (double)barW;
+            } else {
+                m_scrubRatio = WindowRatioToMediaRatio((double)relX / (double)barW);
+            }
             m_currentSec = m_scrubRatio * m_durationSec;
             return ACTION_SEEK;
         }
@@ -1023,15 +1136,30 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
     m_visible = true;
     POINT pt = { x, y };
 
+    // 0. Appbar / Taskbar mode controls (@MAX Tray Player style)
+    if (m_isAppbarMode || m_isTaskbarMode) {
+        if (PtInRect(&m_rcAppbarPrev, pt)) return ACTION_PREV_TRACK;
+        if (PtInRect(&m_rcAppbarPlay, pt)) return ACTION_TOGGLE_PLAY;
+        if (PtInRect(&m_rcAppbarStop, pt)) return ACTION_STOP;
+        if (PtInRect(&m_rcAppbarNext, pt)) return ACTION_NEXT_TRACK;
+        if (PtInRect(&m_rcAppbarMute, pt)) return ACTION_TOGGLE_MUTE;
+        if (PtInRect(&m_rcAppbarUndock, pt)) return ACTION_MINI_PLAYER_TOGGLE;
+        if (PtInRect(&m_rcAppbarClose, pt)) return ACTION_STOP;
+        if (PtInRect(&m_rcAppbarSeek, pt)) {
+            m_isScrubbing = true;
+            int barW = m_rcAppbarSeek.right - m_rcAppbarSeek.left;
+            if (barW > 0) {
+                int relX = max(0, min(x - m_rcAppbarSeek.left, barW));
+                m_scrubRatio = (double)relX / (double)barW;
+                m_currentSec = m_scrubRatio * m_durationSec;
+                return ACTION_SEEK;
+            }
+        }
+        return ACTION_NONE;
+    }
+
     // 1. Mini-player header controls
     if (m_isMiniPlayer) {
-        if (m_isAppbarMode) {
-            if (PtInRect(&m_rcAppbarPrev, pt)) return ACTION_PREV_TRACK;
-            if (PtInRect(&m_rcAppbarPlay, pt)) return ACTION_TOGGLE_PLAY;
-            if (PtInRect(&m_rcAppbarNext, pt)) return ACTION_NEXT_TRACK;
-            if (PtInRect(&m_rcAppbarUndock, pt)) return ACTION_MINI_PLAYER_TOGGLE;
-            return ACTION_NONE;
-        }
         if (PtInRect(&m_rcMiniRestoreBtn, pt)) return ACTION_MINI_PLAYER_TOGGLE;
         if (PtInRect(&m_rcMiniCloseBtn, pt)) return ACTION_STOP;
     }
@@ -1097,7 +1225,7 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
         int barW = m_rcSeekBar.right - m_rcSeekBar.left;
         if (barW > 0) {
             int relX = max(0, min(x - m_rcSeekBar.left, barW));
-            m_scrubRatio = (double)relX / (double)barW;
+            m_scrubRatio = WindowRatioToMediaRatio((double)relX / (double)barW);
             m_currentSec = m_scrubRatio * m_durationSec;
             return ACTION_SEEK;
         }
@@ -1118,6 +1246,10 @@ CUIOverlay::Action CUIOverlay::OnMouseUp(int x, int y) {
 }
 
 bool CUIOverlay::CheckIdleTimeout(DWORD currentTick) {
+    if (m_isAppbarMode || m_isTaskbarMode) {
+        m_visible = true;
+        return false;
+    }
     if (m_visible && !m_isScrubbing && !m_isDraggingVolume && !m_isHoveringSeek && (currentTick - m_lastMouseMoveTime > 2500)) {
         m_visible = false;
         return true;
@@ -1452,9 +1584,13 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
         SelectObject(hdc, hOldFont);
     }
 
+    if (m_isAppbarMode || m_isTaskbarMode) {
+        DrawAppbarBar(hdc, winWidth, winHeight);
+        return;
+    }
+
     if (!m_visible) {
-        if (m_isAppbarMode) DrawAppbarBar(hdc, winWidth, winHeight);
-    else if (m_isMiniPlayer) DrawMiniPlayerOverlay(hdc, winWidth, winHeight);
+        if (m_isMiniPlayer) DrawMiniPlayerOverlay(hdc, winWidth, winHeight);
         if (m_showPlaylist) DrawPlaylistDrawer(hdc, winWidth, winHeight);
         return;
     }
@@ -1738,6 +1874,11 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     std::wstring curStr = FormatTime(m_currentSec);
     std::wstring durStr = FormatTime(m_durationSec);
     std::wstring timeStr = curStr + L" / " + durStr;
+    if (m_timelineZoom > 1.001f) {
+        wchar_t zbuf[32];
+        swprintf_s(zbuf, L" [%dx]", (int)m_timelineZoom);
+        timeStr += zbuf;
+    }
 
     SelectObject(hdc, m_hFont);
     SetTextColor(hdc, RGB(220, 220, 220));
@@ -1752,7 +1893,25 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     FillRect(hdc, &rcTrack, hTrackBg);
     DeleteObject(hTrackBg);
 
-    double ratio = (m_durationSec > 0.0) ? max(0.0, min(1.0, m_currentSec / m_durationSec)) : 0.0;
+    // Mini-map overview when timeline is zoomed (LosslessCut style)
+    if (m_timelineZoom > 1.001f && m_durationSec > 0.0) {
+        double startSec = 0.0, endSec = m_durationSec;
+        GetTimelineWindow(startSec, endSec);
+        RECT rcMini = { m_rcSeekBar.left, barY - 5, m_rcSeekBar.right, barY - 3 };
+        HBRUSH hMiniBg = CreateSolidBrush(RGB(40, 44, 52));
+        FillRect(hdc, &rcMini, hMiniBg);
+        DeleteObject(hMiniBg);
+
+        int mapL = m_rcSeekBar.left + (int)(barW * (startSec / m_durationSec));
+        int mapR = m_rcSeekBar.left + (int)(barW * (endSec / m_durationSec));
+        if (mapR <= mapL) mapR = mapL + 4;
+        RECT rcMiniWin = { mapL, barY - 5, mapR, barY - 3 };
+        HBRUSH hMiniWin = CreateSolidBrush(RGB(0, 210, 255));
+        FillRect(hdc, &rcMiniWin, hMiniWin);
+        DeleteObject(hMiniWin);
+    }
+
+    double ratio = (m_durationSec > 0.0) ? max(0.0, min(1.0, MediaRatioToWindowRatio(m_currentSec / m_durationSec))) : 0.0;
     int fillW = (int)(barW * ratio);
     if (fillW > 0) {
         RECT rcFill = { m_rcSeekBar.left, barY, m_rcSeekBar.left + fillW, barY + barH };
@@ -1763,8 +1922,9 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
 
     // Render Chapter Markers (Option D)
     for (double cr : m_chapterRatios) {
-        if (cr >= 0.0 && cr <= 1.0) {
-            int cx = m_rcSeekBar.left + (int)(cr * barW);
+        double wr = MediaRatioToWindowRatio(cr);
+        if (wr >= 0.0 && wr <= 1.0) {
+            int cx = m_rcSeekBar.left + (int)(wr * barW);
             RECT rcCh = { cx - 1, barY - 1, cx + 1, barY + barH + 1 };
             HBRUSH hChB = CreateSolidBrush(RGB(180, 230, 255));
             FillRect(hdc, &rcCh, hChB);
@@ -1774,8 +1934,9 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
 
     // Render Bookmarks (Option D)
     for (double br : m_bookmarkRatios) {
-        if (br >= 0.0 && br <= 1.0) {
-            int bx = m_rcSeekBar.left + (int)(br * barW);
+        double wr = MediaRatioToWindowRatio(br);
+        if (wr >= 0.0 && wr <= 1.0) {
+            int bx = m_rcSeekBar.left + (int)(wr * barW);
             POINT diamond[4] = { { bx, barY - 3 }, { bx + 3, barY + barH/2 }, { bx, barY + barH + 3 }, { bx - 3, barY + barH/2 } };
             HBRUSH hBmB = CreateSolidBrush(RGB(255, 195, 45));
             HGDIOBJ oldBmB = SelectObject(hdc, hBmB);
@@ -2037,80 +2198,138 @@ void CUIOverlay::DrawPlaylistDrawer(HDC hdc, int winWidth, int winHeight) {
 
 // ---------------- AppBar Dock slim bar (@Max Tray Player style) ----------------
 void CUIOverlay::DrawAppbarBar(HDC hdc, int winWidth, int winHeight) {
-    // Background: slim dark bar with accent underline
+    // Background: sleek dark bar with top subtle border and bottom accent line
     RECT rcBar = { 0, 0, winWidth, winHeight };
-    HBRUSH hBg = CreateSolidBrush(RGB(16, 17, 22));
+    HBRUSH hBg = CreateSolidBrush(m_isTaskbarMode ? RGB(14, 16, 20) : RGB(18, 20, 26));
     FillRect(hdc, &rcBar, hBg);
     DeleteObject(hBg);
-    RECT rcAccent = { 0, winHeight - 3, winWidth, winHeight };
-    HBRUSH hAcc = CreateSolidBrush(RGB(0, 140, 255));
+
+    // Subtle 1px top border
+    RECT rcTopBorder = { 0, 0, winWidth, 1 };
+    HBRUSH hTopBrd = CreateSolidBrush(RGB(48, 54, 66));
+    FillRect(hdc, &rcTopBorder, hTopBrd);
+    DeleteObject(hTopBrd);
+
+    // 2px bottom accent bar
+    RECT rcAccent = { 0, winHeight - 2, winWidth, winHeight };
+    HBRUSH hAcc = CreateSolidBrush(RGB(0, 150, 255));
     FillRect(hdc, &rcAccent, hAcc);
     DeleteObject(hAcc);
 
     SetBkMode(hdc, TRANSPARENT);
     int cy = winHeight / 2;
 
-    // Transport buttons (left cluster)
-    int bs = 30;                 // button size
-    int bx = 10;
-    auto mkRect = [&](int x) { RECT r = { x, cy - bs / 2, x + bs, cy + bs / 2 }; return r; };
+    auto mkRect = [&](int x, int w, int h) {
+        RECT r = { x, cy - h / 2, x + w, cy + h / 2 };
+        return r;
+    };
 
-    m_rcAppbarPrev = mkRect(bx);          bx += bs + 4;
-    m_rcAppbarPlay = mkRect(bx);          bx += bs + 4;
-    m_rcAppbarNext = mkRect(bx);          bx += bs + 14;
+    // Transport buttons (left cluster)
+    int bs = 26;
+    int bx = 8;
+    m_rcAppbarPrev = mkRect(bx, bs, bs); bx += bs + 3;
+    m_rcAppbarPlay = mkRect(bx, bs, bs); bx += bs + 3;
+    m_rcAppbarStop = mkRect(bx, bs, bs); bx += bs + 3;
+    m_rcAppbarNext = mkRect(bx, bs, bs); bx += bs + 10;
 
     auto drawGlyph = [&](const RECT& rc, const wchar_t* glyph, bool accent) {
-        SetTextColor(hdc, accent ? RGB(0, 170, 255) : RGB(210, 215, 228));
+        SetTextColor(hdc, accent ? RGB(0, 180, 255) : RGB(215, 222, 235));
         DrawTextW(hdc, glyph, -1, (RECT*)&rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     };
-    HFONT hBig = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
-    HGDIOBJ hOld = SelectObject(hdc, hBig);
-    drawGlyph(m_rcAppbarPrev, L"\x23EE", false);
-    drawGlyph(m_rcAppbarPlay, m_isPlaying ? L"\x23F8" : L"\x25B6", true);
-    drawGlyph(m_rcAppbarNext, L"\x23ED", false);
-    SelectObject(hdc, hOld);
-    DeleteObject(hBig);
 
-    // Time
-    wchar_t tbuf[64];
-    swprintf_s(tbuf, L"%s / %s",
-               FormatTime(m_currentSec).c_str(),
-               FormatTime(m_durationSec).c_str());
-    HFONT hTime = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    SelectObject(hdc, hTime);
-    RECT rcTime = { bx, 0, bx + 150, winHeight };
-    SetTextColor(hdc, RGB(140, 200, 255));
-    DrawTextW(hdc, tbuf, -1, &rcTime, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, hOld);
-    DeleteObject(hTime);
-
-    // Title (centered, ellipsized)
-    RECT rcTitle = { bx + 160, 0, winWidth - 60, winHeight };
-    HFONT hTitle = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    SelectObject(hdc, hTitle);
-    SetTextColor(hdc, RGB(235, 238, 245));
-    DrawTextW(hdc, L"StarPlayer \x2014 Docked (playing in background)", -1, &rcTitle,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    SelectObject(hdc, hOld);
-    DeleteObject(hTitle);
-
-    // Undock chevron (right)
-    int ux = winWidth - 40;
-    m_rcAppbarUndock = mkRect(ux);
     HFONT hSym = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
-    SelectObject(hdc, hSym);
-    SetTextColor(hdc, RGB(210, 215, 228));
-    DrawTextW(hdc, L"\x2934", -1, &m_rcAppbarUndock, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, hOld);
+    HGDIOBJ hOldFont = SelectObject(hdc, hSym);
+
+    drawGlyph(m_rcAppbarPrev, L"\x23EE", false);
+    drawGlyph(m_rcAppbarPlay, m_isPlaying ? L"\x23F8" : L"\x25B6", true);
+    drawGlyph(m_rcAppbarStop, L"\x23F9", false);
+    drawGlyph(m_rcAppbarNext, L"\x23ED", false);
+
+    // Right-aligned controls (Close, Restore, Mute)
+    int rx = winWidth - 28;
+    m_rcAppbarClose = mkRect(rx, 22, 22); rx -= 26;
+    m_rcAppbarUndock = mkRect(rx, 22, 22); rx -= 28;
+    m_rcAppbarMute = mkRect(rx, 22, 22);
+
+    // Draw close and undock glyphs
+    drawGlyph(m_rcAppbarClose, L"\x2715", false);
+    drawGlyph(m_rcAppbarUndock, L"\x2934", false);
+
+    // Draw Mute / Speaker icon
+    DrawSpeakerIcon(hdc, m_rcAppbarMute);
+
+    // Time & Seek Bar
+    HFONT hSmallFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    SelectObject(hdc, hSmallFont);
+
+    // Current Time
+    std::wstring curStr = FormatTime(m_currentSec);
+    RECT rcCurTime = mkRect(bx, 40, 18);
+    SetTextColor(hdc, RGB(160, 210, 255));
+    DrawTextW(hdc, curStr.c_str(), -1, &rcCurTime, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    bx += 42;
+
+    // Seek Bar
+    int seekW = 130;
+    if (bx + seekW + 50 > rx - 100) {
+        seekW = max(50, (rx - 100) - bx - 50);
+    }
+    m_rcAppbarSeek = mkRect(bx, seekW, 16);
+    int barH = 4;
+    RECT rcTrack = { m_rcAppbarSeek.left, cy - barH / 2, m_rcAppbarSeek.right, cy + barH / 2 };
+    HBRUSH hTrack = CreateSolidBrush(RGB(50, 56, 68));
+    FillRect(hdc, &rcTrack, hTrack);
+    DeleteObject(hTrack);
+
+    double ratio = (m_durationSec > 0.0) ?
+        (m_isScrubbing ? m_scrubRatio : max(0.0, min(1.0, m_currentSec / m_durationSec))) : 0.0;
+    int fillW = (int)(seekW * ratio);
+    if (fillW > 0) {
+        RECT rcFill = { m_rcAppbarSeek.left, cy - barH / 2, m_rcAppbarSeek.left + fillW, cy + barH / 2 };
+        HBRUSH hFill = CreateSolidBrush(RGB(0, 160, 255));
+        FillRect(hdc, &rcFill, hFill);
+        DeleteObject(hFill);
+    }
+
+    // Seek thumb circle
+    int thumbX = m_rcAppbarSeek.left + fillW;
+    HBRUSH hThumbB = CreateSolidBrush(RGB(240, 245, 255));
+    HGDIOBJ oldB = SelectObject(hdc, hThumbB);
+    HPEN hNullPen = (HPEN)GetStockObject(NULL_PEN);
+    HGDIOBJ oldP = SelectObject(hdc, hNullPen);
+    Ellipse(hdc, thumbX - 4, cy - 4, thumbX + 4, cy + 4);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(hThumbB);
+    bx += seekW + 4;
+
+    // Duration Time
+    std::wstring durStr = FormatTime(m_durationSec);
+    RECT rcDurTime = mkRect(bx, 40, 18);
+    SetTextColor(hdc, RGB(140, 155, 175));
+    DrawTextW(hdc, durStr.c_str(), -1, &rcDurTime, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    bx += 44;
+
+    // Title text between bx and rx - 10
+    if (rx - 10 > bx + 20) {
+        RECT rcTitle = { bx + 10, 0, rx - 10, winHeight };
+        HFONT hTitleFont = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        SelectObject(hdc, hTitleFont);
+        SetTextColor(hdc, RGB(230, 235, 245));
+        std::wstring title = m_mediaTitle.empty() ? L"StarPlayer" : m_mediaTitle;
+        DrawTextW(hdc, title.c_str(), -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DeleteObject(hTitleFont);
+    }
+
+    SelectObject(hdc, hOldFont);
     DeleteObject(hSym);
+    DeleteObject(hSmallFont);
 }
 
 void CUIOverlay::DrawMiniPlayerOverlay(HDC hdc, int winWidth, int winHeight) {

@@ -44,7 +44,9 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_refreshRateMode(0), m_displayModeChanged(false),
       m_autoDeinterlace(true), m_userDeinterlaceSet(false),
       m_compareMode(false), m_compareEngine(nullptr),
-      m_appbarDocked(false) {
+      m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
+      m_isDraggingCanvas(false) {
+    ZeroMemory(&m_dragLastMouse, sizeof(m_dragLastMouse));
     ZeroMemory(&m_savedDevMode, sizeof(m_savedDevMode));
     ZeroMemory(&m_rcRestore, sizeof(m_rcRestore));
     ZeroMemory(&m_rcNormalPlacement, sizeof(m_rcNormalPlacement));
@@ -353,6 +355,7 @@ void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float 
 
     std::wstring title = L"StarPlayer - " + std::filesystem::path(path).filename().wstring();
     SetWindowTextW(m_hwnd, title.c_str());
+    m_uiOverlay.SetMediaTitle(std::filesystem::path(path).filename().wstring());
     if (m_inTray) {
         ShowTrayNotification(L"StarPlayer - Now Playing", std::filesystem::path(path).filename().wstring());
     }
@@ -610,6 +613,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'T':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+T: Taskbar Player (TrayPlayer)
+            ToggleTaskbarDock();
+            return true;
+        }
         if (isCtrlDown && isShiftDown) { // Ctrl+Shift+T: Sleep Timer
             ShowSleepTimerDialog();
             return true;
@@ -666,24 +673,41 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         }
         break;
 
-    // KMPlayer Numpad Pan & Scan Navigation
-    case VK_ADD: // Numpad +
-        m_playerEngine.GetVideoRenderer()->AdjustZoom(+0.10f);
-        {
+    // KMPlayer & LosslessCut Pan & Scan Navigation
+    case VK_OEM_PLUS: // '=' or '+' on main keyboard
+    case VK_ADD:      // Numpad +
+        if (isCtrlDown) {
+            m_uiOverlay.ZoomInTimeline();
+        } else {
+            m_playerEngine.GetVideoRenderer()->AdjustZoom(+0.10f);
             wchar_t zb[32]; swprintf_s(zb, L"Zoom: %d%%", (int)(m_playerEngine.GetVideoRenderer()->GetZoomFactor() * 100));
             m_uiOverlay.ShowOSD(zb);
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
 
-    case VK_SUBTRACT: // Numpad -
-        m_playerEngine.GetVideoRenderer()->AdjustZoom(-0.10f);
-        {
+    case VK_OEM_MINUS: // '-' on main keyboard
+    case VK_SUBTRACT:  // Numpad -
+        if (isCtrlDown) {
+            m_uiOverlay.ZoomOutTimeline();
+        } else {
+            m_playerEngine.GetVideoRenderer()->AdjustZoom(-0.10f);
             wchar_t zb[32]; swprintf_s(zb, L"Zoom: %d%%", (int)(m_playerEngine.GetVideoRenderer()->GetZoomFactor() * 100));
             m_uiOverlay.ShowOSD(zb);
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
+
+    case '0':
+    case VK_NUMPAD0:
+        if (isCtrlDown) { // Ctrl+0: Reset Video & Timeline Zoom
+            m_playerEngine.GetVideoRenderer()->ResetPanAndScan();
+            m_uiOverlay.ResetTimelineZoom();
+            m_uiOverlay.ShowOSD(L"Zoom: 100% (Reset)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
+        break;
 
     case VK_NUMPAD5: // Numpad 5: Reset Zoom & Pan
         m_playerEngine.GetVideoRenderer()->ResetPanAndScan();
@@ -741,35 +765,52 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
 
-    case VK_OEM_4: // '[' key: Set Loop Point A (Shift+[: Speed -0.25x)
-        if (isShiftDown) {
+    case VK_OEM_4: // '[' key: Set Loop Point A (Ctrl+[: Set & Zoom In, Shift+[: Speed -0.25x)
+        if (isCtrlDown) {
+            m_playerEngine.SetLoopPointA();
+            double secA = m_playerEngine.GetLoopRatioA() * m_playerEngine.GetDuration();
+            if (secA >= 0.0) m_playerEngine.Seek(secA);
+            m_uiOverlay.SetTimelineZoom(8.0f);
+            m_uiOverlay.ShowOSD(L"Loop Point A Set [ (Zoomed 8x for Frame Precision)");
+        } else if (isShiftDown) {
             m_playerEngine.SetSpeed(m_playerEngine.GetSpeed() - 0.25f);
             wchar_t sbuf[32]; swprintf_s(sbuf, L"Speed: %.2fx", m_playerEngine.GetSpeed());
             m_uiOverlay.ShowOSD(sbuf);
         } else {
             m_playerEngine.SetLoopPointA();
-            m_uiOverlay.ShowOSD(L"Loop Point A Set [");
+            m_uiOverlay.ShowOSD(L"Loop Point A Set [ (Z: Toggle Zoom, Ctrl+Z: Range)");
         }
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
 
-    case VK_OEM_6: // ']' key: Set Loop Point B (Shift+]: Speed +0.25x)
-        if (isShiftDown) {
+    case VK_OEM_6: // ']' key: Set Loop Point B (Ctrl+]: Set & Zoom In, Shift+]: Speed +0.25x)
+        if (isCtrlDown) {
+            m_playerEngine.SetLoopPointB();
+            double secB = m_playerEngine.GetLoopRatioB() * m_playerEngine.GetDuration();
+            if (secB >= 0.0) m_playerEngine.Seek(secB);
+            m_uiOverlay.SetTimelineZoom(8.0f);
+            m_uiOverlay.ShowOSD(L"Loop Point B Set ] (Zoomed 8x for Frame Precision)");
+        } else if (isShiftDown) {
             m_playerEngine.SetSpeed(m_playerEngine.GetSpeed() + 0.25f);
             wchar_t sbuf[32]; swprintf_s(sbuf, L"Speed: %.2fx", m_playerEngine.GetSpeed());
             m_uiOverlay.ShowOSD(sbuf);
         } else {
             m_playerEngine.SetLoopPointB();
-            m_uiOverlay.ShowOSD(L"Loop Point B Set ] (Loop Active)");
+            m_uiOverlay.ShowOSD(L"Loop Point B Set ] (Ctrl+Z: Zoom Range, Ctrl+T: Trim)");
         }
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
 
-    case VK_OEM_5: // '\' key: Clear Loop
+    case VK_OEM_5: // '\' key: Clear Loop (Ctrl+\: Clear Loop & Reset Timeline Zoom)
         m_playerEngine.ClearLoop();
-        m_uiOverlay.ShowOSD(L"A-B Loop Cleared");
+        if (isCtrlDown) {
+            m_uiOverlay.ResetTimelineZoom();
+            m_uiOverlay.ShowOSD(L"A-B Loop Cleared & Timeline Zoom Reset (1x)");
+        } else {
+            m_uiOverlay.ShowOSD(L"A-B Loop Cleared");
+        }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
     case VK_SPACE:
@@ -988,6 +1029,18 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         }
 
     case 'Z':
+        if (isCtrlDown || ((GetKeyState(VK_MENU) & 0x8000) != 0)) { // Ctrl+Z or Alt+Z: Zoom Timeline to Trim Selection
+            if (m_playerEngine.HasLoopA() || m_playerEngine.HasLoopB()) {
+                double startSec = m_playerEngine.HasLoopA() ? (m_playerEngine.GetLoopRatioA() * m_playerEngine.GetDuration()) : 0.0;
+                double endSec = m_playerEngine.HasLoopB() ? (m_playerEngine.GetLoopRatioB() * m_playerEngine.GetDuration()) : m_playerEngine.GetDuration();
+                if (m_playerEngine.HasLoopA()) m_playerEngine.Seek(startSec);
+                m_uiOverlay.ZoomToRange(startSec, endSec);
+            } else {
+                m_uiOverlay.ToggleTimelineZoom();
+            }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         if (isShiftDown) {
             m_playerEngine.AdjustAudioSync(+50);
             wchar_t b[32]; swprintf_s(b, L"Audio Sync: %+lldms", m_playerEngine.GetAudioSyncOffsetMs());
@@ -995,7 +1048,9 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
-        break;
+        m_uiOverlay.ToggleTimelineZoom();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return true;
 
     case 'X':
         if (isShiftDown) {
@@ -1232,6 +1287,11 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case VK_UP:
+        if (isCtrlDown) { // LosslessCut Timeline Zoom In
+            m_uiOverlay.ZoomInTimeline();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
             m_uiOverlay.AdjustSubtitlePosition(+10);
             wchar_t pb[32]; swprintf_s(pb, L"Subtitle Pos: %+dpx", m_uiOverlay.GetSubtitlePosition());
@@ -1245,6 +1305,11 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case VK_DOWN:
+        if (isCtrlDown) { // LosslessCut Timeline Zoom Out
+            m_uiOverlay.ZoomOutTimeline();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
             m_uiOverlay.AdjustSubtitlePosition(-10);
             wchar_t pb[32]; swprintf_s(pb, L"Subtitle Pos: %+dpx", m_uiOverlay.GetSubtitlePosition());
@@ -1308,6 +1373,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             AppendMenuW(hMenu, MF_STRING, 8002, L"Next Track");
             AppendMenuW(hMenu, MF_STRING, 8003, L"Previous Track");
             AppendMenuW(hMenu, m_playerEngine.IsMuted() ? (MF_STRING | MF_CHECKED) : MF_STRING, 8004, L"Mute");
+            AppendMenuW(hMenu, m_taskbarDocked ? (MF_STRING | MF_CHECKED) : MF_STRING, 8015, L"Include in Taskbar (TrayPlayer)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, MF_STRING, 8007, L"Audio Ripper (Rip to MP3)...");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
@@ -1372,7 +1438,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         return TRUE;
     }
     case WM_APPBAR: // AppBar notifications
-        if (m_appbarDocked && wParam == ABN_POSCHANGED)
+        if ((m_appbarDocked || m_taskbarDocked) && wParam == ABN_POSCHANGED)
             LayoutAppbar();
         return 0;
     case WM_APP + 360: { // Update check result (1 = newer available, 0 = current, 2 = failed)
@@ -1547,6 +1613,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7201: m_uiOverlay.SetSubtitleOutline(3); SaveSubtitleStyle(); m_uiOverlay.ShowOSD(L"Subtitle Outline: Thick"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7202: ShowEqEditor(); return 0;
         case 7223: ToggleAppbarDock(); return 0;
+        case 7226: ToggleTaskbarDock(); return 0;
         case 7224: ShowAudioCDDialog(); return 0;
         case 7225: CheckForUpdates(true); return 0;
         case 7189:
@@ -1691,6 +1758,24 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6735: m_playerEngine.GetVideoRenderer()->AdjustPan(0, -20); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6736: m_playerEngine.GetVideoRenderer()->AdjustPan(0, +20); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
 
+        // LosslessCut Timeline Zoom (6740..6744)
+        case 6740: m_uiOverlay.ToggleTimelineZoom(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6741: m_uiOverlay.ZoomInTimeline(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6742: m_uiOverlay.ZoomOutTimeline(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6743: m_uiOverlay.ResetTimelineZoom(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6744: {
+            if (m_playerEngine.HasLoopA() || m_playerEngine.HasLoopB()) {
+                double startSec = m_playerEngine.HasLoopA() ? (m_playerEngine.GetLoopRatioA() * m_playerEngine.GetDuration()) : 0.0;
+                double endSec = m_playerEngine.HasLoopB() ? (m_playerEngine.GetLoopRatioB() * m_playerEngine.GetDuration()) : m_playerEngine.GetDuration();
+                if (m_playerEngine.HasLoopA()) m_playerEngine.Seek(startSec);
+                m_uiOverlay.ZoomToRange(startSec, endSec);
+            } else {
+                m_uiOverlay.ToggleTimelineZoom();
+            }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         // Subtitle tracks & colors
         case 6305: {
             std::wstring s = m_playerEngine.CycleSubtitleStream();
@@ -1713,6 +1798,10 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 8007: RipAudioTrack(); return 0;
         case 8010: RestoreFromTray(); return 0;
         case 8011: PostMessageW(m_hwnd, WM_CLOSE, 0, 0); return 0;
+        case 8015:
+            if (m_inTray) RestoreFromTray();
+            ToggleTaskbarDock();
+            return 0;
 
         case 6601: RegisterFileAssociations(); MessageBoxW(m_hwnd, L"File associations registered successfully in Windows!", L"StarPlayer", MB_OK | MB_ICONINFORMATION); return 0;
         case 6602: UnregisterFileAssociations(); MessageBoxW(m_hwnd, L"File associations removed.", L"StarPlayer", MB_OK | MB_ICONINFORMATION); return 0;
@@ -1984,6 +2073,19 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         }
         return 0;
     }
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT) {
+            if (m_isDraggingCanvas) {
+                SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                return TRUE;
+            }
+            if (m_playerEngine.GetVideoRenderer()->GetZoomFactor() > 1.001f && !m_uiOverlay.IsHoveringSeek()) {
+                SetCursor(LoadCursor(NULL, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    }
     case WM_MOUSEMOVE: {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
@@ -1991,6 +2093,17 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         GetClientRect(hwnd, &rc);
         TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&tme);
+
+        // LosslessCut & KMPlayer Canvas Drag Panning
+        if (m_isDraggingCanvas) {
+            int dx = x - m_dragLastMouse.x;
+            int dy = y - m_dragLastMouse.y;
+            m_dragLastMouse.x = x;
+            m_dragLastMouse.y = y;
+            m_playerEngine.GetVideoRenderer()->AdjustPan(dx, dy);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
 
         // Mouse gesture sampling (right button held)
         if (m_gestureTracking) {
@@ -2032,6 +2145,10 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
     }
     case WM_MOUSEWHEEL: {
         short zDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+        WORD fwKeys = LOWORD(wParam);
+        bool isCtrlDown = (fwKeys & MK_CONTROL) != 0;
+        bool isShiftDown = (fwKeys & MK_SHIFT) != 0;
+
         if (m_uiOverlay.IsPlaylistVisible()) {
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -2043,6 +2160,36 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 return 0;
             }
         }
+
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(hwnd, &pt);
+
+        // 1. LosslessCut Timeline Zoom: Ctrl + Wheel over seek bar or Shift + Wheel anywhere
+        if ((isCtrlDown && m_uiOverlay.IsHoveringSeek()) || (isCtrlDown && isShiftDown) || isShiftDown) {
+            if (zDelta > 0) m_uiOverlay.ZoomInTimeline();
+            else m_uiOverlay.ZoomOutTimeline();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        // 2. LosslessCut Video Canvas Zoom: Ctrl + Wheel over video canvas
+        if (isCtrlDown) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int w = max(1, rc.right - rc.left);
+            int h = max(1, rc.bottom - rc.top);
+            float delta = (zDelta > 0) ? +0.15f : -0.15f;
+            m_playerEngine.GetVideoRenderer()->AdjustZoomAt(delta, pt.x, pt.y, w, h);
+            wchar_t zb[48];
+            int zPct = (int)(m_playerEngine.GetVideoRenderer()->GetZoomFactor() * 100);
+            if (zPct == 100) swprintf_s(zb, L"Zoom: 100%% (Fit)");
+            else swprintf_s(zb, L"Zoom: %d%%", zPct);
+            m_uiOverlay.ShowOSD(zb);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        // 3. Normal Volume Scroll
         float deltaVol = (zDelta > 0) ? +0.05f : -0.05f;
         m_playerEngine.VolumeChange(deltaVol);
         int pct = (int)(m_playerEngine.GetVolume() * 100);
@@ -2060,7 +2207,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
 
-        if (m_isMiniPlayer && y < 38) {
+        if (m_isMiniPlayer && !m_appbarDocked && !m_taskbarDocked && y < 38) {
             CUIOverlay::Action miniAct = m_uiOverlay.OnMouseDown(x, y);
             if (miniAct == CUIOverlay::ACTION_MINI_PLAYER_TOGGLE) {
                 ToggleMiniPlayer();
@@ -2095,7 +2242,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         } else if (act == CUIOverlay::ACTION_MINI_PLAYER_TOGGLE) {
-            if (m_appbarDocked) ToggleAppbarDock();
+            if (m_appbarDocked || m_taskbarDocked) ToggleAppbarDock();
             else ToggleMiniPlayer();
             return 0;
         }
@@ -2156,6 +2303,13 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         } else if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
         } else if (act == CUIOverlay::ACTION_NONE) {
+            if (m_playerEngine.GetVideoRenderer()->GetZoomFactor() > 1.001f || (GetKeyState(VK_MENU) & 0x8000) != 0) {
+                m_isDraggingCanvas = true;
+                m_dragLastMouse.x = x;
+                m_dragLastMouse.y = y;
+                SetCapture(hwnd);
+                return 0;
+            }
             if (!m_playerEngine.IsPlaying()) {
                 m_playerEngine.Play();
             }
@@ -2167,12 +2321,33 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
     case WM_LBUTTONUP: {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+        if (m_isDraggingCanvas) {
+            m_isDraggingCanvas = false;
+            ReleaseCapture();
+            return 0;
+        }
         ReleaseCapture();
         CUIOverlay::Action act = m_uiOverlay.OnMouseUp(x, y);
         if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
         }
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_MBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+        m_isDraggingCanvas = true;
+        m_dragLastMouse.x = x;
+        m_dragLastMouse.y = y;
+        SetCapture(hwnd);
+        return 0;
+    }
+    case WM_MBUTTONUP: {
+        if (m_isDraggingCanvas) {
+            m_isDraggingCanvas = false;
+            ReleaseCapture();
+        }
         return 0;
     }
     case WM_RBUTTONDOWN: {
@@ -2312,7 +2487,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         SavePlaybackPosition();
         RestoreDisplayMode();
         StopVideoComparison();
-        if (m_appbarDocked) {
+        if (m_appbarDocked || m_taskbarDocked) {
             APPBARDATA abd = { sizeof(abd), m_hwnd };
             SHAppBarMessage(ABM_REMOVE, &abd);
         }
@@ -3144,27 +3319,41 @@ void CStarPlayerApp::StopVideoComparison() {
     }
 }
 
-// ---------------- AppBar Dock (@Max Tray Player style) ----------------
+// ---------------- AppBar Dock & Taskbar Mode (@Max Tray Player style) ----------------
 
 void CStarPlayerApp::LayoutAppbar() {
     HMONITOR hMon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(hMon, &mi);
 
-    int barH = 44;
+    int barH = 40;
+    UINT edge = m_appbarEdge;
+
     APPBARDATA abd = { sizeof(abd), m_hwnd };
-    abd.uEdge = ABE_TOP;
-    abd.rc = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.top + barH };
-    SHAppBarMessage(ABM_QUERYPOS, &abd);
-    abd.rc.bottom = abd.rc.top + barH;      // re-assert height (QUERYPOS may shrink it)
+    abd.uEdge = edge;
+
+    if (edge == ABE_BOTTOM) {
+        abd.rc = { mi.rcMonitor.left, mi.rcMonitor.bottom - barH, mi.rcMonitor.right, mi.rcMonitor.bottom };
+        SHAppBarMessage(ABM_QUERYPOS, &abd);
+        abd.rc.top = abd.rc.bottom - barH;
+    } else {
+        abd.rc = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.top + barH };
+        SHAppBarMessage(ABM_QUERYPOS, &abd);
+        abd.rc.bottom = abd.rc.top + barH;
+    }
     SHAppBarMessage(ABM_SETPOS, &abd);
-    SetWindowPos(m_hwnd, HWND_TOP, abd.rc.left, abd.rc.top,
+    SetWindowPos(m_hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top,
                  abd.rc.right - abd.rc.left, abd.rc.bottom - abd.rc.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
-void CStarPlayerApp::ToggleAppbarDock() {
-    if (!m_appbarDocked) {
+void CStarPlayerApp::ToggleTaskbarDock() {
+    ToggleAppbarDock(true);
+}
+
+void CStarPlayerApp::ToggleAppbarDock(bool toTaskbar) {
+    bool isDocked = m_appbarDocked || m_taskbarDocked;
+    if (!isDocked) {
         if (!m_isMiniPlayer)
             GetWindowRect(m_hwnd, &m_rcNormalPlacement);
         SetWindowLongPtr(m_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
@@ -3175,17 +3364,56 @@ void CStarPlayerApp::ToggleAppbarDock() {
             m_uiOverlay.ShowOSD(L"AppBar registration failed");
             return;
         }
-        m_appbarDocked = true;
+
+        if (toTaskbar) {
+            m_taskbarDocked = true;
+            m_appbarDocked = false;
+            m_appbarEdge = ABE_BOTTOM;
+            m_uiOverlay.SetTaskbarMode(true);
+        } else {
+            m_appbarDocked = true;
+            m_taskbarDocked = false;
+            m_appbarEdge = ABE_TOP;
+            m_uiOverlay.SetTaskbarMode(false);
+        }
+
         m_isMiniPlayer = true;
         m_uiOverlay.SetMiniPlayerMode(true);
         m_uiOverlay.SetAppbarMode(true);
         LayoutAppbar();
-        m_uiOverlay.ShowOSD(L"Docked to top edge (AppBar) \x2014 undock via View menu", 3000);
+        if (toTaskbar) {
+            m_uiOverlay.ShowOSD(L"Included in Taskbar (TrayPlayer Mode)", 3000);
+        } else {
+            m_uiOverlay.ShowOSD(L"Docked to top edge (AppBar)", 3000);
+        }
     } else {
+        if (toTaskbar && m_appbarDocked && !m_taskbarDocked) {
+            m_appbarDocked = false;
+            m_taskbarDocked = true;
+            m_appbarEdge = ABE_BOTTOM;
+            m_uiOverlay.SetTaskbarMode(true);
+            LayoutAppbar();
+            m_uiOverlay.ShowOSD(L"Switched to Taskbar (TrayPlayer Mode)", 3000);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+        if (!toTaskbar && m_taskbarDocked && !m_appbarDocked) {
+            m_taskbarDocked = false;
+            m_appbarDocked = true;
+            m_appbarEdge = ABE_TOP;
+            m_uiOverlay.SetTaskbarMode(false);
+            LayoutAppbar();
+            m_uiOverlay.ShowOSD(L"Switched to Top Edge (AppBar)", 3000);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+
         APPBARDATA abd = { sizeof(abd), m_hwnd };
         SHAppBarMessage(ABM_REMOVE, &abd);
         m_appbarDocked = false;
+        m_taskbarDocked = false;
         m_uiOverlay.SetAppbarMode(false);
+        m_uiOverlay.SetTaskbarMode(false);
 
         SetWindowLongPtr(m_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN);
         SetWindowPos(m_hwnd, m_isAlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
@@ -3195,7 +3423,7 @@ void CStarPlayerApp::ToggleAppbarDock() {
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         m_isMiniPlayer = false;
         m_uiOverlay.SetMiniPlayerMode(false);
-        m_uiOverlay.ShowOSD(L"AppBar Undocked");
+        m_uiOverlay.ShowOSD(L"Restored from Taskbar/AppBar");
     }
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
@@ -3612,6 +3840,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hPlayMenu, 6224, L"Set A-B Loop Point A", L"[", m_playerEngine.HasLoopA());
     menu.AddItem(hPlayMenu, 6225, L"Set A-B Loop Point B", L"]", m_playerEngine.HasLoopB());
     menu.AddItem(hPlayMenu, 6226, L"Clear A-B Loop", L"\\");
+    menu.AddItem(hPlayMenu, 6744, L"Zoom Timeline to Trim Range (A-B)", L"Ctrl+Z");
     menu.AddItem(hPlayMenu, 6227, L"QuickTime Palindrome Loop (Bounce)", L"Ctrl+Shift+L", m_playerEngine.IsPalindromeLoop());
     menu.AddItem(hPlayMenu, 7184, L"Bookmark Manager...", L"Ctrl+Shift+B");
     menu.AddItem(hPlayMenu, 7186, L"Add Named Bookmark / Note Here...", L"Ctrl+Alt+B");
@@ -3772,17 +4001,23 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hDeintMenu, 6723, L"KMPlayer Linear Adaptive", L"", (curDeint == DEINTERLACE_LINEAR));
     menu.AddSubMenu(hVideoMenu, hDeintMenu, L"Deinterlacing", L"Ctrl+D");
 
-    // KMPlayer Pan & Scan (Screen Zoom) Submenu
+    // LosslessCut & KMPlayer Zoom Submenu
     HMENU hZoomMenu = menu.CreateSubMenu();
-    menu.AddItem(hZoomMenu, 6730, L"Zoom In (+10%)", L"Num +");
-    menu.AddItem(hZoomMenu, 6731, L"Zoom Out (-10%)", L"Num -");
-    menu.AddItem(hZoomMenu, 6732, L"Reset Zoom & Center (100%)", L"Num 5");
+    menu.AddItem(hZoomMenu, 6730, L"Zoom In Video (+10%)", L"+ / Ctrl+Wheel");
+    menu.AddItem(hZoomMenu, 6731, L"Zoom Out Video (-10%)", L"- / Ctrl+Wheel");
+    menu.AddItem(hZoomMenu, 6732, L"Reset Video Zoom (100%)", L"Ctrl+0 / Num 5");
+    menu.AddSeparator(hZoomMenu);
+    menu.AddItem(hZoomMenu, 6740, L"Toggle Timeline Zoom (8x)", L"Z", m_uiOverlay.IsTimelineZoomed());
+    menu.AddItem(hZoomMenu, 6741, L"Timeline Zoom In (2x)", L"Ctrl+Up / Ctrl++");
+    menu.AddItem(hZoomMenu, 6742, L"Timeline Zoom Out (0.5x)", L"Ctrl+Down / Ctrl+-");
+    menu.AddItem(hZoomMenu, 6744, L"Zoom Timeline to Trim Range (A-B)", L"Ctrl+Z");
+    menu.AddItem(hZoomMenu, 6743, L"Reset Timeline Zoom (1x)", L"Ctrl+0");
     menu.AddSeparator(hZoomMenu);
     menu.AddItem(hZoomMenu, 6733, L"Pan Left", L"Num 4 / Ctrl+Left");
     menu.AddItem(hZoomMenu, 6734, L"Pan Right", L"Num 6 / Ctrl+Right");
     menu.AddItem(hZoomMenu, 6735, L"Pan Up", L"Num 8 / Ctrl+Up");
     menu.AddItem(hZoomMenu, 6736, L"Pan Down", L"Num 2 / Ctrl+Down");
-    menu.AddSubMenu(hVideoMenu, hZoomMenu, L"Pan && Scan (Zoom)");
+    menu.AddSubMenu(hVideoMenu, hZoomMenu, L"Zoom (Timeline && Video)");
 
     menu.AddSeparator(hVideoMenu);
     menu.AddItem(hVideoMenu, 6240, L"Rotate 90 deg", L"Alt+R");
@@ -3797,6 +4032,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6402, L"Export Animated GIF Clip...", L"Ctrl+Shift+G");
     menu.AddItem(hToolsMenu, 7182, L"Burst Capture Frames (A-B \x2192 PNGs)", L"Alt+E");
     menu.AddItem(hToolsMenu, 6406, L"Trim Video Clip (RealTrimmer)...", L"Ctrl+T");
+    menu.AddItem(hToolsMenu, 6744, L"Zoom Timeline to Trim Selection", L"Ctrl+Z");
     menu.AddItem(hToolsMenu, 6403, L"Capture Snapshot to File", L"Ctrl+E");
     menu.AddItem(hToolsMenu, 7181, L"Capture Snapshot as JPEG", L"Ctrl+Alt+E");
     menu.AddItem(hToolsMenu, 6408, L"Copy Current Frame to Clipboard", L"Ctrl+C");
@@ -3842,10 +4078,12 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     }
     menu.AddItem(hViewMenu, 6501, L"Always On Top", L"T", m_isAlwaysOnTop);
     menu.AddItem(hViewMenu, 6503, L"Mini-Player (PiP) Mode", L"Ctrl+M", m_isMiniPlayer);
-    menu.AddItem(hViewMenu, 7223, L"Dock to Screen Edge (AppBar)", L"", m_appbarDocked);
+    menu.AddItem(hViewMenu, 7223, L"Dock to Top Screen Edge (AppBar)", L"", m_appbarDocked);
+    menu.AddItem(hViewMenu, 7226, L"Include in Taskbar (TrayPlayer)", L"Ctrl+Alt+T", m_taskbarDocked);
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
+    menu.AddItem(hViewMenu, 6740, L"Timeline Zoom (LosslessCut)", L"Z", m_uiOverlay.IsTimelineZoomed());
     menu.AddItem(hViewMenu, 6505, L"Audio Spectrum Visualizer", L"Ctrl+V", m_uiOverlay.IsVisualizerEnabled());
     menu.AddItem(hViewMenu, 7150, L"Fullscreen Visualizer (MilkDrop)", L"Ctrl+Shift+V", m_showFullscreenVis);
     menu.AddItem(hViewMenu, 7151, L"Next Visualizer Preset", L"Ctrl+Alt+V");

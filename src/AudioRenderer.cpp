@@ -10,7 +10,10 @@ CAudioRenderer::CAudioRenderer()
       m_voiceEmphasisEnabled(false),
       m_crystalityEnabled(false),
       m_eqPreset(EQ_FLAT), m_lastSampleRate(48000),
-      m_speed(1.0f), m_pitchPreserve(true), m_wavePos(0) {
+      m_speed(1.0f), m_pitchPreserve(true),
+      m_fifoReadPos(0), m_audioThreadRunning(false),
+      m_audioClockSec(-1.0), m_totalFramesPushed(0), m_basePtsSec(-1.0),
+      m_wavePos(0) {
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     for (int i = 0; i < WAVE_POINTS; i++) m_waveBuf[i] = 0.0f;
     for (int b = 0; b < 10; b++) m_customEqGains[b] = 0.0f;
@@ -42,7 +45,7 @@ bool CAudioRenderer::Initialize() {
     hr = m_audioClient->GetMixFormat(&m_mixFormat);
     if (FAILED(hr)) return false;
 
-    REFERENCE_TIME bufferDuration = 1000000; // 100ms
+    REFERENCE_TIME bufferDuration = 2000000; // 200ms buffer for glitch-free playback
     hr = m_audioClient->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         0,
@@ -68,6 +71,10 @@ void CAudioRenderer::Play() {
         m_audioClient->Start();
         m_isPlaying = true;
     }
+    if (!m_audioThreadRunning.load()) {
+        m_audioThreadRunning = true;
+        m_audioThread = std::thread(&CAudioRenderer::AudioThreadProc, this);
+    }
 }
 
 void CAudioRenderer::Pause() {
@@ -85,21 +92,136 @@ void CAudioRenderer::Stop() {
 
 void CAudioRenderer::Flush() {
     std::lock_guard<std::mutex> lock(m_audioLock);
+    {
+        std::lock_guard<std::mutex> fLock(m_fifoLock);
+        m_sampleFifo.clear();
+        m_fifoReadPos = 0;
+    }
     if (m_audioClient) {
         m_audioClient->Reset();
     }
     m_envGain = 1.0f;
     m_stretcher.Reset();
+    m_basePtsSec = -1.0;
+    m_totalFramesPushed = 0;
+    m_audioClockSec = -1.0;
+}
+
+size_t CAudioRenderer::GetQueuedAudioDurationMs() const {
+    if (!m_mixFormat || m_mixFormat->nSamplesPerSec == 0 || m_mixFormat->nChannels == 0) return 0;
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_fifoLock));
+    size_t avail = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
+    return (avail * 1000) / (m_mixFormat->nSamplesPerSec * m_mixFormat->nChannels);
+}
+
+void CAudioRenderer::UpdateVisualizerData(const float* pSamples, int writeFrames, int outChannels) {
+    if (!pSamples || writeFrames <= 0 || outChannels <= 0) return;
+    std::lock_guard<std::mutex> specLock(m_spectrumLock);
+    int step = (std::max)(1, writeFrames / 16);
+    for (int band = 0; band < 16; band++) {
+        float sum = 0.0f;
+        int count = 0;
+        int startS = band * step;
+        int endS = (std::min)(writeFrames, (band + 1) * step);
+        for (int s = startS; s < endS; s++) {
+            for (int ch = 0; ch < outChannels; ch++) {
+                float v = fabsf(pSamples[s * outChannels + ch]);
+                sum += v;
+                count++;
+            }
+        }
+        float avg = count > 0 ? (sum / (float)count) : 0.0f;
+        float scaled = (std::min)(1.0f, avg * 2.5f);
+        m_spectrumBands[band] = m_spectrumBands[band] * 0.7f + scaled * 0.3f;
+    }
+    for (int s = 0; s < writeFrames; s++) {
+        float mono = 0.0f;
+        for (int ch = 0; ch < outChannels; ch++) mono += pSamples[s * outChannels + ch];
+        m_waveBuf[m_wavePos] = mono / (float)outChannels;
+        m_wavePos = (m_wavePos + 1) % WAVE_POINTS;
+    }
+}
+
+void CAudioRenderer::AudioThreadProc() {
+    timeBeginPeriod(1);
+    while (m_audioThreadRunning.load()) {
+        if (!m_isPlaying.load() || !m_isInitialized.load() || !m_renderClient || !m_audioClient) {
+            Sleep(5);
+            continue;
+        }
+
+        UINT32 padding = 0;
+        HRESULT hr = m_audioClient->GetCurrentPadding(&padding);
+        if (FAILED(hr)) {
+            Sleep(2);
+            continue;
+        }
+
+        UINT32 framesAvailable = (m_bufferFrameCount > padding) ? (m_bufferFrameCount - padding) : 0;
+        if (framesAvailable == 0) {
+            Sleep(2);
+            continue;
+        }
+
+        int outChannels = m_mixFormat ? m_mixFormat->nChannels : 2;
+        int outSampleRate = m_mixFormat ? m_mixFormat->nSamplesPerSec : 48000;
+
+        BYTE* pBuffer = nullptr;
+        hr = m_renderClient->GetBuffer(framesAvailable, &pBuffer);
+        if (FAILED(hr) || !pBuffer) {
+            Sleep(2);
+            continue;
+        }
+
+        float* pOut = (float*)pBuffer;
+        size_t samplesNeeded = (size_t)framesAvailable * outChannels;
+        size_t samplesWritten = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(m_fifoLock);
+            size_t availableSamples = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
+            size_t toCopy = (std::min)(samplesNeeded, availableSamples);
+            if (toCopy > 0) {
+                memcpy(pOut, m_sampleFifo.data() + m_fifoReadPos, toCopy * sizeof(float));
+                m_fifoReadPos += toCopy;
+                samplesWritten = toCopy;
+
+                if (m_fifoReadPos >= 96000 || m_fifoReadPos >= m_sampleFifo.size()) {
+                    m_sampleFifo.erase(m_sampleFifo.begin(), m_sampleFifo.begin() + m_fifoReadPos);
+                    m_fifoReadPos = 0;
+                }
+            }
+        }
+
+        if (samplesWritten < samplesNeeded) {
+            memset(pOut + samplesWritten, 0, (samplesNeeded - samplesWritten) * sizeof(float));
+        }
+
+        float curVol = m_isMuted.load() ? 0.0f : m_volume.load();
+        for (size_t i = 0; i < samplesNeeded; i++) {
+            pOut[i] *= curVol;
+        }
+
+        UpdateVisualizerData(pOut, (int)framesAvailable, outChannels);
+
+        m_renderClient->ReleaseBuffer(framesAvailable, 0);
+
+        int64_t total = m_totalFramesPushed.fetch_add(framesAvailable) + framesAvailable;
+        double base = m_basePtsSec.load();
+        float speed = m_speed.load();
+        if (speed <= 0.05f) speed = 1.0f;
+        if (base >= 0.0 && outSampleRate > 0) {
+            int64_t playedFrames = (std::max)((int64_t)0, total - (int64_t)padding);
+            m_audioClockSec = base + ((double)playedFrames / (double)outSampleRate) * speed;
+        }
+
+        Sleep(2);
+    }
+    timeEndPeriod(1);
 }
 
 void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
     if (!m_isInitialized || !frame) return;
-
-    UINT32 padding = 0;
-    if (FAILED(m_audioClient->GetCurrentPadding(&padding))) return;
-
-    UINT32 framesAvailable = m_bufferFrameCount - padding;
-    if (framesAvailable == 0) return;
 
     int outSampleRate = m_mixFormat->nSamplesPerSec;
     int outChannels = m_mixFormat->nChannels;
@@ -131,8 +253,6 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
 
     if (outSamples <= 0) return;
 
-    // Resample into a float staging buffer, then apply playback speed
-    // (WSOLA pitch-preserving stretch or linear rate convert).
     m_scratch.resize((size_t)outSamples * outChannels);
     uint8_t* outData[1] = { (BYTE*)m_scratch.data() };
     int converted = swr_convert(swrCtx, outData, outSamples, (const uint8_t**)frame->data, frame->nb_samples);
@@ -156,170 +276,134 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         srcFrames = drained;
     }
 
-    int writeFrames = (std::min)(srcFrames, (int)framesAvailable);
-    if (writeFrames <= 0) return;
+    std::vector<float> dspBuf(pSrc, pSrc + (srcFrames * outChannels));
+    float* pSamples = dspBuf.data();
+    int totalFloats = srcFrames * outChannels;
 
-    BYTE* pBuffer = nullptr;
-    if (FAILED(m_renderClient->GetBuffer(writeFrames, &pBuffer))) return;
-    memcpy(pBuffer, pSrc, (size_t)writeFrames * outChannels * sizeof(float));
-
-    {
-        float curVol = m_isMuted ? 0.0f : m_volume.load();
-        float* pSamples = (float*)pBuffer;
-        int totalFloats = writeFrames * outChannels;
-
-        // 1. PotPlayer 10-Band Graphic Equalizer Processing
-        if (m_eqPreset.load() != EQ_FLAT) {
-            if ((int)m_eqFilters.size() >= outChannels) {
-                for (int ch = 0; ch < outChannels; ch++) {
-                    auto& filters = m_eqFilters[ch];
-                    for (int s = 0; s < writeFrames; s++) {
-                        int idx = s * outChannels + ch;
-                        float sample = pSamples[idx];
-                        for (int b = 0; b < 10; b++) {
-                            sample = filters[b].Process(sample);
-                        }
-                        pSamples[idx] = sample;
-                    }
-                }
-            }
-        }
-
-        // 2. PotPlayer Audio Noise Reduction (Low-pass + AC hum notch)
-        if (m_noiseReductionEnabled.load()) {
-            if ((int)m_hissFilters.size() < outChannels) {
-                m_hissFilters.resize(outChannels);
-                m_humFilters.resize(outChannels);
-                float wHiss = 2.0f * 3.1415926535f * 9500.0f / (float)outSampleRate;
-                float coswH = cosf(wHiss), alphaH = sinf(wHiss) / (2.0f * 0.707f);
-                float b0H = (1.0f - coswH) / 2.0f;
-                float b1H = 1.0f - coswH;
-                float b2H = (1.0f - coswH) / 2.0f;
-                float a0H = 1.0f + alphaH;
-                float a1H = -2.0f * coswH;
-                float a2H = 1.0f - alphaH;
-                for (int ch = 0; ch < outChannels; ch++) {
-                    m_hissFilters[ch].b0 = b0H / a0H; m_hissFilters[ch].b1 = b1H / a0H; m_hissFilters[ch].b2 = b2H / a0H;
-                    m_hissFilters[ch].a1 = a1H / a0H; m_hissFilters[ch].a2 = a2H / a0H;
-                }
-            }
+    // 1. Equalizer
+    if (m_eqPreset.load() != EQ_FLAT) {
+        if ((int)m_eqFilters.size() >= outChannels) {
             for (int ch = 0; ch < outChannels; ch++) {
-                for (int s = 0; s < writeFrames; s++) {
+                auto& filters = m_eqFilters[ch];
+                for (int s = 0; s < srcFrames; s++) {
                     int idx = s * outChannels + ch;
-                    pSamples[idx] = m_hissFilters[ch].Process(pSamples[idx]);
+                    float sample = pSamples[idx];
+                    for (int b = 0; b < 10; b++) sample = filters[b].Process(sample);
+                    pSamples[idx] = sample;
                 }
             }
         }
-
-        // 3. PotPlayer Voice Emphasis (Bandpass mid-range boost around 1.8kHz - 3.2kHz)
-        if (m_voiceEmphasisEnabled.load()) {
-            if ((int)m_voiceFilters.size() < outChannels) {
-                m_voiceFilters.resize(outChannels);
-                float wV = 2.0f * 3.1415926535f * 2400.0f / (float)outSampleRate;
-                float alphaV = sinf(wV) / (2.0f * 1.0f);
-                float coswV = cosf(wV);
-                float A = powf(10.0f, 6.0f / 40.0f); // +6dB boost
-                float b0V = 1.0f + alphaV * A, b1V = -2.0f * coswV, b2V = 1.0f - alphaV * A;
-                float a0V = 1.0f + alphaV / A, a1V = -2.0f * coswV, a2V = 1.0f - alphaV / A;
-                for (int ch = 0; ch < outChannels; ch++) {
-                    m_voiceFilters[ch].b0 = b0V / a0V; m_voiceFilters[ch].b1 = b1V / a0V; m_voiceFilters[ch].b2 = b2V / a0V;
-                    m_voiceFilters[ch].a1 = a1V / a0V; m_voiceFilters[ch].a2 = a2V / a0V;
-                }
-            }
-            for (int ch = 0; ch < outChannels; ch++) {
-                for (int s = 0; s < writeFrames; s++) {
-                    int idx = s * outChannels + ch;
-                    pSamples[idx] = m_voiceFilters[ch].Process(pSamples[idx]);
-                }
-            }
-        }
-
-        // 4. PotPlayer Crystality (Exciter brilliance above 10kHz)
-        if (m_crystalityEnabled.load()) {
-            if ((int)m_crystalFilters.size() < outChannels) {
-                m_crystalFilters.resize(outChannels);
-                float wC = 2.0f * 3.1415926535f * 11000.0f / (float)outSampleRate;
-                float coswC = cosf(wC);
-                float A = powf(10.0f, 5.0f / 40.0f); // +5dB high shelf
-                float alphaC = sinf(wC) / (2.0f * 0.707f);
-                float b0C = A * ((A + 1.0f) + (A - 1.0f) * coswC + 2.0f * sqrtf(A) * alphaC);
-                float b1C = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * coswC);
-                float b2C = A * ((A + 1.0f) + (A - 1.0f) * coswC - 2.0f * sqrtf(A) * alphaC);
-                float a0C = (A + 1.0f) - (A - 1.0f) * coswC + 2.0f * sqrtf(A) * alphaC;
-                float a1C = 2.0f * ((A - 1.0f) - (A + 1.0f) * coswC);
-                float a2C = (A + 1.0f) - (A - 1.0f) * coswC - 2.0f * sqrtf(A) * alphaC;
-                for (int ch = 0; ch < outChannels; ch++) {
-                    m_crystalFilters[ch].b0 = b0C / a0C; m_crystalFilters[ch].b1 = b1C / a0C; m_crystalFilters[ch].b2 = b2C / a0C;
-                    m_crystalFilters[ch].a1 = a1C / a0C; m_crystalFilters[ch].a2 = a2C / a0C;
-                }
-            }
-            for (int ch = 0; ch < outChannels; ch++) {
-                for (int s = 0; s < writeFrames; s++) {
-                    int idx = s * outChannels + ch;
-                    pSamples[idx] = m_crystalFilters[ch].Process(pSamples[idx]);
-                }
-            }
-        }
-
-        // 5. Update Real-Time 16-Band Audio Spectrum & Waveform Ring
-        {
-            std::lock_guard<std::mutex> specLock(m_spectrumLock);
-            int step = (std::max)(1, writeFrames / 16);
-            for (int band = 0; band < 16; band++) {
-                float sum = 0.0f;
-                int count = 0;
-                int startS = band * step;
-                int endS = (std::min)(writeFrames, (band + 1) * step);
-                for (int s = startS; s < endS; s++) {
-                    for (int ch = 0; ch < outChannels; ch++) {
-                        float v = fabsf(pSamples[s * outChannels + ch]);
-                        sum += v;
-                        count++;
-                    }
-                }
-                float avg = count > 0 ? (sum / (float)count) : 0.0f;
-                float scaled = (std::min)(1.0f, avg * 2.5f);
-                m_spectrumBands[band] = m_spectrumBands[band] * 0.7f + scaled * 0.3f;
-            }
-            // Mono waveform ring for oscilloscope visualizer presets
-            for (int s = 0; s < writeFrames; s++) {
-                float mono = 0.0f;
-                for (int ch = 0; ch < outChannels; ch++) mono += pSamples[s * outChannels + ch];
-                m_waveBuf[m_wavePos] = mono / (float)outChannels;
-                m_wavePos = (m_wavePos + 1) % WAVE_POINTS;
-            }
-        }
-
-        // 6. Apply Volume Normalizer (Night Mode) & Master Gain
-        if (m_normalizerEnabled.load()) {
-            float peak = 0.0001f;
-            for (int i = 0; i < totalFloats; i++) {
-                float a = fabsf(pSamples[i]);
-                if (a > peak) peak = a;
-            }
-            // Target peak ~0.6, target gain = 0.6 / peak (clamped between 0.3x and 3.5x)
-            float targetGain = (std::max)(0.3f, (std::min)(3.5f, 0.6f / peak));
-            // Exponential smoothing
-            m_envGain = m_envGain * 0.95f + targetGain * 0.05f;
-
-            float netVol = curVol * m_envGain;
-            for (int i = 0; i < totalFloats; i++) {
-                float val = pSamples[i] * netVol;
-                pSamples[i] = (std::max)(-1.0f, (std::min)(1.0f, val));
-            }
-        } else {
-            for (int i = 0; i < totalFloats; i++) {
-                float val = pSamples[i] * curVol;
-                pSamples[i] = (std::max)(-1.0f, (std::min)(1.0f, val));
-            }
-        }
-
-        m_renderClient->ReleaseBuffer(writeFrames, 0);
     }
-    return;
+
+    // 2. Noise Reduction
+    if (m_noiseReductionEnabled.load()) {
+        if ((int)m_hissFilters.size() < outChannels) {
+            m_hissFilters.resize(outChannels);
+            m_humFilters.resize(outChannels);
+            float wHiss = 2.0f * 3.1415926535f * 9500.0f / (float)outSampleRate;
+            float coswH = cosf(wHiss), alphaH = sinf(wHiss) / (2.0f * 0.707f);
+            float b0H = (1.0f - coswH) / 2.0f, b1H = 1.0f - coswH, b2H = (1.0f - coswH) / 2.0f;
+            float a0H = 1.0f + alphaH, a1H = -2.0f * coswH, a2H = 1.0f - alphaH;
+            for (int ch = 0; ch < outChannels; ch++) {
+                m_hissFilters[ch].b0 = b0H / a0H; m_hissFilters[ch].b1 = b1H / a0H; m_hissFilters[ch].b2 = b2H / a0H;
+                m_hissFilters[ch].a1 = a1H / a0H; m_hissFilters[ch].a2 = a2H / a0H;
+            }
+        }
+        for (int ch = 0; ch < outChannels; ch++) {
+            for (int s = 0; s < srcFrames; s++) {
+                int idx = s * outChannels + ch;
+                pSamples[idx] = m_hissFilters[ch].Process(pSamples[idx]);
+            }
+        }
+    }
+
+    // 3. Voice Emphasis
+    if (m_voiceEmphasisEnabled.load()) {
+        if ((int)m_voiceFilters.size() < outChannels) {
+            m_voiceFilters.resize(outChannels);
+            float wV = 2.0f * 3.1415926535f * 2400.0f / (float)outSampleRate;
+            float alphaV = sinf(wV) / (2.0f * 1.0f);
+            float coswV = cosf(wV);
+            float A = powf(10.0f, 6.0f / 40.0f);
+            float b0V = 1.0f + alphaV * A, b1V = -2.0f * coswV, b2V = 1.0f - alphaV * A;
+            float a0V = 1.0f + alphaV / A, a1V = -2.0f * coswV, a2V = 1.0f - alphaV / A;
+            for (int ch = 0; ch < outChannels; ch++) {
+                m_voiceFilters[ch].b0 = b0V / a0V; m_voiceFilters[ch].b1 = b1V / a0V; m_voiceFilters[ch].b2 = b2V / a0V;
+                m_voiceFilters[ch].a1 = a1V / a0V; m_voiceFilters[ch].a2 = a2V / a0V;
+            }
+        }
+        for (int ch = 0; ch < outChannels; ch++) {
+            for (int s = 0; s < srcFrames; s++) {
+                int idx = s * outChannels + ch;
+                pSamples[idx] = m_voiceFilters[ch].Process(pSamples[idx]);
+            }
+        }
+    }
+
+    // 4. Crystality
+    if (m_crystalityEnabled.load()) {
+        if ((int)m_crystalFilters.size() < outChannels) {
+            m_crystalFilters.resize(outChannels);
+            float wC = 2.0f * 3.1415926535f * 11000.0f / (float)outSampleRate;
+            float coswC = cosf(wC);
+            float A = powf(10.0f, 5.0f / 40.0f);
+            float alphaC = sinf(wC) / (2.0f * 0.707f);
+            float b0C = A * ((A + 1.0f) + (A - 1.0f) * coswC + 2.0f * sqrtf(A) * alphaC);
+            float b1C = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * coswC);
+            float b2C = A * ((A + 1.0f) + (A - 1.0f) * coswC - 2.0f * sqrtf(A) * alphaC);
+            float a0C = (A + 1.0f) - (A - 1.0f) * coswC + 2.0f * sqrtf(A) * alphaC;
+            float a1C = 2.0f * ((A - 1.0f) - (A + 1.0f) * coswC);
+            float a2C = (A + 1.0f) - (A - 1.0f) * coswC - 2.0f * sqrtf(A) * alphaC;
+            for (int ch = 0; ch < outChannels; ch++) {
+                m_crystalFilters[ch].b0 = b0C / a0C; m_crystalFilters[ch].b1 = b1C / a0C; m_crystalFilters[ch].b2 = b2C / a0C;
+                m_crystalFilters[ch].a1 = a1C / a0C; m_crystalFilters[ch].a2 = a2C / a0C;
+            }
+        }
+        for (int ch = 0; ch < outChannels; ch++) {
+            for (int s = 0; s < srcFrames; s++) {
+                int idx = s * outChannels + ch;
+                pSamples[idx] = m_crystalFilters[ch].Process(pSamples[idx]);
+            }
+        }
+    }
+
+    // 5. Volume Normalizer
+    if (m_normalizerEnabled.load()) {
+        float peak = 0.0001f;
+        for (int i = 0; i < totalFloats; i++) {
+            float a = fabsf(pSamples[i]);
+            if (a > peak) peak = a;
+        }
+        float targetGain = (std::max)(0.3f, (std::min)(3.5f, 0.6f / peak));
+        m_envGain = m_envGain * 0.95f + targetGain * 0.05f;
+        for (int i = 0; i < totalFloats; i++) {
+            float val = pSamples[i] * m_envGain;
+            pSamples[i] = (std::max)(-1.0f, (std::min)(1.0f, val));
+        }
+    }
+
+    // Append to FIFO queue
+    {
+        std::lock_guard<std::mutex> lock(m_fifoLock);
+        m_sampleFifo.insert(m_sampleFifo.end(), pSamples, pSamples + totalFloats);
+    }
+
+    // If FIFO has more than 1.5 seconds of audio, brief throttle so demux doesn't outrun audio
+    size_t queuedSamples = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_fifoLock);
+        queuedSamples = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
+    }
+    if (queuedSamples > (size_t)(outSampleRate * outChannels * 1.5)) {
+        Sleep(5);
+    }
 }
 
 void CAudioRenderer::Cleanup() {
+    m_audioThreadRunning = false;
+    if (m_audioThread.joinable()) {
+        m_audioThread.join();
+    }
     std::lock_guard<std::mutex> lock(m_audioLock);
     if (m_audioClient) {
         m_audioClient->Stop();
@@ -332,6 +416,11 @@ void CAudioRenderer::Cleanup() {
     }
     m_isInitialized = false;
     m_isPlaying = false;
+    {
+        std::lock_guard<std::mutex> fLock(m_fifoLock);
+        m_sampleFifo.clear();
+        m_fifoReadPos = 0;
+    }
 }
 
 static const float EQ_FREQS[10] = { 31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f };

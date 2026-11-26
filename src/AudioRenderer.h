@@ -69,6 +69,18 @@ private:
     std::vector<float> m_scratch;   // swr output staging (interleaved float)
     std::vector<float> m_drainBuf;  // stretcher output staging
 
+    // Audio Sample FIFO Buffer & Playback Thread (prevents buffer underruns & jerky playback)
+    std::vector<float> m_sampleFifo;
+    size_t m_fifoReadPos;
+    std::mutex m_fifoLock;
+    std::thread m_audioThread;
+    std::atomic<bool> m_audioThreadRunning;
+
+    // Accurate Audio Master Clock tracking
+    std::atomic<double> m_audioClockSec;
+    std::atomic<int64_t> m_totalFramesPushed;
+    std::atomic<double> m_basePtsSec;
+
     // Real-Time Audio Spectrum
     float m_spectrumBands[16];
     std::mutex m_spectrumLock;
@@ -79,6 +91,8 @@ private:
     int m_wavePos;
 
     void UpdateEqualizerCoeffs(int sampleRate);
+    void AudioThreadProc();
+    void UpdateVisualizerData(const float* pSamples, int writeFrames, int outChannels);
 
 public:
     CAudioRenderer();
@@ -92,6 +106,13 @@ public:
     void Cleanup();
 
     void WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx);
+    double GetAudioClock() const { return m_audioClockSec.load(); }
+    void ResetClock(double basePts = 0.0) {
+        m_basePtsSec = basePts;
+        m_totalFramesPushed = 0;
+        m_audioClockSec = basePts;
+    }
+    size_t GetQueuedAudioDurationMs() const;
     void SetMuted(bool muted) { m_isMuted = muted; }
     bool IsMuted() const { return m_isMuted; }
     void SetVolume(float vol) { m_volume = (std::max)(0.0f, (std::min)(1.0f, vol)); }

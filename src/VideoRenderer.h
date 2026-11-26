@@ -144,8 +144,10 @@ public:
     const wchar_t* CycleDeinterlaceMode();
     static const wchar_t* GetDeinterlaceModeName(DeinterlaceMode mode);
 
-    // KMPlayer Digital Pan & Scan (Zoom & Pan)
+    // LosslessCut & KMPlayer Digital Pan & Scan (Zoom & Pan)
     void AdjustZoom(float delta);
+    void AdjustZoomAt(float delta, int mouseX, int mouseY, int winW, int winH);
+    void SetZoom(float zoom);
     void AdjustPan(int deltaX, int deltaY);
     void ResetPanAndScan();
     float GetZoomFactor() const { return m_zoomFactor.load(); }

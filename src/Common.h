@@ -12,8 +12,11 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <thumbcache.h>
+#include "thumbcache.h"
 #include <shlwapi.h>
+#include <timeapi.h>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 #include <wrl/client.h>
 #include <string>
 #include <vector>

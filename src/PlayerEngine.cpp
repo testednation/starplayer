@@ -946,28 +946,57 @@ void CPlayerEngine::DecodeLoop() {
                         }
                     }
 
-                    if (!hasFirstFrame) {
-                        clockStart = av_gettime_relative();
-                        firstPtsUs = ptsUs;
-                        hasFirstFrame = true;
-                    }
-
                     float speed = m_playbackSpeed.load();
-                    if (speed <= 0.1f) speed = 1.0f;
-                    int64_t elapsedRealUs = av_gettime_relative() - clockStart;
-                    int64_t scaledElapsedUs = (int64_t)(elapsedRealUs * speed);
-                    int64_t targetUs = ptsUs - firstPtsUs - (m_audioSyncOffsetMs.load() * 1000);
-                    int64_t delayUs = (int64_t)((targetUs - scaledElapsedUs) / speed);
+                    if (speed <= 0.05f) speed = 1.0f;
+                    double videoPtsSec = (double)ptsUs / 1000000.0;
+                    double masterClock = m_audioRenderer.GetAudioClock();
 
-                    if (delayUs > 1000000 || delayUs < -1000000) {
-                        clockStart = av_gettime_relative();
-                        firstPtsUs = ptsUs;
-                        delayUs = 0;
-                    }
+                    if (masterClock >= 0.0) {
+                        // Precise synchronization to Audio Master Clock
+                        double diffSec = videoPtsSec - masterClock - (m_audioSyncOffsetMs.load() / 1000.0);
+                        if (diffSec < -0.040) {
+                            // Video frame is late by >40ms: drop immediately to avoid visual lag & stutter
+                            continue;
+                        }
+                        if (diffSec > 0.002) {
+                            // Video frame is ahead of audio: sleep precisely until display time
+                            int64_t sleepUs = (int64_t)(diffSec * 1000000.0 / speed);
+                            if (sleepUs > 1000) {
+                                sleepUs = (std::min)(sleepUs, (int64_t)40000);
+                                av_usleep((unsigned int)sleepUs);
+                            }
+                        } else if (diffSec < -1.0 || diffSec > 1.0) {
+                            // Large discontinuity: resync audio clock
+                            m_audioRenderer.ResetClock(videoPtsSec);
+                        }
+                    } else {
+                        // Fallback to high-resolution system clock when no audio stream exists
+                        if (!hasFirstFrame) {
+                            clockStart = av_gettime_relative();
+                            firstPtsUs = ptsUs;
+                            hasFirstFrame = true;
+                        }
 
-                    if (delayUs > 1000) {
-                        int64_t sleepUs = (std::min)(delayUs, (int64_t)500000);
-                        av_usleep((unsigned int)sleepUs);
+                        int64_t elapsedRealUs = av_gettime_relative() - clockStart;
+                        int64_t scaledElapsedUs = (int64_t)(elapsedRealUs * speed);
+                        int64_t targetUs = ptsUs - firstPtsUs - (m_audioSyncOffsetMs.load() * 1000);
+                        int64_t delayUs = (int64_t)((targetUs - scaledElapsedUs) / speed);
+
+                        if (delayUs > 1000000 || delayUs < -1000000) {
+                            clockStart = av_gettime_relative();
+                            firstPtsUs = ptsUs;
+                            delayUs = 0;
+                        }
+
+                        if (delayUs < -40000) {
+                            // Drop late frames
+                            continue;
+                        }
+
+                        if (delayUs > 1000) {
+                            int64_t sleepUs = (std::min)(delayUs, (int64_t)40000);
+                            av_usleep((unsigned int)sleepUs);
+                        }
                     }
 
                     AVFrame* renderFrame = frame;
@@ -992,6 +1021,10 @@ void CPlayerEngine::DecodeLoop() {
         else if (packet->stream_index == m_audioStreamIdx && m_audioCodecCtx) {
             if (avcodec_send_packet(m_audioCodecCtx, packet) == 0) {
                 while (avcodec_receive_frame(m_audioCodecCtx, frame) == 0) {
+                    if (m_audioRenderer.GetAudioClock() < 0.0 && frame->pts != AV_NOPTS_VALUE) {
+                        double audioPtsSec = (double)av_rescale_q(frame->pts, m_audioTimeBase, { 1, 1000000 }) / 1000000.0;
+                        m_audioRenderer.ResetClock(audioPtsSec);
+                    }
                     m_audioRenderer.WriteAudioFrame(frame, m_swrCtx);
                 }
             }

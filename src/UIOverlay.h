@@ -163,12 +163,21 @@ private:
     RECT m_rcMiniRestoreBtn;
     RECT m_rcMiniCloseBtn;
 
-    // AppBar Dock Mode (slim edge bar, @Max Tray Player style)
+    // LosslessCut Timeline Zoom
+    float m_timelineZoom;
+
+    // AppBar Dock & Taskbar Mode (slim edge bar, @Max Tray Player style)
     bool m_isAppbarMode;
+    bool m_isTaskbarMode;
     RECT m_rcAppbarPrev;
     RECT m_rcAppbarPlay;
+    RECT m_rcAppbarStop;
     RECT m_rcAppbarNext;
+    RECT m_rcAppbarSeek;
+    RECT m_rcAppbarMute;
     RECT m_rcAppbarUndock;
+    RECT m_rcAppbarClose;
+    std::wstring m_mediaTitle;
 
     // Sony Bravia Engine Badge
     RECT m_rcBraviaBadge;
@@ -262,9 +271,26 @@ public:
     void SetMiniPlayerMode(bool isMini) { m_isMiniPlayer = isMini; }
     bool IsMiniPlayerMode() const { return m_isMiniPlayer; }
 
+    // LosslessCut Timeline Zoom
+    float GetTimelineZoom() const { return m_timelineZoom; }
+    void SetTimelineZoom(float zoom);
+    void ZoomInTimeline();
+    void ZoomOutTimeline();
+    void ResetTimelineZoom();
+    void ToggleTimelineZoom();
+    void ZoomToRange(double startSec, double endSec);
+    bool IsTimelineZoomed() const { return m_timelineZoom > 1.001f; }
+    void GetTimelineWindow(double& startSec, double& endSec) const;
+    double WindowRatioToMediaRatio(double winRatio) const;
+    double MediaRatioToWindowRatio(double mediaRatio) const;
+
     // AppBar Dock Mode
     void SetAppbarMode(bool isDocked) { m_isAppbarMode = isDocked; }
     bool IsAppbarMode() const { return m_isAppbarMode; }
+    void SetTaskbarMode(bool isTaskbar) { m_isTaskbarMode = isTaskbar; }
+    bool IsTaskbarMode() const { return m_isTaskbarMode; }
+    void SetMediaTitle(const std::wstring& title) { m_mediaTitle = title; }
+    const std::wstring& GetMediaTitle() const { return m_mediaTitle; }
     const RECT& GetMiniRestoreRect() const { return m_rcMiniRestoreBtn; }
     const RECT& GetMiniCloseRect() const { return m_rcMiniCloseBtn; }
 

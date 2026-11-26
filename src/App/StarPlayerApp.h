@@ -135,11 +135,18 @@ private:
     CPlayerEngine* m_compareEngine;
     std::wstring m_compareFile;
 
-    // v1.14: AppBar dock, Audio CD, Update check
-    void ToggleAppbarDock();
+    // v1.14: AppBar dock, Taskbar mode (@Max Tray Player style), Audio CD, Update check
+    void ToggleAppbarDock(bool toTaskbar = false);
+    void ToggleTaskbarDock();
     void LayoutAppbar();
     bool m_appbarDocked;
+    bool m_taskbarDocked;
+    UINT m_appbarEdge;
     void CheckForUpdates(bool manual);
+
+    // v1.15 LosslessCut Canvas Drag & Zoom
+    bool m_isDraggingCanvas;
+    POINT m_dragLastMouse;
 
     // Subtitle styling & Custom EQ (v1.13)
     void ShowEqEditor();
