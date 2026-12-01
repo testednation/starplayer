@@ -282,6 +282,21 @@ public:
     void ToggleDialogueClarifier() { m_audioRenderer.ToggleDialogueClarifier(); }
     bool IsDialogueClarifierEnabled() const { return m_audioRenderer.IsDialogueClarifierEnabled(); }
 
+    // Dolby 3D Spatial Sound Engine
+    void SetDolby3DMode(Dolby3DMode mode) { m_audioRenderer.SetDolby3DMode(mode); }
+    Dolby3DMode GetDolby3DMode() const { return m_audioRenderer.GetDolby3DMode(); }
+    const wchar_t* CycleDolby3DMode() { return m_audioRenderer.CycleDolby3DMode(); }
+
+    // Audio Artifact Smoother / De-Clicker
+    void ToggleAudioSmoother() { m_audioRenderer.ToggleAudioSmoother(); }
+    void SetAudioSmoother(bool on) { m_audioRenderer.SetAudioSmoother(on); }
+    bool IsAudioSmootherEnabled() const { return m_audioRenderer.IsAudioSmootherEnabled(); }
+
+    // Real-Time Shaky Footage Stabilization
+    void SetStabilizationMode(StabilizationMode mode) { m_videoRenderer.SetStabilizationMode(mode); }
+    StabilizationMode GetStabilizationMode() const { return m_videoRenderer.GetStabilizationMode(); }
+    const wchar_t* CycleStabilizationMode() { return m_videoRenderer.CycleStabilizationMode(); }
+
     // 10-Band Audio Equalizer & Real-time Spectrum
     int CycleEqualizer() { return m_audioRenderer.CycleEqualizer(); }
     void SetEqualizerPreset(int preset) { m_audioRenderer.SetEqualizerPreset(preset); }

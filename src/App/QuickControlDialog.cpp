@@ -96,10 +96,12 @@ static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         CreateWindowExW(0, L"BUTTON", L"Normalizer (Night)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 432, 120, 24, hwnd, (HMENU)2210, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"Noise Reducer (Hiss)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 155, 432, 130, 24, hwnd, (HMENU)2220, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"Voice Emphasis", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 290, 432, 110, 24, hwnd, (HMENU)2221, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Crystality (Treble Exciter)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 458, 160, 22, hwnd, (HMENU)2222, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Crystality", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 458, 95, 22, hwnd, (HMENU)2222, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Dolby 3D Sound", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 130, 458, 125, 22, hwnd, (HMENU)2223, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Audio Smoother", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 260, 458, 140, 22, hwnd, (HMENU)2224, hInst, NULL);
 
-        // Group 5: KMPlayer Deinterlacing & Pan / Scan Zoom
-        CreateWindowExW(0, L"BUTTON", L"KMPlayer Deinterlacing & Pan / Scan Zoom", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+        // Group 5: KMPlayer Deinterlacing, Stabilization & Pan / Scan Zoom
+        CreateWindowExW(0, L"BUTTON", L"Deinterlacing, Stabilization && Pan / Scan Zoom", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
                         15, 490, 435, 75, hwnd, NULL, hInst, NULL);
 
         CreateWindowExW(0, L"STATIC", L"Deinterlace:", WS_CHILD | WS_VISIBLE, 30, 512, 80, 20, hwnd, NULL, hInst, NULL);
@@ -107,6 +109,7 @@ static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         CreateWindowExW(0, L"BUTTON", L"Blend", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 165, 509, 50, 24, hwnd, (HMENU)2231, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"Bob", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 220, 509, 45, 24, hwnd, (HMENU)2232, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"Linear", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 270, 509, 55, 24, hwnd, (HMENU)2233, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Stabilize EIS", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 330, 509, 105, 24, hwnd, (HMENU)2237, hInst, NULL);
 
         CreateWindowExW(0, L"STATIC", L"Zoom:", WS_CHILD | WS_VISIBLE, 30, 538, 45, 20, hwnd, NULL, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"-10%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 80, 535, 45, 22, hwnd, (HMENU)2234, hInst, NULL);
@@ -172,12 +175,30 @@ static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         case 2220: pe->ToggleNoiseReduction(); ui->ShowOSD(pe->IsNoiseReductionEnabled() ? L"Audio Noise Reduction: ON" : L"Audio Noise Reduction: OFF"); break;
         case 2221: pe->ToggleVoiceEmphasis(); ui->ShowOSD(pe->IsVoiceEmphasisEnabled() ? L"Voice Emphasis: ON" : L"Voice Emphasis: OFF"); break;
         case 2222: pe->ToggleCrystality(); ui->ShowOSD(pe->IsCrystalityEnabled() ? L"Crystality: ON" : L"Crystality: OFF"); break;
+        case 2223: {
+            const wchar_t* dName = pe->CycleDolby3DMode();
+            std::wstring osd = L"Dolby 3D Sound: ";
+            osd += dName;
+            ui->ShowOSD(osd);
+            break;
+        }
+        case 2224:
+            pe->ToggleAudioSmoother();
+            ui->ShowOSD(pe->IsAudioSmootherEnabled() ? L"Audio Artifact Smoother: ON" : L"Audio Artifact Smoother: OFF");
+            break;
 
-        // KMPlayer Deinterlace
+        // KMPlayer Deinterlace & Shaky Footage Stabilization
         case 2230: pe->GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_OFF); ui->ShowOSD(L"Deinterlace: Off"); break;
         case 2231: pe->GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_BLEND); ui->ShowOSD(L"Deinterlace: KMPlayer Field Blend"); break;
         case 2232: pe->GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_BOB); ui->ShowOSD(L"Deinterlace: KMPlayer Bob (Line Doubler)"); break;
         case 2233: pe->GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_LINEAR); ui->ShowOSD(L"Deinterlace: KMPlayer Linear Adaptive"); break;
+        case 2237: {
+            const wchar_t* sName = pe->CycleStabilizationMode();
+            std::wstring osd = L"Video Stabilization: ";
+            osd += sName;
+            ui->ShowOSD(osd);
+            break;
+        }
 
         // KMPlayer Zoom
         case 2234: {

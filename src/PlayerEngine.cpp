@@ -848,6 +848,7 @@ void CPlayerEngine::DecodeLoop() {
             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
             m_audioRenderer.Flush();
+            m_videoRenderer.ResetStabilizer();
 
             clockStart = av_gettime_relative();
             firstPtsUs = seekTime;
@@ -912,6 +913,8 @@ void CPlayerEngine::DecodeLoop() {
             av_seek_frame(m_fmtCtx, -1, 0, AVSEEK_FLAG_BACKWARD);
             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
+            m_audioRenderer.Flush();
+            m_videoRenderer.ResetStabilizer();
             clockStart = av_gettime_relative();
             firstPtsUs = 0;
             hasFirstFrame = false;
@@ -939,6 +942,7 @@ void CPlayerEngine::DecodeLoop() {
                             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
                             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
                             m_audioRenderer.Flush();
+                            m_videoRenderer.ResetStabilizer();
                             clockStart = av_gettime_relative();
                             firstPtsUs = (int64_t)((double)loopA / AV_TIME_BASE * 1000000.0);
                             hasFirstFrame = true;
@@ -954,20 +958,22 @@ void CPlayerEngine::DecodeLoop() {
                     if (masterClock >= 0.0) {
                         // Precise synchronization to Audio Master Clock
                         double diffSec = videoPtsSec - masterClock - (m_audioSyncOffsetMs.load() / 1000.0);
-                        if (diffSec < -0.040) {
-                            // Video frame is late by >40ms: drop immediately to avoid visual lag & stutter
+                        if (diffSec < -1.5 || diffSec > 1.5) {
+                            // Large timestamp discontinuity (bad mux/stream jump): re-anchor smoothly instead of stalling
+                            m_audioRenderer.ResetClock(videoPtsSec);
+                        } else if (diffSec < -0.055) {
+                            // Video frame is late by >55ms: drop to avoid visual lag while keeping audio fed
                             continue;
-                        }
-                        if (diffSec > 0.002) {
-                            // Video frame is ahead of audio: sleep precisely until display time
+                        } else if (diffSec > 0.002) {
+                            // Video frame is ahead of audio: sleep until display time,
+                            // but NEVER starve the audio ring buffer if queued audio is low!
+                            size_t queuedAudioMs = m_audioRenderer.GetQueuedAudioDurationMs();
                             int64_t sleepUs = (int64_t)(diffSec * 1000000.0 / speed);
+                            int64_t maxSleepUs = (m_audioStreamIdx >= 0 && queuedAudioMs < 90) ? 4000 : 35000;
                             if (sleepUs > 1000) {
-                                sleepUs = (std::min)(sleepUs, (int64_t)40000);
+                                sleepUs = (std::min)(sleepUs, maxSleepUs);
                                 av_usleep((unsigned int)sleepUs);
                             }
-                        } else if (diffSec < -1.0 || diffSec > 1.0) {
-                            // Large discontinuity: resync audio clock
-                            m_audioRenderer.ResetClock(videoPtsSec);
                         }
                     } else {
                         // Fallback to high-resolution system clock when no audio stream exists

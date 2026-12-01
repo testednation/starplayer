@@ -17,6 +17,14 @@ enum EQPreset {
     EQ_PRESET_COUNT
 };
 
+enum Dolby3DMode {
+    DOLBY_3D_OFF = 0,
+    DOLBY_3D_CINEMA,
+    DOLBY_3D_HEADPHONE,
+    DOLBY_3D_CONCERT,
+    DOLBY_3D_COUNT
+};
+
 struct BiquadFilter {
     float b0, b1, b2, a1, a2;
     float x1, x2, y1, y2;
@@ -122,6 +130,18 @@ public:
 
     void ToggleCrystality() { m_crystalityEnabled = !m_crystalityEnabled.load(); }
     bool IsCrystalityEnabled() const { return m_crystalityEnabled.load(); }
+
+    void ToggleVirtualSurround() {}
+    bool IsVirtualSurroundEnabled() const { return false; }
+    void ToggleDialogueClarifier() {}
+    bool IsDialogueClarifierEnabled() const { return false; }
+    void SetDolby3DMode(Dolby3DMode) {}
+    Dolby3DMode GetDolby3DMode() const { return DOLBY_3D_OFF; }
+    const wchar_t* CycleDolby3DMode() { return L"Off"; }
+    static const wchar_t* GetDolby3DModeName(Dolby3DMode) { return L"Off"; }
+    void ToggleAudioSmoother() {}
+    void SetAudioSmoother(bool) {}
+    bool IsAudioSmootherEnabled() const { return true; }
 
     void SetEqualizerPreset(int preset);
     int GetEqualizerPreset() const { return m_eqPreset.load(); }

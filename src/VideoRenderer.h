@@ -51,6 +51,13 @@ enum DeinterlaceMode {
     DEINTERLACE_COUNT
 };
 
+enum StabilizationMode {
+    STAB_OFF = 0,
+    STAB_SMOOTH,         // Real-time Handheld Smooth (10% overscan, responsive jitter cancellation)
+    STAB_STRONG,         // Real-time Cinema Tripod (18% overscan, heavy gimbal damping)
+    STAB_COUNT
+};
+
 class CVideoRenderer {
 private:
     HWND m_hwnd;
@@ -91,6 +98,18 @@ private:
     std::atomic<float> m_zoomFactor; // 0.5f to 3.0f, default 1.0f
     std::atomic<int> m_panOffsetX;  // in pixels
     std::atomic<int> m_panOffsetY;  // in pixels
+
+    // Real-Time Shaky Footage Video Stabilizer (Electronic Image Stabilization)
+    static const int STAB_W = 96;
+    static const int STAB_H = 54;
+    std::atomic<StabilizationMode> m_stabMode;
+    std::vector<uint8_t> m_stabPrevLuma;
+    std::vector<uint8_t> m_stabCurLuma;
+    std::vector<uint8_t> m_stabPrevHalf;
+    std::vector<uint8_t> m_stabCurHalf;
+    bool m_stabHasPrev;
+    float m_stabOffsetX;
+    float m_stabOffsetY;
 
 public:
     CVideoRenderer();
@@ -159,8 +178,16 @@ public:
     int GetPanOffsetX() const { return m_panOffsetX.load(); }
     int GetPanOffsetY() const { return m_panOffsetY.load(); }
 
+    // Real-Time Shaky Footage Stabilization (EIS)
+    void SetStabilizationMode(StabilizationMode mode);
+    StabilizationMode GetStabilizationMode() const { return m_stabMode.load(); }
+    const wchar_t* CycleStabilizationMode();
+    static const wchar_t* GetStabilizationModeName(StabilizationMode mode);
+    void ResetStabilizer();
+
 private:
     void ApplyDeinterlacing(uint8_t* pData, int width, int height);
     void ApplyColorAdjustments(uint8_t* pData, int width, int height);
     void ApplyPixelShader(uint8_t* pData, int width, int height);
+    void UpdateStabilization(const uint8_t* pData, int width, int height);
 };

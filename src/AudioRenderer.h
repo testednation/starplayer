@@ -16,6 +16,14 @@ enum EQPreset {
     EQ_PRESET_COUNT
 };
 
+enum Dolby3DMode {
+    DOLBY_3D_OFF = 0,
+    DOLBY_3D_CINEMA,     // Virtual 7.1 Theater (wide surround + LFE warmth + early reflections)
+    DOLBY_3D_HEADPHONE,  // Binaural HRTF Atmos (precision externalization + pinna elevation)
+    DOLBY_3D_CONCERT,    // Concert Hall (expansive acoustic spatial field)
+    DOLBY_3D_COUNT
+};
+
 struct BiquadFilter {
     float b0, b1, b2, a1, a2;
     float x1, x2, y1, y2;
@@ -62,6 +70,27 @@ private:
     int m_surroundDelayPos;
     std::vector<BiquadFilter> m_dialogueFilters;
 
+    // Dolby 3D Spatial Sound Engine
+    std::atomic<int> m_dolby3DMode;
+    std::vector<float> m_dolbyRingL;
+    std::vector<float> m_dolbyRingR;
+    std::vector<float> m_dolbyRingS;
+    int m_dolbyRingPos;
+    float m_dolbyShadowLpL;
+    float m_dolbyShadowLpR;
+    float m_dolbyAirLpL;
+    float m_dolbyAirLpR;
+    std::vector<BiquadFilter> m_dolbyLfeFilters;   // Low-shelf LFE warmth
+    std::vector<BiquadFilter> m_dolbyPinnaFilters; // High-shelf spatial presence/elevation
+
+    // Audio Artifact Smoother / De-Clicker & DC Blocker
+    std::atomic<bool> m_audioSmootherEnabled;
+    float m_declickPrev1[8];
+    float m_declickPrev2[8];
+    float m_declickEnv[8];
+    float m_dcPrevIn[8];
+    float m_dcPrevOut[8];
+
     // 10-Band Equalizer
     std::atomic<int> m_eqPreset;   // -1 = custom gains
     float m_customEqGains[10];
@@ -74,13 +103,24 @@ private:
     CTimeStretcher m_stretcher;
     std::vector<float> m_scratch;   // swr output staging (interleaved float)
     std::vector<float> m_drainBuf;  // stretcher output staging
+    std::vector<float> m_dspBuf;    // reusable DSP buffer (zero per-frame alloc)
 
-    // Audio Sample FIFO Buffer & Playback Thread (prevents buffer underruns & jerky playback)
-    std::vector<float> m_sampleFifo;
-    size_t m_fifoReadPos;
+    // Zero-Allocation Circular Ring Buffer & Playback Thread
+    std::vector<float> m_ringBuf;
+    size_t m_ringCap;
+    size_t m_ringRead;
+    size_t m_ringWrite;
+    size_t m_ringCount;
     std::mutex m_fifoLock;
     std::thread m_audioThread;
     std::atomic<bool> m_audioThreadRunning;
+
+    // Glitch-free anti-pop fade, underrun concealment & smooth volume ramping
+    std::atomic<bool> m_prebufferReady;
+    std::atomic<bool> m_needFadeIn;
+    bool m_wasUnderrun;
+    float m_lastOutSample[8];
+    float m_smoothedVol;
 
     // Accurate Audio Master Clock tracking
     std::atomic<double> m_audioClockSec;
@@ -97,6 +137,8 @@ private:
     int m_wavePos;
 
     void UpdateEqualizerCoeffs(int sampleRate);
+    void UpdateDolby3DCoeffs(int sampleRate);
+    void ResetDSPStates();
     void AudioThreadProc();
     void UpdateVisualizerData(const float* pSamples, int writeFrames, int outChannels);
 
@@ -150,6 +192,17 @@ public:
 
     void ToggleDialogueClarifier() { m_dialogueClarifierEnabled = !m_dialogueClarifierEnabled.load(); }
     bool IsDialogueClarifierEnabled() const { return m_dialogueClarifierEnabled.load(); }
+
+    // Dolby 3D Spatial Sound Engine
+    void SetDolby3DMode(Dolby3DMode mode);
+    Dolby3DMode GetDolby3DMode() const { return (Dolby3DMode)m_dolby3DMode.load(); }
+    const wchar_t* CycleDolby3DMode();
+    static const wchar_t* GetDolby3DModeName(Dolby3DMode mode);
+
+    // Audio Artifact Smoother & De-Clicker (default ON for silky smooth audio)
+    void ToggleAudioSmoother() { m_audioSmootherEnabled = !m_audioSmootherEnabled.load(); }
+    void SetAudioSmoother(bool on) { m_audioSmootherEnabled = on; }
+    bool IsAudioSmootherEnabled() const { return m_audioSmootherEnabled.load(); }
 
     // 10-Band Equalizer API
     void SetEqualizerPreset(int preset);

@@ -1,5 +1,19 @@
 #include "AudioRenderer.h"
 #include <cmath>
+#include <cstring>
+
+static inline float SoftClipTanh(float x) {
+    // Transparent linear pass-through up to +/-0.88, smooth soft-knee saturation above
+    const float knee = 0.88f;
+    const float headroom = 1.0f - knee; // 0.12f
+    float ax = fabsf(x);
+    if (ax <= knee) return x;
+    float excess = (ax - knee) / headroom;
+    // Fast rational tanh approximation accurate & monotonic
+    float compressed = tanhf(excess);
+    float out = knee + headroom * compressed;
+    return (x >= 0.0f) ? out : -out;
+}
 
 CAudioRenderer::CAudioRenderer()
     : m_mixFormat(nullptr), m_bufferFrameCount(0),
@@ -12,18 +26,68 @@ CAudioRenderer::CAudioRenderer()
       m_virtualSurroundEnabled(false),
       m_dialogueClarifierEnabled(false),
       m_surroundDelayPos(0),
+      m_dolby3DMode(DOLBY_3D_OFF),
+      m_dolbyRingPos(0),
+      m_dolbyShadowLpL(0.0f), m_dolbyShadowLpR(0.0f),
+      m_dolbyAirLpL(0.0f), m_dolbyAirLpR(0.0f),
+      m_audioSmootherEnabled(true),
       m_eqPreset(EQ_FLAT), m_lastSampleRate(48000),
       m_speed(1.0f), m_pitchPreserve(true),
-      m_fifoReadPos(0), m_audioThreadRunning(false),
+      m_ringCap(0), m_ringRead(0), m_ringWrite(0), m_ringCount(0),
+      m_audioThreadRunning(false),
+      m_prebufferReady(false), m_needFadeIn(true), m_wasUnderrun(false),
+      m_smoothedVol(1.0f),
       m_audioClockSec(-1.0), m_totalFramesPushed(0), m_basePtsSec(-1.0),
       m_wavePos(0) {
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     for (int i = 0; i < WAVE_POINTS; i++) m_waveBuf[i] = 0.0f;
     for (int b = 0; b < 10; b++) m_customEqGains[b] = 0.0f;
+    for (int c = 0; c < 8; c++) {
+        m_declickPrev1[c] = 0.0f;
+        m_declickPrev2[c] = 0.0f;
+        m_declickEnv[c] = 0.02f;
+        m_dcPrevIn[c] = 0.0f;
+        m_dcPrevOut[c] = 0.0f;
+        m_lastOutSample[c] = 0.0f;
+    }
 }
 
 CAudioRenderer::~CAudioRenderer() {
     Cleanup();
+}
+
+void CAudioRenderer::ResetDSPStates() {
+    for (auto& f : m_hissFilters) f.Reset();
+    for (auto& f : m_humFilters) f.Reset();
+    for (auto& f : m_voiceFilters) f.Reset();
+    for (auto& f : m_crystalFilters) f.Reset();
+    for (auto& f : m_dialogueFilters) f.Reset();
+    for (auto& f : m_dolbyLfeFilters) f.Reset();
+    for (auto& f : m_dolbyPinnaFilters) f.Reset();
+    for (auto& chVec : m_eqFilters) {
+        for (auto& f : chVec) f.Reset();
+    }
+    std::fill(m_surroundDelayRingL.begin(), m_surroundDelayRingL.end(), 0.0f);
+    std::fill(m_surroundDelayRingR.begin(), m_surroundDelayRingR.end(), 0.0f);
+    m_surroundDelayPos = 0;
+
+    std::fill(m_dolbyRingL.begin(), m_dolbyRingL.end(), 0.0f);
+    std::fill(m_dolbyRingR.begin(), m_dolbyRingR.end(), 0.0f);
+    std::fill(m_dolbyRingS.begin(), m_dolbyRingS.end(), 0.0f);
+    m_dolbyRingPos = 0;
+    m_dolbyShadowLpL = 0.0f;
+    m_dolbyShadowLpR = 0.0f;
+    m_dolbyAirLpL = 0.0f;
+    m_dolbyAirLpR = 0.0f;
+
+    for (int c = 0; c < 8; c++) {
+        m_declickPrev1[c] = 0.0f;
+        m_declickPrev2[c] = 0.0f;
+        m_declickEnv[c] = 0.02f;
+        m_dcPrevIn[c] = 0.0f;
+        m_dcPrevOut[c] = 0.0f;
+        m_lastOutSample[c] = 0.0f;
+    }
 }
 
 bool CAudioRenderer::Initialize() {
@@ -48,7 +112,8 @@ bool CAudioRenderer::Initialize() {
     hr = m_audioClient->GetMixFormat(&m_mixFormat);
     if (FAILED(hr)) return false;
 
-    REFERENCE_TIME bufferDuration = 2000000; // 200ms buffer for glitch-free playback
+    // 100ms shared-mode WASAPI endpoint buffer: responsive yet resistant to OS jitter
+    REFERENCE_TIME bufferDuration = 1000000;
     hr = m_audioClient->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         0,
@@ -64,6 +129,25 @@ bool CAudioRenderer::Initialize() {
     hr = m_audioClient->GetService(IID_PPV_ARGS(&m_renderClient));
     if (FAILED(hr)) return false;
 
+    // Allocate 4-second zero-allocation circular sample ring buffer
+    int sr = (m_mixFormat && m_mixFormat->nSamplesPerSec > 0) ? (int)m_mixFormat->nSamplesPerSec : 48000;
+    int ch = (m_mixFormat && m_mixFormat->nChannels > 0) ? (int)m_mixFormat->nChannels : 2;
+    {
+        std::lock_guard<std::mutex> fLock(m_fifoLock);
+        m_ringCap = (size_t)sr * (size_t)ch * 4;
+        m_ringBuf.assign(m_ringCap, 0.0f);
+        m_ringRead = 0;
+        m_ringWrite = 0;
+        m_ringCount = 0;
+    }
+
+    m_lastSampleRate = sr;
+    UpdateEqualizerCoeffs(sr);
+    UpdateDolby3DCoeffs(sr);
+    m_smoothedVol = m_isMuted.load() ? 0.0f : m_volume.load();
+    m_prebufferReady = false;
+    m_needFadeIn = true;
+    m_wasUnderrun = false;
     m_isInitialized = true;
     return true;
 }
@@ -71,6 +155,7 @@ bool CAudioRenderer::Initialize() {
 void CAudioRenderer::Play() {
     std::lock_guard<std::mutex> lock(m_audioLock);
     if (m_audioClient && !m_isPlaying) {
+        m_needFadeIn = true;
         m_audioClient->Start();
         m_isPlaying = true;
     }
@@ -95,26 +180,42 @@ void CAudioRenderer::Stop() {
 
 void CAudioRenderer::Flush() {
     std::lock_guard<std::mutex> lock(m_audioLock);
-    {
-        std::lock_guard<std::mutex> fLock(m_fifoLock);
-        m_sampleFifo.clear();
-        m_fifoReadPos = 0;
-    }
+    bool wasPlaying = m_isPlaying.load();
+
+    // WASAPI requires Stop() before Reset(), otherwise Reset() fails with AUDCLNT_E_NOT_STOPPED
     if (m_audioClient) {
+        if (wasPlaying) {
+            m_audioClient->Stop();
+        }
         m_audioClient->Reset();
     }
+
+    {
+        std::lock_guard<std::mutex> fLock(m_fifoLock);
+        m_ringRead = 0;
+        m_ringWrite = 0;
+        m_ringCount = 0;
+    }
+
+    ResetDSPStates();
     m_envGain = 1.0f;
     m_stretcher.Reset();
     m_basePtsSec = -1.0;
     m_totalFramesPushed = 0;
     m_audioClockSec = -1.0;
+    m_prebufferReady = false;
+    m_needFadeIn = true;
+    m_wasUnderrun = false;
+
+    if (m_audioClient && wasPlaying) {
+        m_audioClient->Start();
+    }
 }
 
 size_t CAudioRenderer::GetQueuedAudioDurationMs() const {
     if (!m_mixFormat || m_mixFormat->nSamplesPerSec == 0 || m_mixFormat->nChannels == 0) return 0;
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_fifoLock));
-    size_t avail = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
-    return (avail * 1000) / (m_mixFormat->nSamplesPerSec * m_mixFormat->nChannels);
+    return (m_ringCount * 1000) / ((size_t)m_mixFormat->nSamplesPerSec * (size_t)m_mixFormat->nChannels);
 }
 
 void CAudioRenderer::UpdateVisualizerData(const float* pSamples, int writeFrames, int outChannels) {
@@ -147,78 +248,162 @@ void CAudioRenderer::UpdateVisualizerData(const float* pSamples, int writeFrames
 
 void CAudioRenderer::AudioThreadProc() {
     timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    int prebufferWaitCount = 0;
+
     while (m_audioThreadRunning.load()) {
-        if (!m_isPlaying.load() || !m_isInitialized.load() || !m_renderClient || !m_audioClient) {
-            Sleep(5);
+        if (!m_isPlaying.load() || !m_isInitialized.load()) {
+            prebufferWaitCount = 0;
+            Sleep(4);
             continue;
         }
 
-        UINT32 padding = 0;
-        HRESULT hr = m_audioClient->GetCurrentPadding(&padding);
-        if (FAILED(hr)) {
-            Sleep(2);
-            continue;
+        // Wait briefly for a 35ms pre-buffer after Flush/start so we never pump initial silence bursts
+        if (!m_prebufferReady.load()) {
+            size_t queuedMs = GetQueuedAudioDurationMs();
+            if (queuedMs < 35 && prebufferWaitCount < 18) {
+                prebufferWaitCount++;
+                Sleep(2);
+                continue;
+            }
+            m_prebufferReady = true;
+            prebufferWaitCount = 0;
         }
 
-        UINT32 framesAvailable = (m_bufferFrameCount > padding) ? (m_bufferFrameCount - padding) : 0;
-        if (framesAvailable == 0) {
-            Sleep(2);
-            continue;
-        }
-
-        int outChannels = m_mixFormat ? m_mixFormat->nChannels : 2;
-        int outSampleRate = m_mixFormat ? m_mixFormat->nSamplesPerSec : 48000;
-
-        BYTE* pBuffer = nullptr;
-        hr = m_renderClient->GetBuffer(framesAvailable, &pBuffer);
-        if (FAILED(hr) || !pBuffer) {
-            Sleep(2);
-            continue;
-        }
-
-        float* pOut = (float*)pBuffer;
-        size_t samplesNeeded = (size_t)framesAvailable * outChannels;
-        size_t samplesWritten = 0;
-
+        bool didWork = false;
         {
-            std::lock_guard<std::mutex> lock(m_fifoLock);
-            size_t availableSamples = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
-            size_t toCopy = (std::min)(samplesNeeded, availableSamples);
-            if (toCopy > 0) {
-                memcpy(pOut, m_sampleFifo.data() + m_fifoReadPos, toCopy * sizeof(float));
-                m_fifoReadPos += toCopy;
-                samplesWritten = toCopy;
+            std::lock_guard<std::mutex> clientLock(m_audioLock);
+            if (!m_isPlaying.load() || !m_isInitialized.load() || !m_renderClient || !m_audioClient) {
+                // State changed while acquiring lock
+            } else {
+                UINT32 padding = 0;
+                HRESULT hr = m_audioClient->GetCurrentPadding(&padding);
+                if (SUCCEEDED(hr)) {
+                    int outChannels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
+                    int outSampleRate = m_mixFormat ? (int)m_mixFormat->nSamplesPerSec : 48000;
+                    UINT32 framesAvailable = (m_bufferFrameCount > padding) ? (m_bufferFrameCount - padding) : 0;
 
-                if (m_fifoReadPos >= 96000 || m_fifoReadPos >= m_sampleFifo.size()) {
-                    m_sampleFifo.erase(m_sampleFifo.begin(), m_sampleFifo.begin() + m_fifoReadPos);
-                    m_fifoReadPos = 0;
+                    // Keep writes in smooth, moderate chunks (<= 25ms) to minimize latency & avoid huge silence fills
+                    UINT32 maxChunkFrames = (UINT32)(std::max)(256, outSampleRate / 40);
+                    if (framesAvailable > maxChunkFrames) framesAvailable = maxChunkFrames;
+
+                    size_t availFramesInRing = 0;
+                    {
+                        std::lock_guard<std::mutex> fLock(m_fifoLock);
+                        availFramesInRing = (outChannels > 0) ? (m_ringCount / (size_t)outChannels) : 0;
+                    }
+
+                    // If we have enough padding in WASAPI (> 18ms) and ring is momentarily empty,
+                    // wait 2ms for DecodeLoop instead of writing premature silence!
+                    UINT32 minSafePadding = (UINT32)(outSampleRate * 18 / 1000);
+                    if (framesAvailable > 0 && (availFramesInRing > 0 || padding < minSafePadding)) {
+                        UINT32 framesToRequest = framesAvailable;
+                        if (availFramesInRing > 0 && availFramesInRing < framesToRequest) {
+                            framesToRequest = (UINT32)availFramesInRing;
+                        }
+
+                        BYTE* pBuffer = nullptr;
+                        hr = m_renderClient->GetBuffer(framesToRequest, &pBuffer);
+                        if (SUCCEEDED(hr) && pBuffer) {
+                            float* pOut = (float*)pBuffer;
+                            size_t samplesNeeded = (size_t)framesToRequest * (size_t)outChannels;
+                            size_t samplesWritten = 0;
+
+                            {
+                                std::lock_guard<std::mutex> fLock(m_fifoLock);
+                                size_t toCopy = (std::min)(samplesNeeded, m_ringCount);
+                                if (toCopy > 0 && m_ringCap > 0) {
+                                    size_t firstPart = (std::min)(toCopy, m_ringCap - m_ringRead);
+                                    memcpy(pOut, m_ringBuf.data() + m_ringRead, firstPart * sizeof(float));
+                                    if (toCopy > firstPart) {
+                                        memcpy(pOut + firstPart, m_ringBuf.data(), (toCopy - firstPart) * sizeof(float));
+                                    }
+                                    m_ringRead = (m_ringRead + toCopy) % m_ringCap;
+                                    m_ringCount -= toCopy;
+                                    samplesWritten = toCopy;
+                                }
+                            }
+
+                            size_t writtenFrames = (outChannels > 0) ? (samplesWritten / (size_t)outChannels) : 0;
+                            int clampCh = (std::min)(8, outChannels);
+
+                            // Smooth cosine fade-in after Flush/Play/Underrun recovery (eliminates clicks/pops)
+                            if (writtenFrames > 0 && (m_needFadeIn.exchange(false) || m_wasUnderrun)) {
+                                size_t fadeFrames = (std::min)(writtenFrames, (size_t)(outSampleRate * 8 / 1000)); // ~8ms
+                                if (fadeFrames < 1) fadeFrames = 1;
+                                for (size_t f = 0; f < fadeFrames; f++) {
+                                    float t = (float)(f + 1) / (float)fadeFrames;
+                                    float gain = 0.5f * (1.0f - cosf(3.1415926535f * t));
+                                    for (int c = 0; c < outChannels; c++) {
+                                        pOut[f * outChannels + c] *= gain;
+                                    }
+                                }
+                                m_wasUnderrun = false;
+                            }
+
+                            // Track last valid sample for seamless underrun concealment
+                            if (writtenFrames > 0) {
+                                size_t lastFrameIdx = (writtenFrames - 1) * (size_t)outChannels;
+                                for (int c = 0; c < clampCh; c++) {
+                                    m_lastOutSample[c] = pOut[lastFrameIdx + c];
+                                }
+                            }
+
+                            // Click-free underrun concealment: smooth decay tail instead of hard jump to 0.0f
+                            if (writtenFrames < framesToRequest) {
+                                m_wasUnderrun = true;
+                                size_t missingFrames = framesToRequest - writtenFrames;
+                                size_t decayFrames = (std::min)(missingFrames, (size_t)(outSampleRate * 5 / 1000)); // ~5ms
+                                for (size_t f = 0; f < missingFrames; f++) {
+                                    float decay = (f < decayFrames && decayFrames > 0)
+                                        ? 0.5f * (1.0f + cosf(3.1415926535f * (float)(f + 1) / (float)decayFrames))
+                                        : 0.0f;
+                                    for (int c = 0; c < outChannels; c++) {
+                                        float lastS = (c < clampCh) ? m_lastOutSample[c] : 0.0f;
+                                        pOut[(writtenFrames + f) * outChannels + c] = lastS * decay;
+                                    }
+                                }
+                                for (int c = 0; c < clampCh; c++) m_lastOutSample[c] = 0.0f;
+                            }
+
+                            // Smooth per-sample volume & mute ramping (eliminates zipper noise & mute clicks)
+                            float targetVol = m_isMuted.load() ? 0.0f : m_volume.load();
+                            float curVol = m_smoothedVol;
+                            const float volCoeff = 0.005f;
+                            for (size_t f = 0; f < framesToRequest; f++) {
+                                curVol += (targetVol - curVol) * volCoeff;
+                                for (int c = 0; c < outChannels; c++) {
+                                    float v = pOut[f * outChannels + c] * curVol;
+                                    if (v > 1.0f) v = 1.0f;
+                                    else if (v < -1.0f) v = -1.0f;
+                                    pOut[f * outChannels + c] = v;
+                                }
+                            }
+                            m_smoothedVol = curVol;
+
+                            UpdateVisualizerData(pOut, (int)framesToRequest, outChannels);
+                            m_renderClient->ReleaseBuffer(framesToRequest, 0);
+
+                            // Only count REAL audio frames toward master clock (never silence underrun frames!)
+                            if (writtenFrames > 0) {
+                                int64_t total = m_totalFramesPushed.fetch_add((int64_t)writtenFrames) + (int64_t)writtenFrames;
+                                double base = m_basePtsSec.load();
+                                float speed = m_speed.load();
+                                if (speed <= 0.05f) speed = 1.0f;
+                                if (base >= 0.0 && outSampleRate > 0) {
+                                    int64_t playedFrames = (std::max)((int64_t)0, total - (int64_t)padding);
+                                    m_audioClockSec = base + ((double)playedFrames / (double)outSampleRate) * speed;
+                                }
+                            }
+                            didWork = true;
+                        }
+                    }
                 }
             }
         }
 
-        if (samplesWritten < samplesNeeded) {
-            memset(pOut + samplesWritten, 0, (samplesNeeded - samplesWritten) * sizeof(float));
-        }
-
-        float curVol = m_isMuted.load() ? 0.0f : m_volume.load();
-        for (size_t i = 0; i < samplesNeeded; i++) {
-            pOut[i] *= curVol;
-        }
-
-        UpdateVisualizerData(pOut, (int)framesAvailable, outChannels);
-
-        m_renderClient->ReleaseBuffer(framesAvailable, 0);
-
-        int64_t total = m_totalFramesPushed.fetch_add(framesAvailable) + framesAvailable;
-        double base = m_basePtsSec.load();
-        float speed = m_speed.load();
-        if (speed <= 0.05f) speed = 1.0f;
-        if (base >= 0.0 && outSampleRate > 0) {
-            int64_t playedFrames = (std::max)((int64_t)0, total - (int64_t)padding);
-            m_audioClockSec = base + ((double)playedFrames / (double)outSampleRate) * speed;
-        }
-
-        Sleep(2);
+        Sleep(didWork ? 1 : 2);
     }
     timeEndPeriod(1);
 }
@@ -228,6 +413,7 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
 
     int outSampleRate = m_mixFormat->nSamplesPerSec;
     int outChannels = m_mixFormat->nChannels;
+    if (outSampleRate <= 0 || outChannels <= 0) return;
 
     if (!swrCtx) {
         AVChannelLayout outLayout;
@@ -279,11 +465,61 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         srcFrames = drained;
     }
 
-    std::vector<float> dspBuf(pSrc, pSrc + (srcFrames * outChannels));
-    float* pSamples = dspBuf.data();
     int totalFloats = srcFrames * outChannels;
+    if ((int)m_dspBuf.size() < totalFloats) {
+        m_dspBuf.resize((size_t)totalFloats);
+    }
+    memcpy(m_dspBuf.data(), pSrc, (size_t)totalFloats * sizeof(float));
+    float* pSamples = m_dspBuf.data();
 
-    // 1. Equalizer
+    // 0. Always-On NaN/Inf Sanitizer + Audio Artifact Smoother / De-Clicker + DC Blocker
+    int clampCh = (std::min)(8, outChannels);
+    bool smoothOn = m_audioSmootherEnabled.load();
+    for (int s = 0; s < srcFrames; s++) {
+        for (int ch = 0; ch < outChannels; ch++) {
+            int idx = s * outChannels + ch;
+            float x = pSamples[idx];
+            if (!std::isfinite(x)) x = 0.0f;
+            if (x > 4.0f) x = 4.0f;
+            else if (x < -4.0f) x = -4.0f;
+
+            if (ch < clampCh) {
+                if (smoothOn) {
+                    // Adaptive transient click / artifact impulse detector & smoother
+                    float prev1 = m_declickPrev1[ch];
+                    float prev2 = m_declickPrev2[ch];
+                    float env = m_declickEnv[ch];
+                    float delta = x - prev1;
+                    float absDelta = fabsf(delta);
+                    float maxAllowedStep = (std::max)(0.26f, env * 4.2f);
+
+                    // If sample jumps violently beyond local signal envelope (digital pop / packet discontinuity),
+                    // slew smoothly from linear prediction instead of letting the harsh click pass through.
+                    if (absDelta > maxAllowedStep) {
+                        float pred = prev1 + 0.5f * (prev1 - prev2);
+                        float err = x - pred;
+                        if (fabsf(err) > maxAllowedStep) {
+                            x = prev1 + ((delta >= 0.0f) ? maxAllowedStep : -maxAllowedStep);
+                        }
+                    }
+
+                    // Update envelope slowly so normal music dynamics pass untouched
+                    m_declickEnv[ch] = env * 0.992f + fabsf(x) * 0.008f;
+                    m_declickPrev2[ch] = prev1;
+                    m_declickPrev1[ch] = x;
+                }
+
+                // Subtle DC-blocking high-pass filter (removes sub-5Hz DC thumps from bad edits/streams)
+                float dcOut = x - m_dcPrevIn[ch] + 0.995f * m_dcPrevOut[ch];
+                m_dcPrevIn[ch] = x;
+                m_dcPrevOut[ch] = dcOut;
+                x = dcOut;
+            }
+            pSamples[idx] = x;
+        }
+    }
+
+    // 1. 10-Band Graphic Equalizer
     if (m_eqPreset.load() != EQ_FLAT) {
         if ((int)m_eqFilters.size() >= outChannels) {
             for (int ch = 0; ch < outChannels; ch++) {
@@ -298,7 +534,7 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
-    // 2. Noise Reduction
+    // 2. Noise Reduction (Hiss Low-Pass + 60Hz Hum Notch)
     if (m_noiseReductionEnabled.load()) {
         if ((int)m_hissFilters.size() < outChannels) {
             m_hissFilters.resize(outChannels);
@@ -307,15 +543,23 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
             float coswH = cosf(wHiss), alphaH = sinf(wHiss) / (2.0f * 0.707f);
             float b0H = (1.0f - coswH) / 2.0f, b1H = 1.0f - coswH, b2H = (1.0f - coswH) / 2.0f;
             float a0H = 1.0f + alphaH, a1H = -2.0f * coswH, a2H = 1.0f - alphaH;
+
+            float wHum = 2.0f * 3.1415926535f * 60.0f / (float)outSampleRate;
+            float coswN = cosf(wHum), alphaN = sinf(wHum) / (2.0f * 10.0f);
+            float a0N = 1.0f + alphaN;
             for (int ch = 0; ch < outChannels; ch++) {
                 m_hissFilters[ch].b0 = b0H / a0H; m_hissFilters[ch].b1 = b1H / a0H; m_hissFilters[ch].b2 = b2H / a0H;
                 m_hissFilters[ch].a1 = a1H / a0H; m_hissFilters[ch].a2 = a2H / a0H;
+
+                m_humFilters[ch].b0 = 1.0f / a0N; m_humFilters[ch].b1 = (-2.0f * coswN) / a0N; m_humFilters[ch].b2 = 1.0f / a0N;
+                m_humFilters[ch].a1 = (-2.0f * coswN) / a0N; m_humFilters[ch].a2 = (1.0f - alphaN) / a0N;
             }
         }
         for (int ch = 0; ch < outChannels; ch++) {
             for (int s = 0; s < srcFrames; s++) {
                 int idx = s * outChannels + ch;
-                pSamples[idx] = m_hissFilters[ch].Process(pSamples[idx]);
+                float v = m_humFilters[ch].Process(pSamples[idx]);
+                pSamples[idx] = m_hissFilters[ch].Process(v);
             }
         }
     }
@@ -370,7 +614,7 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
-    // 5. WinDVD / PowerDVD Dialogue Clarifier (dialogue band boost & intelligibility)
+    // 5. WinDVD / PowerDVD Dialogue Clarifier
     if (m_dialogueClarifierEnabled.load()) {
         if ((int)m_dialogueFilters.size() < outChannels) {
             m_dialogueFilters.resize(outChannels);
@@ -422,7 +666,119 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
-    // 7. Volume Normalizer
+    // 7. Dolby 3D Spatial Sound Engine (Virtual 7.1 Theater / Binaural Atmos / Concert Hall)
+    Dolby3DMode d3d = (Dolby3DMode)m_dolby3DMode.load();
+    if (d3d != DOLBY_3D_OFF && outChannels >= 2) {
+        const int DOLBY_RING = 4096; // ~85ms @ 48kHz
+        if ((int)m_dolbyRingL.size() != DOLBY_RING) {
+            m_dolbyRingL.assign(DOLBY_RING, 0.0f);
+            m_dolbyRingR.assign(DOLBY_RING, 0.0f);
+            m_dolbyRingS.assign(DOLBY_RING, 0.0f);
+            m_dolbyRingPos = 0;
+        }
+        if ((int)m_dolbyLfeFilters.size() < outChannels || (int)m_dolbyPinnaFilters.size() < outChannels) {
+            UpdateDolby3DCoeffs(outSampleRate);
+        }
+
+        // Prime-spaced reflection taps scaled to sample rate
+        float srScale = (float)outSampleRate / 48000.0f;
+        int tapItd   = (std::max)(4, (int)(18.0f * srScale));    // ~0.38ms binaural ITD
+        int tapSide1 = (std::max)(32, (int)(353.0f * srScale));  // ~7.3ms front/side wall
+        int tapSide2 = (std::max)(64, (int)(659.0f * srScale));  // ~13.7ms side surround
+        int tapElev  = (std::max)(80, (int)(863.0f * srScale));  // ~18.0ms ceiling / elevation
+        int tapRear1 = (std::max)(100, (int)(1013.0f * srScale));// ~21.1ms rear surround L/R
+        int tapRear2 = (std::max)(150, (int)(1511.0f * srScale));// ~31.5ms hall spatial tail
+        int tapHall  = (std::max)(200, (int)(2111.0f * srScale));// ~44.0ms concert back wall
+
+        // Clamp taps inside ring
+        auto clampTap = [DOLBY_RING](int t) { return (std::min)(DOLBY_RING - 2, (std::max)(1, t)); };
+        tapItd   = clampTap(tapItd);
+        tapSide1 = clampTap(tapSide1);
+        tapSide2 = clampTap(tapSide2);
+        tapElev  = clampTap(tapElev);
+        tapRear1 = clampTap(tapRear1);
+        tapRear2 = clampTap(tapRear2);
+        tapHall  = clampTap(tapHall);
+
+        // Mode-tuned acoustic parameters
+        float widthGain   = (d3d == DOLBY_3D_CONCERT) ? 1.48f : ((d3d == DOLBY_3D_CINEMA) ? 1.38f : 1.28f);
+        float centerGain  = (d3d == DOLBY_3D_CINEMA)  ? 1.04f : 1.00f;
+        float crossGain   = (d3d == DOLBY_3D_HEADPHONE) ? 0.24f : 0.14f;
+        float earlyGain   = (d3d == DOLBY_3D_CONCERT) ? 0.22f : ((d3d == DOLBY_3D_CINEMA) ? 0.16f : 0.11f);
+        float rearGain    = (d3d == DOLBY_3D_CONCERT) ? 0.20f : ((d3d == DOLBY_3D_CINEMA) ? 0.18f : 0.13f);
+        float elevGain    = (d3d == DOLBY_3D_HEADPHONE) ? 0.11f : 0.08f;
+        float outTrim     = (d3d == DOLBY_3D_CONCERT) ? 0.80f : 0.84f;
+
+        for (int s = 0; s < srcFrames; s++) {
+            int idxL = s * outChannels + 0;
+            int idxR = s * outChannels + 1;
+
+            // LFE bass warmth & pinna elevation shelf on stereo bus
+            float inL = m_dolbyLfeFilters[0].Process(pSamples[idxL]);
+            float inR = m_dolbyLfeFilters[1].Process(pSamples[idxR]);
+
+            // Dolby Pro Logic II-style Mid/Side matrix decomposition
+            float mid  = 0.5f * (inL + inR) * centerGain;
+            float side = 0.5f * (inL - inR) * widthGain;
+
+            float wideL = mid + side;
+            float wideR = mid - side;
+
+            int pos = m_dolbyRingPos;
+            m_dolbyRingL[pos] = wideL;
+            m_dolbyRingR[pos] = wideR;
+            m_dolbyRingS[pos] = side;
+
+            auto readRing = [DOLBY_RING](const std::vector<float>& ring, int p, int delay) -> float {
+                return ring[(p - delay + DOLBY_RING) % DOLBY_RING];
+            };
+
+            // Binaural HRTF head-shadow crossfeed (1-pole LP @ ~3.8kHz on opposite ear)
+            float rawCrossL = readRing(m_dolbyRingR, pos, tapItd);
+            float rawCrossR = readRing(m_dolbyRingL, pos, tapItd);
+            m_dolbyShadowLpL = m_dolbyShadowLpL * 0.65f + rawCrossL * 0.35f;
+            m_dolbyShadowLpR = m_dolbyShadowLpR * 0.65f + rawCrossR * 0.35f;
+
+            // Virtual 7.1 early reflections (front/side walls)
+            float reflL = 0.55f * readRing(m_dolbyRingL, pos, tapSide1) + 0.45f * readRing(m_dolbyRingR, pos, tapSide2);
+            float reflR = 0.55f * readRing(m_dolbyRingR, pos, tapSide1) + 0.45f * readRing(m_dolbyRingL, pos, tapSide2);
+
+            // Decorrelated rear surround (opposite-polarity ambient side field for 360° envelopment)
+            float rearS = 0.60f * readRing(m_dolbyRingS, pos, tapRear1) + 0.40f * readRing(m_dolbyRingS, pos, tapRear2);
+            if (d3d == DOLBY_3D_CONCERT) {
+                rearS += 0.35f * (readRing(m_dolbyRingL, pos, tapHall) - readRing(m_dolbyRingR, pos, tapHall)) * 0.5f;
+            }
+
+            // Overhead / Elevation spatial cue (warm high-air damped reflection)
+            float rawAirL = readRing(m_dolbyRingL, pos, tapElev);
+            float rawAirR = readRing(m_dolbyRingR, pos, tapElev);
+            m_dolbyAirLpL = m_dolbyAirLpL * 0.45f + rawAirL * 0.55f;
+            m_dolbyAirLpR = m_dolbyAirLpR * 0.45f + rawAirR * 0.55f;
+
+            float outL = wideL
+                       + m_dolbyShadowLpL * crossGain
+                       + reflL * earlyGain
+                       + rearS * rearGain
+                       + m_dolbyAirLpL * elevGain;
+
+            float outR = wideR
+                       + m_dolbyShadowLpR * crossGain
+                       + reflR * earlyGain
+                       - rearS * rearGain
+                       + m_dolbyAirLpR * elevGain;
+
+            // Pinna elevation/clarity contour
+            outL = m_dolbyPinnaFilters[0].Process(outL) * outTrim;
+            outR = m_dolbyPinnaFilters[1].Process(outR) * outTrim;
+
+            pSamples[idxL] = outL;
+            pSamples[idxR] = outR;
+
+            m_dolbyRingPos = (pos + 1) % DOLBY_RING;
+        }
+    }
+
+    // 8. Volume Normalizer (Night Mode)
     if (m_normalizerEnabled.load()) {
         float peak = 0.0001f;
         for (int i = 0; i < totalFloats; i++) {
@@ -432,25 +788,43 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         float targetGain = (std::max)(0.3f, (std::min)(3.5f, 0.6f / peak));
         m_envGain = m_envGain * 0.95f + targetGain * 0.05f;
         for (int i = 0; i < totalFloats; i++) {
-            float val = pSamples[i] * m_envGain;
-            pSamples[i] = (std::max)(-1.0f, (std::min)(1.0f, val));
+            pSamples[i] *= m_envGain;
         }
     }
 
-    // Append to FIFO queue
-    {
-        std::lock_guard<std::mutex> lock(m_fifoLock);
-        m_sampleFifo.insert(m_sampleFifo.end(), pSamples, pSamples + totalFloats);
+    // 9. Transparent Soft-Knee Limiter (prevents harsh digital clipping/crackling when stacking DSP effects)
+    for (int i = 0; i < totalFloats; i++) {
+        pSamples[i] = SoftClipTanh(pSamples[i]);
     }
 
-    // If FIFO has more than 1.5 seconds of audio, brief throttle so demux doesn't outrun audio
-    size_t queuedSamples = 0;
-    {
-        std::lock_guard<std::mutex> lock(m_fifoLock);
-        queuedSamples = (m_sampleFifo.size() > m_fifoReadPos) ? (m_sampleFifo.size() - m_fifoReadPos) : 0;
-    }
-    if (queuedSamples > (size_t)(outSampleRate * outChannels * 1.5)) {
-        Sleep(5);
+    // Push into zero-allocation circular ring buffer (with brief backpressure if nearly full)
+    size_t offset = 0;
+    size_t remaining = (size_t)totalFloats;
+    int waitRetries = 0;
+    while (remaining > 0 && waitRetries < 40) {
+        size_t pushed = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_fifoLock);
+            if (m_ringCap == 0) break;
+            size_t freeSpace = m_ringCap - m_ringCount;
+            pushed = (std::min)(remaining, freeSpace);
+            if (pushed > 0) {
+                size_t firstPart = (std::min)(pushed, m_ringCap - m_ringWrite);
+                memcpy(m_ringBuf.data() + m_ringWrite, pSamples + offset, firstPart * sizeof(float));
+                if (pushed > firstPart) {
+                    memcpy(m_ringBuf.data(), pSamples + offset + firstPart, (pushed - firstPart) * sizeof(float));
+                }
+                m_ringWrite = (m_ringWrite + pushed) % m_ringCap;
+                m_ringCount += pushed;
+                offset += pushed;
+                remaining -= pushed;
+            }
+        }
+        if (remaining > 0) {
+            if (!m_isPlaying.load() || !m_audioThreadRunning.load()) break;
+            Sleep(3);
+            waitRetries++;
+        }
     }
 }
 
@@ -473,8 +847,95 @@ void CAudioRenderer::Cleanup() {
     m_isPlaying = false;
     {
         std::lock_guard<std::mutex> fLock(m_fifoLock);
-        m_sampleFifo.clear();
-        m_fifoReadPos = 0;
+        m_ringBuf.clear();
+        m_ringCap = 0;
+        m_ringRead = 0;
+        m_ringWrite = 0;
+        m_ringCount = 0;
+    }
+}
+
+void CAudioRenderer::UpdateDolby3DCoeffs(int sampleRate) {
+    if (sampleRate <= 0) sampleRate = 48000;
+    int channels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
+    if (channels < 2) channels = 2;
+
+    if ((int)m_dolbyLfeFilters.size() != channels) {
+        m_dolbyLfeFilters.resize(channels);
+        m_dolbyPinnaFilters.resize(channels);
+    }
+
+    Dolby3DMode mode = (Dolby3DMode)m_dolby3DMode.load();
+    float lfeDb = (mode == DOLBY_3D_CINEMA) ? 3.5f : ((mode == DOLBY_3D_CONCERT) ? 2.5f : 2.0f);
+    float airDb = (mode == DOLBY_3D_HEADPHONE) ? 2.5f : ((mode == DOLBY_3D_CINEMA) ? 2.0f : 1.5f);
+
+    // 1. Low-shelf LFE warmth @ 85 Hz
+    {
+        float w0 = 2.0f * 3.1415926535f * 85.0f / (float)sampleRate;
+        float cosw = cosf(w0);
+        float A = powf(10.0f, lfeDb / 40.0f);
+        float alpha = sinf(w0) / (2.0f * 0.707f);
+        float sqA2 = 2.0f * sqrtf(A) * alpha;
+
+        float b0 = A * ((A + 1.0f) - (A - 1.0f) * cosw + sqA2);
+        float b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cosw);
+        float b2 = A * ((A + 1.0f) - (A - 1.0f) * cosw - sqA2);
+        float a0 = (A + 1.0f) + (A - 1.0f) * cosw + sqA2;
+        float a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cosw);
+        float a2 = (A + 1.0f) + (A - 1.0f) * cosw - sqA2;
+
+        for (int ch = 0; ch < channels; ch++) {
+            m_dolbyLfeFilters[ch].b0 = b0 / a0;
+            m_dolbyLfeFilters[ch].b1 = b1 / a0;
+            m_dolbyLfeFilters[ch].b2 = b2 / a0;
+            m_dolbyLfeFilters[ch].a1 = a1 / a0;
+            m_dolbyLfeFilters[ch].a2 = a2 / a0;
+        }
+    }
+
+    // 2. High-shelf spatial pinna presence / elevation cue @ 7500 Hz
+    {
+        float w0 = 2.0f * 3.1415926535f * 7500.0f / (float)sampleRate;
+        float cosw = cosf(w0);
+        float A = powf(10.0f, airDb / 40.0f);
+        float alpha = sinf(w0) / (2.0f * 0.707f);
+        float sqA2 = 2.0f * sqrtf(A) * alpha;
+
+        float b0 = A * ((A + 1.0f) + (A - 1.0f) * cosw + sqA2);
+        float b1 = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cosw);
+        float b2 = A * ((A + 1.0f) + (A - 1.0f) * cosw - sqA2);
+        float a0 = (A + 1.0f) - (A - 1.0f) * cosw + sqA2;
+        float a1 = 2.0f * ((A - 1.0f) - (A + 1.0f) * cosw);
+        float a2 = (A + 1.0f) - (A - 1.0f) * cosw - sqA2;
+
+        for (int ch = 0; ch < channels; ch++) {
+            m_dolbyPinnaFilters[ch].b0 = b0 / a0;
+            m_dolbyPinnaFilters[ch].b1 = b1 / a0;
+            m_dolbyPinnaFilters[ch].b2 = b2 / a0;
+            m_dolbyPinnaFilters[ch].a1 = a1 / a0;
+            m_dolbyPinnaFilters[ch].a2 = a2 / a0;
+        }
+    }
+}
+
+void CAudioRenderer::SetDolby3DMode(Dolby3DMode mode) {
+    int m = (std::max)(0, (std::min)((int)DOLBY_3D_COUNT - 1, (int)mode));
+    m_dolby3DMode = m;
+    UpdateDolby3DCoeffs(m_lastSampleRate);
+}
+
+const wchar_t* CAudioRenderer::CycleDolby3DMode() {
+    int next = (m_dolby3DMode.load() + 1) % (int)DOLBY_3D_COUNT;
+    SetDolby3DMode((Dolby3DMode)next);
+    return GetDolby3DModeName((Dolby3DMode)next);
+}
+
+const wchar_t* CAudioRenderer::GetDolby3DModeName(Dolby3DMode mode) {
+    switch (mode) {
+    case DOLBY_3D_CINEMA:    return L"Dolby 3D Cinema (Virtual 7.1 Theater)";
+    case DOLBY_3D_HEADPHONE: return L"Dolby 3D Headphone (Binaural Atmos)";
+    case DOLBY_3D_CONCERT:   return L"Dolby 3D Concert Hall (Wide Spatial)";
+    default:                 return L"Off";
     }
 }
 
@@ -577,7 +1038,6 @@ void CAudioRenderer::GetSpectrum(float* outBands, int count) {
 void CAudioRenderer::GetWaveform(float* out, int count) {
     std::lock_guard<std::mutex> lock(m_spectrumLock);
     int n = (std::min)(WAVE_POINTS, count);
-    // Output oldest→newest starting at the ring write position
     for (int i = 0; i < n; i++) {
         out[i] = m_waveBuf[(m_wavePos + i) % WAVE_POINTS];
     }

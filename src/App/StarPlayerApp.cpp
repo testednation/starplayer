@@ -683,6 +683,14 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + D: Dolby 3D Spatial Sound
+            const wchar_t* modeName = m_playerEngine.CycleDolby3DMode();
+            std::wstring osd = L"Dolby 3D Sound: ";
+            osd += modeName;
+            m_uiOverlay.ShowOSD(osd);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         break;
 
     // KMPlayer & LosslessCut Pan & Scan Navigation
@@ -766,6 +774,14 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
     case 'U':
         if (isCtrlDown && isShiftDown) { // Ctrl+Shift+U: Radio Browser
             ShowRadioBrowser();
+            return true;
+        }
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + U: Audio Artifact Smoother / De-Clicker
+            m_playerEngine.ToggleAudioSmoother();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsAudioSmootherEnabled()
+                ? L"Audio Artifact Smoother (De-Click): ON"
+                : L"Audio Artifact Smoother (De-Click): OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
         if (isCtrlDown) {
@@ -1011,6 +1027,14 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         if (isShiftDown) { // Shift + S: CyberLink Headphone 3D Virtual Surround (CLHP)
             m_playerEngine.ToggleVirtualSurround();
             m_uiOverlay.ShowOSD(m_playerEngine.IsVirtualSurroundEnabled() ? L"Headphone 3D Virtual Surround (CLHP): ON" : L"Headphone Surround: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + S: Stabilize Shaky Footage (EIS)
+            const wchar_t* stabName = m_playerEngine.CycleStabilizationMode();
+            std::wstring osd = L"Video Stabilization: ";
+            osd += stabName;
+            m_uiOverlay.ShowOSD(osd);
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
@@ -1727,6 +1751,23 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
         }
+        case 6276: case 6277: case 6278: case 6279: {
+            Dolby3DMode mode = (Dolby3DMode)(cmdId - 6276);
+            m_playerEngine.SetDolby3DMode(mode);
+            std::wstring osd = L"Dolby 3D Sound: ";
+            osd += CAudioRenderer::GetDolby3DModeName(mode);
+            m_uiOverlay.ShowOSD(osd);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 6294: {
+            m_playerEngine.ToggleAudioSmoother();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsAudioSmootherEnabled()
+                ? L"Audio Artifact Smoother (De-Click): ON"
+                : L"Audio Artifact Smoother (De-Click): OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
         case 6291: {
             m_playerEngine.AdjustAudioSync(+50);
             wchar_t b[32]; swprintf_s(b, L"Audio Sync: %+lldms", m_playerEngine.GetAudioSyncOffsetMs());
@@ -1776,6 +1817,11 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6721: m_userDeinterlaceSet = true; m_playerEngine.GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_BLEND); m_uiOverlay.ShowOSD(L"Deinterlace: KMPlayer Field Blend"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6722: m_userDeinterlaceSet = true; m_playerEngine.GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_BOB); m_uiOverlay.ShowOSD(L"Deinterlace: KMPlayer Bob (Line Doubler)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6723: m_userDeinterlaceSet = true; m_playerEngine.GetVideoRenderer()->SetDeinterlaceMode(DEINTERLACE_LINEAR); m_uiOverlay.ShowOSD(L"Deinterlace: KMPlayer Linear Adaptive"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+
+        // Real-Time Shaky Footage Video Stabilization (6725..6727)
+        case 6725: m_playerEngine.SetStabilizationMode(STAB_OFF); m_uiOverlay.ShowOSD(L"Video Stabilization: Off"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6726: m_playerEngine.SetStabilizationMode(STAB_SMOOTH); m_uiOverlay.ShowOSD(L"Video Stabilization: Smooth Handheld (10% Overscan)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6727: m_playerEngine.SetStabilizationMode(STAB_STRONG); m_uiOverlay.ShowOSD(L"Video Stabilization: Cinema Tripod / Strong (18% Overscan)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
 
         // KMPlayer Pan & Scan Zoom (6730..6736)
         case 6730: {
@@ -3960,6 +4006,16 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hAudioMenu, 6273, L"Crystality (Harmonic Exciter)", L"Shift+Y", m_playerEngine.IsCrystalityEnabled());
     menu.AddItem(hAudioMenu, 6274, L"CyberLink Dialogue Clarifier (Speech Lift)", L"Shift+D", m_playerEngine.IsDialogueClarifierEnabled());
     menu.AddItem(hAudioMenu, 6275, L"CyberLink Headphone 3D Virtual Surround (CLHP)", L"Shift+S", m_playerEngine.IsVirtualSurroundEnabled());
+
+    HMENU hDolbyMenu = menu.CreateSubMenu();
+    Dolby3DMode curDolby = m_playerEngine.GetDolby3DMode();
+    menu.AddItem(hDolbyMenu, 6276, L"Off", L"", (curDolby == DOLBY_3D_OFF));
+    menu.AddItem(hDolbyMenu, 6277, L"Dolby 3D Cinema (Virtual 7.1 Theater)", L"", (curDolby == DOLBY_3D_CINEMA));
+    menu.AddItem(hDolbyMenu, 6278, L"Dolby 3D Headphone (Binaural Atmos)", L"", (curDolby == DOLBY_3D_HEADPHONE));
+    menu.AddItem(hDolbyMenu, 6279, L"Dolby 3D Concert Hall (Wide Spatial)", L"", (curDolby == DOLBY_3D_CONCERT));
+    menu.AddSubMenu(hAudioMenu, hDolbyMenu, L"Dolby 3D Spatial Sound", L"Alt+D");
+
+    menu.AddItem(hAudioMenu, 6294, L"Audio Artifact Smoother (De-Click && Anti-Jitter)", L"Alt+U", m_playerEngine.IsAudioSmootherEnabled());
     menu.AddSeparator(hAudioMenu);
 
     HMENU hEqMenu = menu.CreateSubMenu();
@@ -4100,6 +4156,14 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hDeintMenu, 6722, L"KMPlayer Bob (Line Doubler)", L"", (curDeint == DEINTERLACE_BOB));
     menu.AddItem(hDeintMenu, 6723, L"KMPlayer Linear Adaptive", L"", (curDeint == DEINTERLACE_LINEAR));
     menu.AddSubMenu(hVideoMenu, hDeintMenu, L"Deinterlacing", L"Ctrl+D");
+
+    // Real-Time Shaky Footage Stabilization Submenu
+    HMENU hStabMenu = menu.CreateSubMenu();
+    StabilizationMode curStab = m_playerEngine.GetStabilizationMode();
+    menu.AddItem(hStabMenu, 6725, L"Off", L"", (curStab == STAB_OFF));
+    menu.AddItem(hStabMenu, 6726, L"Smooth Handheld (10% Overscan)", L"", (curStab == STAB_SMOOTH));
+    menu.AddItem(hStabMenu, 6727, L"Cinema Tripod / Strong (18% Overscan)", L"", (curStab == STAB_STRONG));
+    menu.AddSubMenu(hVideoMenu, hStabMenu, L"Stabilize Shaky Footage (EIS)", L"Alt+S");
 
     // LosslessCut & KMPlayer Zoom Submenu
     HMENU hZoomMenu = menu.CreateSubMenu();

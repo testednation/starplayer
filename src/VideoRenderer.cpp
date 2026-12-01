@@ -1,4 +1,6 @@
 #include "VideoRenderer.h"
+#include <algorithm>
+#include <cmath>
 
 CVideoRenderer::CVideoRenderer()
     : m_hwnd(NULL), m_windowWidth(0), m_windowHeight(0),
@@ -9,7 +11,9 @@ CVideoRenderer::CVideoRenderer()
       m_rotationDegrees(0), m_flipHorizontal(false),
       m_aspectRatioMode(ASPECT_ORIGINAL),
       m_deinterlaceMode(DEINTERLACE_OFF),
-      m_zoomFactor(1.0f), m_panOffsetX(0), m_panOffsetY(0) {
+      m_zoomFactor(1.0f), m_panOffsetX(0), m_panOffsetY(0),
+      m_stabMode(STAB_OFF), m_stabHasPrev(false),
+      m_stabOffsetX(0.0f), m_stabOffsetY(0.0f) {
     ZeroMemory(&m_bmi, sizeof(m_bmi));
     m_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     m_bmi.bmiHeader.biPlanes = 1;
@@ -771,6 +775,259 @@ void CVideoRenderer::ResetPanAndScan() {
     m_panOffsetY = 0;
 }
 
+void CVideoRenderer::SetStabilizationMode(StabilizationMode mode) {
+    m_stabMode = mode;
+    if (mode == STAB_OFF) {
+        ResetStabilizer();
+    }
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+const wchar_t* CVideoRenderer::CycleStabilizationMode() {
+    int next = ((int)m_stabMode.load() + 1) % (int)STAB_COUNT;
+    SetStabilizationMode((StabilizationMode)next);
+    return GetStabilizationModeName((StabilizationMode)next);
+}
+
+const wchar_t* CVideoRenderer::GetStabilizationModeName(StabilizationMode mode) {
+    switch (mode) {
+    case STAB_SMOOTH: return L"Smooth Handheld (10% Overscan)";
+    case STAB_STRONG: return L"Cinema Tripod / Strong (18% Overscan)";
+    default:          return L"Off";
+    }
+}
+
+void CVideoRenderer::ResetStabilizer() {
+    std::lock_guard<std::mutex> lock(m_renderLock);
+    m_stabHasPrev = false;
+    m_stabOffsetX = 0.0f;
+    m_stabOffsetY = 0.0f;
+}
+
+void CVideoRenderer::UpdateStabilization(const uint8_t* pData, int width, int height) {
+    StabilizationMode mode = m_stabMode.load();
+    if (mode == STAB_OFF || !pData || width < 64 || height < 64) {
+        m_stabHasPrev = false;
+        m_stabOffsetX = 0.0f;
+        m_stabOffsetY = 0.0f;
+        return;
+    }
+
+    const int W = STAB_W;
+    const int H = STAB_H;
+    const int HW = W / 2; // 48
+    const int HH = H / 2; // 27
+
+    if ((int)m_stabCurLuma.size() != W * H) {
+        m_stabCurLuma.resize(W * H);
+        m_stabPrevLuma.resize(W * H);
+        m_stabCurHalf.resize(HW * HH);
+        m_stabPrevHalf.resize(HW * HH);
+        m_stabHasPrev = false;
+    }
+
+    // 1. Downsample BGRA frame to 96x54 grayscale luma grid (2x2 box sample for noise immunity)
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(pData);
+    for (int y = 0; y < H; y++) {
+        int sy0 = (y * height) / H;
+        int sy1 = (std::min)(height - 1, sy0 + (std::max)(1, height / (H * 2)));
+        const uint32_t* row0 = src32 + (size_t)sy0 * width;
+        const uint32_t* row1 = src32 + (size_t)sy1 * width;
+        uint8_t* dstRow = m_stabCurLuma.data() + y * W;
+        for (int x = 0; x < W; x++) {
+            int sx0 = (x * width) / W;
+            int sx1 = (std::min)(width - 1, sx0 + (std::max)(1, width / (W * 2)));
+            auto pxLuma = [](uint32_t px) -> int {
+                int r = (px >> 16) & 0xFF;
+                int g = (px >> 8) & 0xFF;
+                int b = px & 0xFF;
+                return (r + (g << 1) + b) >> 2;
+            };
+            int sum = pxLuma(row0[sx0]) + pxLuma(row0[sx1]) + pxLuma(row1[sx0]) + pxLuma(row1[sx1]);
+            dstRow[x] = (uint8_t)(sum >> 2);
+        }
+    }
+
+    // 2. Build 48x27 coarse pyramid level
+    for (int y = 0; y < HH; y++) {
+        const uint8_t* r0 = m_stabCurLuma.data() + (y * 2) * W;
+        const uint8_t* r1 = m_stabCurLuma.data() + (y * 2 + 1) * W;
+        uint8_t* d = m_stabCurHalf.data() + y * HW;
+        for (int x = 0; x < HW; x++) {
+            int x2 = x * 2;
+            d[x] = (uint8_t)((r0[x2] + r0[x2 + 1] + r1[x2] + r1[x2 + 1]) >> 2);
+        }
+    }
+
+    if (!m_stabHasPrev) {
+        m_stabPrevLuma.swap(m_stabCurLuma);
+        m_stabPrevHalf.swap(m_stabCurHalf);
+        m_stabHasPrev = true;
+        m_stabOffsetX = 0.0f;
+        m_stabOffsetY = 0.0f;
+        return;
+    }
+
+    // 3. Coarse 2D global motion search on 48x27 (dx in [-7..7], dy in [-5..5])
+    int coarseDx = 0, coarseDy = 0;
+    int bestCoarseSad = 0x7FFFFFFF;
+    const int cX0 = 9, cX1 = HW - 9;
+    const int cY0 = 6, cY1 = HH - 6;
+
+    for (int dy = -5; dy <= 5; dy++) {
+        for (int dx = -7; dx <= 7; dx++) {
+            int sad = 0;
+            for (int y = cY0; y < cY1; y++) {
+                const uint8_t* curRow = m_stabCurHalf.data() + y * HW;
+                const uint8_t* prevRow = m_stabPrevHalf.data() + (y - dy) * HW;
+                for (int x = cX0; x < cX1; x++) {
+                    sad += std::abs((int)curRow[x] - (int)prevRow[x - dx]);
+                }
+            }
+            // Tiny preference for zero motion to avoid wandering on static shots
+            sad += (std::abs(dx) + std::abs(dy)) * 8;
+            if (sad < bestCoarseSad) {
+                bestCoarseSad = sad;
+                coarseDx = dx;
+                coarseDy = dy;
+            }
+        }
+    }
+
+    // 4. Multi-patch fine 96x54 refinement with parabolic sub-pixel estimation & median outlier rejection
+    int baseDx = coarseDx * 2;
+    int baseDy = coarseDy * 2;
+
+    const int patchCX[3] = { 28, 48, 68 };
+    const int patchCY[3] = { 17, 27, 37 };
+    const int rx = 8, ry = 5;
+
+    float vecDx[9], vecDy[9];
+    int validPatches = 0;
+    float totalMeanErr = 0.0f;
+
+    for (int py = 0; py < 3; py++) {
+        for (int px = 0; px < 3; px++) {
+            int cx = patchCX[px];
+            int cy = patchCY[py];
+
+            // Skip low-contrast flat patches (sky, solid wall)
+            int minL = 255, maxL = 0;
+            for (int y = cy - ry; y <= cy + ry; y += 2) {
+                const uint8_t* r = m_stabCurLuma.data() + y * W;
+                for (int x = cx - rx; x <= cx + rx; x += 2) {
+                    int v = r[x];
+                    if (v < minL) minL = v;
+                    if (v > maxL) maxL = v;
+                }
+            }
+            if (maxL - minL < 14) continue;
+
+            int gridSad[5][5];
+            int bestOx = 0, bestOy = 0;
+            int bestSad = 0x7FFFFFFF;
+
+            for (int oy = -2; oy <= 2; oy++) {
+                int dy = baseDy + oy;
+                for (int ox = -2; ox <= 2; ox++) {
+                    int dx = baseDx + ox;
+                    if (cx - rx - dx < 0 || cx + rx - dx >= W || cy - ry - dy < 0 || cy + ry - dy >= H) {
+                        gridSad[oy + 2][ox + 2] = 0x3FFFFFFF;
+                        continue;
+                    }
+                    int sad = 0;
+                    for (int y = cy - ry; y <= cy + ry; y++) {
+                        const uint8_t* cRow = m_stabCurLuma.data() + y * W;
+                        const uint8_t* pRow = m_stabPrevLuma.data() + (y - dy) * W;
+                        for (int x = cx - rx; x <= cx + rx; x++) {
+                            sad += std::abs((int)cRow[x] - (int)pRow[x - dx]);
+                        }
+                    }
+                    gridSad[oy + 2][ox + 2] = sad;
+                    if (sad < bestSad) {
+                        bestSad = sad;
+                        bestOx = ox;
+                        bestOy = oy;
+                    }
+                }
+            }
+
+            if (bestSad >= 0x3FFFFFFF) continue;
+
+            // Parabolic sub-pixel interpolation around integer minimum
+            float subX = 0.0f, subY = 0.0f;
+            int bi = bestOx + 2, bj = bestOy + 2;
+            if (bi > 0 && bi < 4) {
+                float sL = (float)gridSad[bj][bi - 1];
+                float sC = (float)gridSad[bj][bi];
+                float sR = (float)gridSad[bj][bi + 1];
+                float denom = sL - 2.0f * sC + sR;
+                if (denom > 1.0f) {
+                    subX = (std::max)(-0.5f, (std::min)(0.5f, 0.5f * (sL - sR) / denom));
+                }
+            }
+            if (bj > 0 && bj < 4) {
+                float sU = (float)gridSad[bj - 1][bi];
+                float sC = (float)gridSad[bj][bi];
+                float sD = (float)gridSad[bj + 1][bi];
+                float denom = sU - 2.0f * sC + sD;
+                if (denom > 1.0f) {
+                    subY = (std::max)(-0.5f, (std::min)(0.5f, 0.5f * (sU - sD) / denom));
+                }
+            }
+
+            vecDx[validPatches] = (float)(baseDx + bestOx) + subX;
+            vecDy[validPatches] = (float)(baseDy + bestOy) + subY;
+            totalMeanErr += (float)bestSad / (float)((2 * rx + 1) * (2 * ry + 1));
+            validPatches++;
+        }
+    }
+
+    // Swap current into previous for next frame
+    m_stabPrevLuma.swap(m_stabCurLuma);
+    m_stabPrevHalf.swap(m_stabCurHalf);
+
+    if (validPatches == 0) {
+        m_stabOffsetX *= 0.88f;
+        m_stabOffsetY *= 0.88f;
+        return;
+    }
+
+    // Scene cut / sudden flash rejection: gently center instead of snapping on a false vector
+    float avgErr = totalMeanErr / (float)validPatches;
+    if (avgErr > 28.0f) {
+        m_stabOffsetX *= 0.50f;
+        m_stabOffsetY *= 0.50f;
+        return;
+    }
+
+    // Take robust median across patches (ignores foreground moving subjects!)
+    std::sort(vecDx, vecDx + validPatches);
+    std::sort(vecDy, vecDy + validPatches);
+    float medDx = vecDx[validPatches / 2];
+    float medDy = vecDy[validPatches / 2];
+
+    // Convert motion from 96x54 thumb coordinates into full source video pixels
+    float frameDx = medDx * ((float)width / (float)W);
+    float frameDy = medDy * ((float)height / (float)H);
+
+    // Virtual gimbal high-pass shake filter with smooth soft-tanh border clamping
+    float stabZoom = (mode == STAB_STRONG) ? 1.18f : 1.10f;
+    float decay = (mode == STAB_STRONG) ? 0.94f : 0.87f;
+
+    // Max shift guaranteed to keep video covering 100% of viewRect with zero black edges
+    float maxShiftX = (float)width  * (stabZoom - 1.0f) / (2.0f * stabZoom) * 0.94f;
+    float maxShiftY = (float)height * (stabZoom - 1.0f) / (2.0f * stabZoom) * 0.94f;
+    if (maxShiftX < 2.0f) maxShiftX = 2.0f;
+    if (maxShiftY < 2.0f) maxShiftY = 2.0f;
+
+    float rawX = (m_stabOffsetX - frameDx) * decay;
+    float rawY = (m_stabOffsetY - frameDy) * decay;
+
+    m_stabOffsetX = maxShiftX * tanhf(rawX / maxShiftX);
+    m_stabOffsetY = maxShiftY * tanhf(rawY / maxShiftY);
+}
+
 void CVideoRenderer::ApplyDeinterlacing(uint8_t* pData, int width, int height) {
     DeinterlaceMode mode = m_deinterlaceMode.load();
     if (mode == DEINTERLACE_OFF || width <= 0 || height <= 2) return;
@@ -971,6 +1228,7 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
 
         sws_scale(swsCtx, frame->data, frame->linesize, 0, srcH, dstData, dstLinesize);
         ApplyDeinterlacing(m_frameData.data(), srcW, srcH);
+        UpdateStabilization(m_frameData.data(), srcW, srcH);
         ApplyColorAdjustments(m_frameData.data(), srcW, srcH);
         ApplyPixelShader(m_frameData.data(), srcW, srcH);
     }
@@ -1078,15 +1336,46 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
     int dw = viewRect.right - viewRect.left;
     int dh = viewRect.bottom - viewRect.top;
 
-    // KMPlayer Pan & Scan Zoom & Offsets
+    // KMPlayer Pan & Scan Zoom & Offsets + Real-Time Shaky Footage Stabilization
     float zoom = m_zoomFactor.load();
     int panX = m_panOffsetX.load();
     int panY = m_panOffsetY.load();
 
-    int targetW = (int)(dw * zoom);
-    int targetH = (int)(dh * zoom);
+    StabilizationMode stabMode = m_stabMode.load();
+    float stabZoom = 1.0f;
+    if (stabMode == STAB_SMOOTH) stabZoom = 1.10f;
+    else if (stabMode == STAB_STRONG) stabZoom = 1.18f;
+
+    float effZoom = zoom * stabZoom;
+    int targetW = (int)(dw * effZoom);
+    int targetH = (int)(dh * effZoom);
     int targetX = viewRect.left + (dw - targetW) / 2 + panX;
     int targetY = viewRect.top  + (dh - targetH) / 2 + panY;
+
+    if (stabMode != STAB_OFF && effW > 0 && effH > 0) {
+        float offX = m_stabOffsetX;
+        float offY = m_stabOffsetY;
+        // Align stabilizing vector with any active rotation or horizontal mirror
+        if (rot == 90) {
+            float tmp = offX; offX = -offY; offY = tmp;
+        } else if (rot == 180) {
+            offX = -offX; offY = -offY;
+        } else if (rot == 270) {
+            float tmp = offX; offX = offY; offY = -tmp;
+        }
+        if (flipH) offX = -offX;
+
+        int stabDestX = (int)roundf(offX * ((float)targetW / (float)effW));
+        int stabDestY = (int)roundf(offY * ((float)targetH / (float)effH));
+        targetX += stabDestX;
+        targetY += stabDestY;
+    }
+
+    int savedDC = SaveDC(hdc);
+    if (stabMode != STAB_OFF) {
+        // Clip overscanned stabilized frame cleanly to the video letterbox viewport (zero border bleed)
+        IntersectClipRect(hdc, viewRect.left, viewRect.top, viewRect.right, viewRect.bottom);
+    }
 
     if (flipH) {
         StretchDIBits(
@@ -1106,6 +1395,10 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
             &bmi,
             DIB_RGB_COLORS,
             SRCCOPY);
+    }
+
+    if (savedDC) {
+        RestoreDC(hdc, savedDC);
     }
 }
 
@@ -1127,6 +1420,9 @@ void CVideoRenderer::Cleanup() {
     m_prevFrameBuf.clear();
     m_prevFrameWidth = 0;
     m_prevFrameHeight = 0;
+    m_stabHasPrev = false;
+    m_stabOffsetX = 0.0f;
+    m_stabOffsetY = 0.0f;
 }
 
 bool CVideoRenderer::GetThumbnail(int outW, int outH, std::vector<uint8_t>& outBgra) {
