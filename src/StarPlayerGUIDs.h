@@ -15,6 +15,29 @@ DEFINE_GUID(CLSID_StarPlayerThumbnailProvider,
 DEFINE_GUID(CLSID_StarPlayerContextMenu,
     0x7f5a2c10, 0x6e3d, 0x4b8a, 0x9c, 0x21, 0x5d, 0x4e, 0x8f, 0x0a, 0x1b, 0x33);
 
+// StarPlayer WIC Image Bitmap Decoder CLSID: {9B4E2A11-7C3F-4D88-A612-3E91F0B4C805}
+DEFINE_GUID(CLSID_StarPlayerWicDecoder,
+    0x9b4e2a11, 0x7c3f, 0x4d88, 0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x05);
+
+// StarPlayer WIC Container Format GUID: {9B4E2A11-7C3F-4D88-A612-3E91F0B4C806}
+DEFINE_GUID(GUID_ContainerFormatStarFFmpeg,
+    0x9b4e2a11, 0x7c3f, 0x4d88, 0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x06);
+
+// StarPlayer Media Foundation Video Decoder MFT CLSID: {9B4E2A11-7C3F-4D88-A612-3E91F0B4C807}
+DEFINE_GUID(CLSID_StarPlayerMftVideoDecoder,
+    0x9b4e2a11, 0x7c3f, 0x4d88, 0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x07);
+
+// StarPlayer Media Foundation Audio Decoder MFT CLSID: {9B4E2A11-7C3F-4D88-A612-3E91F0B4C808}
+DEFINE_GUID(CLSID_StarPlayerMftAudioDecoder,
+    0x9b4e2a11, 0x7c3f, 0x4d88, 0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x08);
+
+// String forms for registry registration
+#define SZ_CLSID_WIC_DECODER       L"{9B4E2A11-7C3F-4D88-A612-3E91F0B4C805}"
+#define SZ_CONTAINER_STAR_FFMPEG   L"{9B4E2A11-7C3F-4D88-A612-3E91F0B4C806}"
+#define SZ_CLSID_MFT_VIDEO_DECODER L"{9B4E2A11-7C3F-4D88-A612-3E91F0B4C807}"
+#define SZ_CLSID_MFT_AUDIO_DECODER L"{9B4E2A11-7C3F-4D88-A612-3E91F0B4C808}"
+#define SZ_CATID_WIC_DECODERS      L"{7ED96837-96F0-4812-B211-F13C24117ED3}"
+
 // Windows Media Player Rich Preview Handler CLSID: {031EE060-67BC-460D-8847-E4A7C5E45A27}
 DEFINE_GUID(CLSID_WMPRichPreviewHandler,
     0x031ee060, 0x67bc, 0x460d, 0x88, 0x47, 0xe4, 0xa7, 0xc5, 0xe4, 0x5a, 0x27);

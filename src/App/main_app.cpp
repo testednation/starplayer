@@ -1,5 +1,6 @@
 #include "StarPlayerApp.h"
 #include "FFmpegDownloader.h"
+#include "../SystemCodecs.h"
 
 LONG g_cDllRef = 0;
 HMODULE g_hModule = NULL;
@@ -26,6 +27,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 return 0;
             } else if (_wcsicmp(pArgs[i], L"--download-ffmpeg") == 0) {
                 bool ok = FFmpegDownloader::DownloadAndInstallInline(NULL);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--install-codecs") == 0) {
+                std::wstring summary;
+                bool ok = SystemCodecs::ApplySelection(CODEC_ALL_NATIVE, summary);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsnicmp(pArgs[i], L"--apply-codecs=", 15) == 0) {
+                DWORD flags = (DWORD)_wtoi(pArgs[i] + 15);
+                std::wstring summary;
+                bool ok = SystemCodecs::ApplySelection(flags, summary);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--register-ffmpeg-path") == 0) {
+                std::wstring err;
+                bool ok = SystemCodecs::RegisterSystemFFmpegPath(SystemCodecs::GetAppDirectory(), err);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--uninstall-codecs") == 0) {
+                std::wstring summary;
+                SystemCodecs::UninstallAll(summary);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
+            } else if (_wcsicmp(pArgs[i], L"--test-wic") == 0) {
+                std::wstring report;
+                bool ok = SystemCodecs::TestWicCodecLive(report);
+                OutputDebugStringW((report + L"\n").c_str());
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;

@@ -56,6 +56,9 @@ set(WIN_LIBS
     urlmon
     wininet
     winmm
+    windowscodecs
+    mfplat
+    mfuuid
 )
 
 set(COMMON_SOURCES
@@ -67,6 +70,9 @@ set(COMMON_SOURCES
     src/PlayerEngine.cpp
     src/PreviewHandler.cpp
     src/ThumbnailProvider.cpp
+    src/WicDecoder.cpp
+    src/MftDecoder.cpp
+    src/SystemCodecs.cpp
     src/StarPlayer.rc
 )
 
@@ -100,6 +106,7 @@ add_executable(StarPlayer WIN32
     src/App/BookmarkDialog.cpp
     src/App/AudioCdDialog.cpp
     src/App/EqEditorDialog.cpp
+    src/App/CodecManagerDialog.cpp
     src/VisualizerPresets.cpp
     src/App/main_app.cpp
 )
@@ -121,7 +128,7 @@ add_executable(StarPlayerSetup WIN32
 )
 target_link_libraries(StarPlayerSetup PRIVATE ${WIN_LIBS})
 
-file(GLOB FFMPEG_DLLS "${FFMPEG_ROOT}/bin/*.dll")
+file(GLOB FFMPEG_DLLS "${FFMPEG_ROOT}/bin/av*.dll" "${FFMPEG_ROOT}/bin/sw*.dll")
 
 if(FFMPEG_DLLS)
     add_custom_command(TARGET StarPlayerShellExt POST_BUILD

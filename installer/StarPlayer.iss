@@ -51,6 +51,9 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"
 Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "wiccodecs"; Description: "Install Windows Imaging Component (&WIC) image codecs (WebP, AVIF, HEIC, JXL, EXR, PSD, QOI, DDS)"; GroupDescription: "System-wide codecs (for other Windows apps):"
+Name: "mftcodecs"; Description: "Install Windows &Media Foundation video/audio decoders (HEVC, AV1, VP9, Opus, FLAC, AC-3)"; GroupDescription: "System-wide codecs (for other Windows apps):"
+Name: "ffmpegpath"; Description: "Expose StarPlayer FFmpeg shared libraries to System &PATH"; GroupDescription: "System-wide codecs (for other Windows apps):"; Flags: unchecked
 
 [Files]
 ; --- Application ---
@@ -162,6 +165,9 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"; ValueType: string; ValueName: "{{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"; ValueData: "StarPlayer Video Thumbnail Provider"
 
 [Run]
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:wic ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: wiccodecs
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:mft ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: mftcodecs
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-ffmpeg-path"; Flags: runhidden; Tasks: ffmpegpath
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]

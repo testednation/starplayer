@@ -1,0 +1,72 @@
+#pragma once
+#include "Common.h"
+#include <wincodec.h>
+
+// ============================================================================
+// StarPlayer Native Windows Imaging Component (WIC) FFmpeg Bitmap Decoder
+// ============================================================================
+// Exposes StarPlayer's FFmpeg image codecs (WebP, AVIF, HEIC/HEIF, JPEG XL,
+// OpenEXR, QOI, PSD, DDS, HDR, PPM/PGM/PBM/PAM, TGA, JP2) to Windows Photos,
+// Explorer, MS Paint, Office, .NET/WPF, and all WIC-aware Windows software.
+// ============================================================================
+
+class CStarWicFrameDecode : public IWICBitmapFrameDecode {
+private:
+    LONG m_cRef;
+    UINT m_width;
+    UINT m_height;
+    std::vector<uint8_t> m_bgra; // top-down 32bpp BGRA (stride = m_width * 4)
+
+public:
+    CStarWicFrameDecode(UINT width, UINT height, std::vector<uint8_t>&& bgra);
+    ~CStarWicFrameDecode();
+
+    // IUnknown
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
+    IFACEMETHODIMP_(ULONG) AddRef() override;
+    IFACEMETHODIMP_(ULONG) Release() override;
+
+    // IWICBitmapSource
+    IFACEMETHODIMP GetSize(UINT* puiWidth, UINT* puiHeight) override;
+    IFACEMETHODIMP GetPixelFormat(WICPixelFormatGUID* pPixelFormat) override;
+    IFACEMETHODIMP GetResolution(double* pDpiX, double* pDpiY) override;
+    IFACEMETHODIMP CopyPalette(IWICPalette* pIPalette) override;
+    IFACEMETHODIMP CopyPixels(const WICRect* prc, UINT cbStride, UINT cbBufferSize, BYTE* pbBuffer) override;
+
+    // IWICBitmapFrameDecode
+    IFACEMETHODIMP GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader) override;
+    IFACEMETHODIMP GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount) override;
+    IFACEMETHODIMP GetThumbnail(IWICBitmapSource** ppIThumbnail) override;
+};
+
+class CStarWicDecoder : public IWICBitmapDecoder {
+private:
+    LONG m_cRef;
+    std::mutex m_lock;
+    std::vector<ComPtr<CStarWicFrameDecode>> m_frames;
+
+    bool DecodeMemoryBuffer(const std::vector<uint8_t>& data);
+    static bool MatchesSupportedMagic(const uint8_t* hdr, size_t len);
+
+public:
+    CStarWicDecoder();
+    ~CStarWicDecoder();
+
+    // IUnknown
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
+    IFACEMETHODIMP_(ULONG) AddRef() override;
+    IFACEMETHODIMP_(ULONG) Release() override;
+
+    // IWICBitmapDecoder
+    IFACEMETHODIMP QueryCapability(IStream* pIStream, DWORD* pdwCapability) override;
+    IFACEMETHODIMP Initialize(IStream* pIStream, WICDecodeOptions cacheOptions) override;
+    IFACEMETHODIMP GetContainerFormat(GUID* pguidContainerFormat) override;
+    IFACEMETHODIMP GetDecoderInfo(IWICBitmapDecoderInfo** ppIDecoderInfo) override;
+    IFACEMETHODIMP CopyPalette(IWICPalette* pIPalette) override;
+    IFACEMETHODIMP GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader) override;
+    IFACEMETHODIMP GetPreview(IWICBitmapSource** ppIBitmapSource) override;
+    IFACEMETHODIMP GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount) override;
+    IFACEMETHODIMP GetThumbnail(IWICBitmapSource** ppIThumbnail) override;
+    IFACEMETHODIMP GetFrameCount(UINT* pCount) override;
+    IFACEMETHODIMP GetFrame(UINT index, IWICBitmapFrameDecode** ppIBitmapFrame) override;
+};

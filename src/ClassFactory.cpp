@@ -2,6 +2,8 @@
 #include "PreviewHandler.h"
 #include "ThumbnailProvider.h"
 #include "ShellContextMenu.h"
+#include "WicDecoder.h"
+#include "MftDecoder.h"
 
 CClassFactory::CClassFactory(REFCLSID rclsid) : m_cRef(1), m_clsid(rclsid) {
     DllAddRef();
@@ -59,6 +61,27 @@ IFACEMETHODIMP CClassFactory::CreateInstance(IUnknown *pUnkOuter, REFIID riid, v
         if (!pMenu) return E_OUTOFMEMORY;
         HRESULT hr = pMenu->QueryInterface(riid, ppv);
         pMenu->Release();
+        return hr;
+    }
+    else if (m_clsid == CLSID_StarPlayerWicDecoder) {
+        CStarWicDecoder *pWic = new (std::nothrow) CStarWicDecoder();
+        if (!pWic) return E_OUTOFMEMORY;
+        HRESULT hr = pWic->QueryInterface(riid, ppv);
+        pWic->Release();
+        return hr;
+    }
+    else if (m_clsid == CLSID_StarPlayerMftVideoDecoder) {
+        CStarMftVideoDecoder *pMftV = new (std::nothrow) CStarMftVideoDecoder();
+        if (!pMftV) return E_OUTOFMEMORY;
+        HRESULT hr = pMftV->QueryInterface(riid, ppv);
+        pMftV->Release();
+        return hr;
+    }
+    else if (m_clsid == CLSID_StarPlayerMftAudioDecoder) {
+        CStarMftAudioDecoder *pMftA = new (std::nothrow) CStarMftAudioDecoder();
+        if (!pMftA) return E_OUTOFMEMORY;
+        HRESULT hr = pMftA->QueryInterface(riid, ppv);
+        pMftA->Release();
         return hr;
     }
 

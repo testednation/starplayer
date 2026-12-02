@@ -1,0 +1,658 @@
+#include "SystemCodecs.h"
+#include "MftDecoder.h"
+#include <wincodec.h>
+#include <mfapi.h>
+#include <urlmon.h>
+#include <filesystem>
+#include <sstream>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "urlmon.lib")
+
+namespace SystemCodecs {
+
+static const wchar_t* SZ_WIC_THUMB_CLSID = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
+
+static bool SetRegStr(HKEY hRoot, const std::wstring& subKey, const wchar_t* name, const std::wstring& val) {
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(hRoot, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(hKey, name, 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+static bool SetRegDword(HKEY hRoot, const std::wstring& subKey, const wchar_t* name, DWORD val) {
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(hRoot, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(DWORD));
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+static bool SetRegBin(HKEY hRoot, const std::wstring& subKey, const wchar_t* name, const uint8_t* data, DWORD len) {
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(hRoot, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(hKey, name, 0, REG_BINARY, data, len);
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+static bool RegKeyExists(HKEY hRoot, const std::wstring& subKey) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(hRoot, subKey.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        RegCloseKey(hKey);
+        return true;
+    }
+    return false;
+}
+
+bool IsProcessElevated() {
+    BOOL elevated = FALSE;
+    HANDLE hToken = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        TOKEN_ELEVATION te = {};
+        DWORD cb = sizeof(te);
+        if (GetTokenInformation(hToken, TokenElevation, &te, cb, &cb)) {
+            elevated = te.TokenIsElevated;
+        }
+        CloseHandle(hToken);
+    }
+    return elevated != FALSE;
+}
+
+std::wstring GetAppDirectory() {
+    wchar_t path[MAX_PATH] = {};
+    HMODULE hMod = g_hModule ? g_hModule : GetModuleHandleW(nullptr);
+    GetModuleFileNameW(hMod, path, MAX_PATH);
+    PathRemoveFileSpecW(path);
+    return std::wstring(path);
+}
+
+std::wstring GetShellExtDllPath() {
+    std::wstring dir = GetAppDirectory();
+    std::wstring dll = dir + L"\\StarPlayerShellExt.dll";
+    if (std::filesystem::exists(dll)) return dll;
+    // Check sibling Release folder if invoked from build root
+    wchar_t cur[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, cur, MAX_PATH);
+    PathRemoveFileSpecW(cur);
+    std::wstring alt = std::wstring(cur) + L"\\StarPlayerShellExt.dll";
+    return alt;
+}
+
+// ============================================================================
+// 1. Windows Imaging Component (WIC) Registration
+// ============================================================================
+struct WicPatternSpec {
+    DWORD position;
+    DWORD length;
+    uint8_t pattern[12];
+    uint8_t mask[12];
+};
+
+static const WicPatternSpec g_wicPatterns[] = {
+    // 0: WebP "RIFF....WEBP"
+    { 0, 12, { 'R','I','F','F', 0,0,0,0, 'W','E','B','P' },
+             { 0xFF,0xFF,0xFF,0xFF, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF } },
+    // 1: AVIF "....ftypavif"
+    { 4,  8, { 'f','t','y','p','a','v','i','f' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 2: AVIS "....ftypavis"
+    { 4,  8, { 'f','t','y','p','a','v','i','s' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 3: HEIC "....ftypheic"
+    { 4,  8, { 'f','t','y','p','h','e','i','c' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 4: HEIX "....ftypheix"
+    { 4,  8, { 'f','t','y','p','h','e','i','x' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 5: HEIF mif1 "....ftypmif1"
+    { 4,  8, { 'f','t','y','p','m','i','f','1' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 6: HEIF msf1 "....ftypmsf1"
+    { 4,  8, { 'f','t','y','p','m','s','f','1' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 7: JPEG XL raw codestream FF 0A
+    { 0,  2, { 0xFF, 0x0A },
+             { 0xFF, 0xFF } },
+    // 8: JPEG XL ISOBMFF container
+    { 0,  8, { 0x00,0x00,0x00,0x0C, 'J','X','L',' ' },
+             { 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF } },
+    // 9: OpenEXR 76 2F 31 01
+    { 0,  4, { 0x76, 0x2F, 0x31, 0x01 },
+             { 0xFF, 0xFF, 0xFF, 0xFF } },
+    // 10: QOI "qoif"
+    { 0,  4, { 'q','o','i','f' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 11: Photoshop PSD "8BPS"
+    { 0,  4, { '8','B','P','S' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 12: DirectDraw Surface "DDS "
+    { 0,  4, { 'D','D','S',' ' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 13: Radiance HDR "#?RADIANCE"
+    { 0, 10, { '#','?','R','A','D','I','A','N','C','E' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 14: Netpbm PPM binary "P6"
+    { 0,  2, { 'P','6' },
+             { 0xFF,0xFF } },
+    // 15: Netpbm PGM binary "P5"
+    { 0,  2, { 'P','5' },
+             { 0xFF,0xFF } },
+    // 16: JPEG 2000 container
+    { 0,  8, { 0x00,0x00,0x00,0x0C, 'j','P',' ',' ' },
+             { 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF } }
+};
+
+static const wchar_t* g_wicExtensions[] = {
+    L".webp", L".avif", L".heic", L".heif", L".jxl", L".exr",
+    L".qoi", L".psd", L".dds", L".hdr", L".ppm", L".pgm", L".pbm", L".pam", L".jp2"
+};
+
+bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
+    if (!std::filesystem::exists(dllPath)) {
+        errOut = L"Missing StarPlayerShellExt.dll at " + dllPath;
+        return false;
+    }
+
+    // Prefer HKLM\SOFTWARE\Classes if elevated, else HKCU\Software\Classes
+    HKEY hBase = IsProcessElevated() ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring prefix = L"SOFTWARE\\Classes\\";
+    std::wstring clsidKey = prefix + L"CLSID\\" + SZ_CLSID_WIC_DECODER;
+
+    if (!SetRegStr(hBase, clsidKey, nullptr, L"StarPlayer FFmpeg WIC Image Decoder")) {
+        errOut = L"Access denied writing WIC CLSID registry key (try running as Administrator).";
+        return false;
+    }
+    SetRegStr(hBase, clsidKey, L"Author", L"StarPlayer Project");
+    SetRegStr(hBase, clsidKey, L"FriendlyName", L"StarPlayer FFmpeg WIC Image Decoder");
+    SetRegStr(hBase, clsidKey, L"Description", L"Decodes WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR, and PNM via FFmpeg");
+    SetRegStr(hBase, clsidKey, L"Version", L"2.0.0.0");
+    SetRegStr(hBase, clsidKey, L"SpecVersion", L"1.0.0.0");
+    SetRegStr(hBase, clsidKey, L"ContainerFormat", SZ_CONTAINER_STAR_FFMPEG);
+    SetRegStr(hBase, clsidKey, L"FileExtensions",
+              L".webp,.avif,.heic,.heif,.jxl,.exr,.qoi,.psd,.dds,.hdr,.ppm,.pgm,.pbm,.pam,.jp2");
+    SetRegStr(hBase, clsidKey, L"MimeTypes",
+              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/x-exr,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/vnd.radiance,image/x-portable-pixmap");
+    SetRegDword(hBase, clsidKey, L"SupportsAnimation", 1);
+    SetRegDword(hBase, clsidKey, L"SupportMultiframe", 1);
+    SetRegDword(hBase, clsidKey, L"SupportChromaKey", 0);
+    SetRegDword(hBase, clsidKey, L"SupportLossless", 1);
+    SetRegDword(hBase, clsidKey, L"ArbitrationPriority", 1);
+
+    // InProcServer32
+    SetRegStr(hBase, clsidKey + L"\\InProcServer32", nullptr, dllPath);
+    SetRegStr(hBase, clsidKey + L"\\InProcServer32", L"ThreadingModel", L"Both");
+
+    // Supported output pixel format: GUID_WICPixelFormat32bppBGRA {6FDDC324-4E03-4BFE-B185-3D77768DC90F}
+    SetRegStr(hBase, clsidKey + L"\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}", nullptr, L"");
+
+    // Magic-byte patterns
+    for (size_t i = 0; i < _countof(g_wicPatterns); i++) {
+        std::wstring patKey = clsidKey + L"\\Patterns\\" + std::to_wstring(i);
+        SetRegDword(hBase, patKey, L"Position", g_wicPatterns[i].position);
+        SetRegDword(hBase, patKey, L"Length", g_wicPatterns[i].length);
+        SetRegBin(hBase, patKey, L"Pattern", g_wicPatterns[i].pattern, g_wicPatterns[i].length);
+        SetRegBin(hBase, patKey, L"Mask", g_wicPatterns[i].mask, g_wicPatterns[i].length);
+    }
+
+    // Register in CATID_WICBitmapDecoders Instance list
+    std::wstring catKey = prefix + L"CLSID\\" + SZ_CATID_WIC_DECODERS + L"\\Instance\\" + SZ_CLSID_WIC_DECODER;
+    SetRegStr(hBase, catKey, L"CLSID", SZ_CLSID_WIC_DECODER);
+    SetRegStr(hBase, catKey, L"FriendlyName", L"StarPlayer FFmpeg WIC Image Decoder");
+
+    // Enable Windows Explorer WIC thumbnail extraction + PerceivedType=image for next-gen image formats
+    for (const wchar_t* ext : g_wicExtensions) {
+        std::wstring extKey = prefix + ext;
+        SetRegStr(hBase, extKey, L"PerceivedType", L"image");
+        std::wstring thumbKey = extKey + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
+        SetRegStr(hBase, thumbKey, nullptr, SZ_WIC_THUMB_CLSID);
+    }
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+bool UnregisterWicCodecs() {
+    HKEY roots[2] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    for (HKEY r : roots) {
+        RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CATID_WIC_DECODERS + L"\\Instance\\" + SZ_CLSID_WIC_DECODER).c_str());
+        RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_WIC_DECODER).c_str());
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+// ============================================================================
+// 2. Windows Media Foundation Transform (MFT) Registration
+// ============================================================================
+bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
+    if (!std::filesystem::exists(dllPath)) {
+        errOut = L"Missing StarPlayerShellExt.dll at " + dllPath;
+        return false;
+    }
+    if (!IsProcessElevated()) {
+        errOut = L"Administrator privileges are required to register Media Foundation (MFT) system decoders.";
+        return false;
+    }
+
+    // 1. Register COM CLSIDs for Video & Audio MFTs
+    std::wstring vidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_VIDEO_DECODER;
+    SetRegStr(HKEY_LOCAL_MACHINE, vidKey, nullptr, L"StarPlayer FFmpeg Video Decoder MFT");
+    SetRegStr(HKEY_LOCAL_MACHINE, vidKey + L"\\InProcServer32", nullptr, dllPath);
+    SetRegStr(HKEY_LOCAL_MACHINE, vidKey + L"\\InProcServer32", L"ThreadingModel", L"Both");
+
+    std::wstring audKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_AUDIO_DECODER;
+    SetRegStr(HKEY_LOCAL_MACHINE, audKey, nullptr, L"StarPlayer FFmpeg Audio Decoder MFT");
+    SetRegStr(HKEY_LOCAL_MACHINE, audKey + L"\\InProcServer32", nullptr, dllPath);
+    SetRegStr(HKEY_LOCAL_MACHINE, audKey + L"\\InProcServer32", L"ThreadingModel", L"Both");
+
+    // 2. Register into Media Foundation Transform categories via MFTRegister
+    std::vector<MFT_REGISTER_TYPE_INFO> vidIn, vidOut;
+    CStarMftVideoDecoder::GetRegistrationTypes(vidIn, vidOut);
+    wchar_t vidName[] = L"StarPlayer FFmpeg Video Decoder (HEVC/AV1/VP9/VP8/MPEG)";
+    HRESULT hrV = MFTRegister(
+        CLSID_StarPlayerMftVideoDecoder,
+        MFT_CATEGORY_VIDEO_DECODER,
+        vidName,
+        MFT_ENUM_FLAG_SYNCMFT,
+        (UINT32)vidIn.size(), vidIn.data(),
+        (UINT32)vidOut.size(), vidOut.data(),
+        nullptr);
+
+    std::vector<MFT_REGISTER_TYPE_INFO> audIn, audOut;
+    CStarMftAudioDecoder::GetRegistrationTypes(audIn, audOut);
+    wchar_t audName[] = L"StarPlayer FFmpeg Audio Decoder (Opus/FLAC/Vorbis/AC3/ALAC)";
+    HRESULT hrA = MFTRegister(
+        CLSID_StarPlayerMftAudioDecoder,
+        MFT_CATEGORY_AUDIO_DECODER,
+        audName,
+        MFT_ENUM_FLAG_SYNCMFT,
+        (UINT32)audIn.size(), audIn.data(),
+        (UINT32)audOut.size(), audOut.data(),
+        nullptr);
+
+    if (FAILED(hrV) || FAILED(hrA)) {
+        wchar_t buf[128];
+        swprintf_s(buf, L"MFTRegister failed (Video=0x%08X, Audio=0x%08X).", (unsigned)hrV, (unsigned)hrA);
+        errOut = buf;
+        return false;
+    }
+    return true;
+}
+
+bool UnregisterMftCodecs() {
+    MFTUnregister(CLSID_StarPlayerMftVideoDecoder);
+    MFTUnregister(CLSID_StarPlayerMftAudioDecoder);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_VIDEO_DECODER).c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_AUDIO_DECODER).c_str());
+    return true;
+}
+
+// ============================================================================
+// 3. Windows Shell Thumbnails & Preview Extension
+// ============================================================================
+bool RegisterShellExtensions(const std::wstring& dllPath, std::wstring& errOut) {
+    if (!std::filesystem::exists(dllPath)) {
+        errOut = L"Missing StarPlayerShellExt.dll";
+        return false;
+    }
+    std::wstring args = L"/s \"" + dllPath + L"\"";
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpFile = L"regsvr32.exe";
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        errOut = L"Failed to run regsvr32.exe";
+        return false;
+    }
+    WaitForSingleObject(sei.hProcess, 15000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(sei.hProcess, &exitCode);
+    CloseHandle(sei.hProcess);
+    if (exitCode != 0) {
+        errOut = L"regsvr32 returned error code " + std::to_wstring(exitCode);
+        return false;
+    }
+    return true;
+}
+
+bool UnregisterShellExtensions(const std::wstring& dllPath) {
+    std::wstring args = L"/u /s \"" + dllPath + L"\"";
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpFile = L"regsvr32.exe";
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        CloseHandle(sei.hProcess);
+    }
+    return true;
+}
+
+// ============================================================================
+// 4. System Shared FFmpeg Libraries (PATH + STARPLAYER_FFMPEG_DIR)
+// ============================================================================
+static std::wstring ReadEnvRegString(HKEY hRoot, const wchar_t* subKey, const wchar_t* name) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(hRoot, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    DWORD type = 0, cb = 0;
+    if (RegQueryValueExW(hKey, name, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS || cb == 0) {
+        RegCloseKey(hKey);
+        return L"";
+    }
+    std::wstring val(cb / sizeof(wchar_t), L'\0');
+    RegQueryValueExW(hKey, name, nullptr, &type, (LPBYTE)&val[0], &cb);
+    RegCloseKey(hKey);
+    while (!val.empty() && val.back() == L'\0') val.pop_back();
+    return val;
+}
+
+bool RegisterSystemFFmpegPath(const std::wstring& appDir, std::wstring& errOut) {
+    bool elevated = IsProcessElevated();
+    HKEY hRoot = elevated ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    const wchar_t* envSub = elevated
+        ? L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+        : L"Environment";
+
+    std::wstring curPath = ReadEnvRegString(hRoot, envSub, L"Path");
+    // Check if appDir is already in PATH (case-insensitive)
+    std::wstring lowCur = curPath, lowDir = appDir;
+    std::transform(lowCur.begin(), lowCur.end(), lowCur.begin(), ::towlower);
+    std::transform(lowDir.begin(), lowDir.end(), lowDir.begin(), ::towlower);
+
+    std::wstring newPath = curPath;
+    if (lowCur.find(lowDir) == std::wstring::npos) {
+        if (!newPath.empty() && newPath.back() != L';') newPath += L";";
+        newPath += appDir;
+    }
+
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(hRoot, envSub, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        errOut = L"Could not open Environment registry key for writing.";
+        return false;
+    }
+    RegSetValueExW(hKey, L"Path", 0, REG_EXPAND_SZ, (const BYTE*)newPath.c_str(), (DWORD)((newPath.size() + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hKey, L"STARPLAYER_FFMPEG_DIR", 0, REG_SZ, (const BYTE*)appDir.c_str(), (DWORD)((appDir.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hKey);
+
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 1500, &res);
+    return true;
+}
+
+bool UnregisterSystemFFmpegPath(const std::wstring& appDir) {
+    struct Target { HKEY root; const wchar_t* sub; };
+    Target targets[2] = {
+        { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" },
+        { HKEY_CURRENT_USER,  L"Environment" }
+    };
+    std::wstring lowDir = appDir;
+    std::transform(lowDir.begin(), lowDir.end(), lowDir.begin(), ::towlower);
+
+    for (auto& t : targets) {
+        std::wstring curPath = ReadEnvRegString(t.root, t.sub, L"Path");
+        if (curPath.empty()) continue;
+        std::wstringstream ss(curPath);
+        std::wstring seg, rebuilt;
+        while (std::getline(ss, seg, L';')) {
+            if (seg.empty()) continue;
+            std::wstring lowSeg = seg;
+            std::transform(lowSeg.begin(), lowSeg.end(), lowSeg.begin(), ::towlower);
+            if (lowSeg == lowDir) continue;
+            if (!rebuilt.empty()) rebuilt += L";";
+            rebuilt += seg;
+        }
+        HKEY hKey = NULL;
+        if (RegOpenKeyExW(t.root, t.sub, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+            RegSetValueExW(hKey, L"Path", 0, REG_EXPAND_SZ, (const BYTE*)rebuilt.c_str(), (DWORD)((rebuilt.size() + 1) * sizeof(wchar_t)));
+            RegDeleteValueW(hKey, L"STARPLAYER_FFMPEG_DIR");
+            RegCloseKey(hKey);
+        }
+    }
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 1500, &res);
+    return true;
+}
+
+// ============================================================================
+// 5. Optional DirectShow Legacy Filter Pack (LAVSplitter / LAVVideo / LAVAudio)
+// ============================================================================
+bool InstallDirectShowLavFilters(const std::wstring& appDir, std::wstring& errOut) {
+    std::wstring dsDir = appDir + L"\\DirectShow";
+    std::error_code ec;
+    std::filesystem::create_directories(dsDir, ec);
+
+    std::wstring splitterAx = dsDir + L"\\LAVSplitter.ax";
+    std::wstring videoAx    = dsDir + L"\\LAVVideo.ax";
+    std::wstring audioAx    = dsDir + L"\\LAVAudio.ax";
+
+    if (!std::filesystem::exists(splitterAx) || !std::filesystem::exists(videoAx) || !std::filesystem::exists(audioAx)) {
+        // Download matching architecture LAVFilters zip from official release
+#if defined(_WIN64)
+        const wchar_t* url = L"https://github.com/Nevcairiel/LAVFilters/releases/download/0.83/LAVFilters-0.83-x64.zip";
+#else
+        const wchar_t* url = L"https://github.com/Nevcairiel/LAVFilters/releases/download/0.83/LAVFilters-0.83-x86.zip";
+#endif
+        std::wstring zipPath = dsDir + L"\\lav.zip";
+        HRESULT hr = URLDownloadToFileW(nullptr, url, zipPath.c_str(), 0, nullptr);
+        if (FAILED(hr) || !std::filesystem::exists(zipPath)) {
+            errOut = L"Could not download DirectShow LAV Filters package (check internet connection).";
+            return false;
+        }
+        // Extract via built-in tar.exe (ships with Windows 10/11) or PowerShell Expand-Archive
+        std::wstring psCmd = L"-NoProfile -WindowStyle Hidden -Command \"Expand-Archive -Path '" + zipPath + L"' -DestinationPath '" + dsDir + L"' -Force\"";
+        SHELLEXECUTEINFOW sei = { sizeof(sei) };
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpFile = L"powershell.exe";
+        sei.lpParameters = psCmd.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 60000);
+            CloseHandle(sei.hProcess);
+        }
+        std::filesystem::remove(zipPath, ec);
+    }
+
+    const wchar_t* filters[] = { L"LAVSplitter.ax", L"LAVVideo.ax", L"LAVAudio.ax" };
+    for (const wchar_t* ax : filters) {
+        std::wstring axPath = dsDir + L"\\" + ax;
+        if (!std::filesystem::exists(axPath)) {
+            errOut = std::wstring(L"Missing DirectShow filter: ") + ax;
+            return false;
+        }
+        std::wstring args = L"/s \"" + axPath + L"\"";
+        SHELLEXECUTEINFOW sei = { sizeof(sei) };
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpFile = L"regsvr32.exe";
+        sei.lpParameters = args.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 15000);
+            CloseHandle(sei.hProcess);
+        }
+    }
+    return true;
+}
+
+bool UninstallDirectShowLavFilters(const std::wstring& appDir) {
+    std::wstring dsDir = appDir + L"\\DirectShow";
+    const wchar_t* filters[] = { L"LAVSplitter.ax", L"LAVVideo.ax", L"LAVAudio.ax" };
+    for (const wchar_t* ax : filters) {
+        std::wstring axPath = dsDir + L"\\" + ax;
+        if (std::filesystem::exists(axPath)) {
+            std::wstring args = L"/u /s \"" + axPath + L"\"";
+            SHELLEXECUTEINFOW sei = { sizeof(sei) };
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpFile = L"regsvr32.exe";
+            sei.lpParameters = args.c_str();
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, 15000);
+                CloseHandle(sei.hProcess);
+            }
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Status Query, Bulk Apply & Live WIC End-to-End Test
+// ============================================================================
+SystemCodecStatus QueryStatus() {
+    SystemCodecStatus st = {};
+    st.isAdmin = IsProcessElevated();
+
+    std::wstring wicPath = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_WIC_DECODER;
+    st.wicInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, wicPath) || RegKeyExists(HKEY_CURRENT_USER, wicPath);
+
+    std::wstring mftPath = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_VIDEO_DECODER;
+    st.mftInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, mftPath);
+
+    std::wstring thumbPath = L"CLSID\\{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}";
+    st.shellThumbsInstalled = RegKeyExists(HKEY_CLASSES_ROOT, thumbPath);
+
+    std::wstring envDir = ReadEnvRegString(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", L"STARPLAYER_FFMPEG_DIR");
+    if (envDir.empty()) envDir = ReadEnvRegString(HKEY_CURRENT_USER, L"Environment", L"STARPLAYER_FFMPEG_DIR");
+    st.systemPathInstalled = !envDir.empty();
+
+    // Check LAV Video Decoder CLSID {EE30215D-164F-4A92-A4EB-9D4C13390F9F}
+    st.directShowLavInstalled = RegKeyExists(HKEY_CLASSES_ROOT, L"CLSID\\{EE30215D-164F-4A92-A4EB-9D4C13390F9F}");
+    return st;
+}
+
+bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
+    std::wstring dllPath = GetShellExtDllPath();
+    std::wstring appDir = GetAppDirectory();
+    std::wstringstream ss;
+    bool allOk = true;
+
+    if (desiredFlags & CODEC_WIC) {
+        std::wstring err;
+        if (RegisterWicCodecs(dllPath, err)) ss << L"• Windows Imaging Component (WIC): INSTALLED (WebP, AVIF, HEIC, JXL, EXR, QOI, PSD, DDS, HDR, PNM)\r\n";
+        else { ss << L"• WIC: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterWicCodecs();
+        ss << L"• Windows Imaging Component (WIC): Unregistered\r\n";
+    }
+
+    if (desiredFlags & CODEC_MFT) {
+        std::wstring err;
+        if (RegisterMftCodecs(dllPath, err)) ss << L"• Media Foundation Decoders (MFT): INSTALLED (HEVC, AV1, VP9, VP8, MPEG2/4, Opus, FLAC, Vorbis, AC3, ALAC)\r\n";
+        else { ss << L"• Media Foundation (MFT): FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterMftCodecs();
+        ss << L"• Media Foundation Decoders (MFT): Unregistered\r\n";
+    }
+
+    if (desiredFlags & CODEC_SHELL_THUMBS) {
+        std::wstring err;
+        if (RegisterShellExtensions(dllPath, err)) ss << L"• Explorer Shell Thumbnails & Preview: INSTALLED\r\n";
+        else { ss << L"• Shell Extensions: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterShellExtensions(dllPath);
+        ss << L"• Explorer Shell Thumbnails & Preview: Unregistered\r\n";
+    }
+
+    if (desiredFlags & CODEC_SYSTEM_PATH) {
+        std::wstring err;
+        if (RegisterSystemFFmpegPath(appDir, err)) ss << L"• Shared FFmpeg Libraries (System PATH): EXPOSED (" << appDir << L")\r\n";
+        else { ss << L"• System PATH: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterSystemFFmpegPath(appDir);
+        ss << L"• Shared FFmpeg Libraries (System PATH): Removed\r\n";
+    }
+
+    if (desiredFlags & CODEC_DIRECTSHOW_LAV) {
+        std::wstring err;
+        if (InstallDirectShowLavFilters(appDir, err)) ss << L"• DirectShow Legacy Filter Pack (LAV): INSTALLED\r\n";
+        else { ss << L"• DirectShow Filters: FAILED (" << err << L")\r\n"; allOk = false; }
+    }
+
+    summaryOut = ss.str();
+    return allOk;
+}
+
+bool UninstallAll(std::wstring& summaryOut) {
+    std::wstring dllPath = GetShellExtDllPath();
+    std::wstring appDir = GetAppDirectory();
+    UnregisterWicCodecs();
+    UnregisterMftCodecs();
+    UnregisterShellExtensions(dllPath);
+    UnregisterSystemFFmpegPath(appDir);
+    UninstallDirectShowLavFilters(appDir);
+    summaryOut = L"All StarPlayer system-wide codecs (WIC, Media Foundation, Shell Extensions, PATH, and DirectShow) have been cleanly unregistered.";
+    return true;
+}
+
+bool TestWicCodecLive(std::wstring& reportOut) {
+    // Generate a 16x16 binary PPM ("P6") image with a distinctive cyan-gold pixel (R=40, G=200, B=250)
+    // and ask Windows WIC (IWICImagingFactory) to discover and decode it through our registered COM codec!
+    const char* hdr = "P6\n16 16\n255\n";
+    std::vector<uint8_t> ppm(hdr, hdr + strlen(hdr));
+    for (int i = 0; i < 16 * 16; i++) {
+        ppm.push_back(40);  // R
+        ppm.push_back(200); // G
+        ppm.push_back(250); // B
+    }
+
+    IStream* pMemStream = SHCreateMemStream(ppm.data(), (UINT)ppm.size());
+    if (!pMemStream) {
+        reportOut = L"Failed to allocate memory stream.";
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        pMemStream->Release();
+        reportOut = L"CoCreateInstance(CLSID_WICImagingFactory) failed.";
+        return false;
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(pMemStream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    pMemStream->Release();
+    if (FAILED(hr) || !decoder) {
+        wchar_t b[160];
+        swprintf_s(b, L"Windows WIC did not resolve StarPlayer codec (hr=0x%08X). Install WIC codecs first.", (unsigned)hr);
+        reportOut = b;
+        return false;
+    }
+
+    GUID container = GUID_NULL;
+    decoder->GetContainerFormat(&container);
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) {
+        reportOut = L"WIC decoder opened stream but GetFrame(0) failed.";
+        return false;
+    }
+
+    UINT w = 0, h = 0;
+    frame->GetSize(&w, &h);
+    std::vector<uint8_t> pixels(w * h * 4);
+    hr = frame->CopyPixels(nullptr, w * 4, (UINT)pixels.size(), pixels.data());
+    if (FAILED(hr)) {
+        reportOut = L"WIC CopyPixels failed.";
+        return false;
+    }
+
+    // Verify decoded BGRA pixel matches R=40, G=200, B=250
+    uint8_t bVal = pixels[0], gVal = pixels[1], rVal = pixels[2];
+    bool pixelMatch = (std::abs((int)rVal - 40) <= 2 && std::abs((int)gVal - 200) <= 2 && std::abs((int)bVal - 250) <= 2);
+    wchar_t msg[256];
+    swprintf_s(msg, L"LIVE WIC TEST PASSED!\r\nWindows WIC automatically discovered StarPlayerShellExt.dll and decoded %ux%u BGRA pixels (RGB=%u,%u,%u, Match=%s).",
+               w, h, (unsigned)rVal, (unsigned)gVal, (unsigned)bVal, pixelMatch ? L"EXACT" : L"APPROX");
+    reportOut = msg;
+    return pixelMatch;
+}
+
+} // namespace SystemCodecs

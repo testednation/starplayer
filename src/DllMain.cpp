@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "ClassFactory.h"
+#include "SystemCodecs.h"
 
 LONG g_cDllRef = 0;
 HMODULE g_hModule = NULL;
@@ -49,6 +50,10 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv) {
 
     if (IsEqualCLSID(rclsid, CLSID_StarPlayerPreviewHandler) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerThumbnailProvider) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerContextMenu) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerWicDecoder) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoDecoder) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerMftAudioDecoder) ||
         IsEqualCLSID(rclsid, CLSID_WMPRichPreviewHandler)) {
         CClassFactory *pFactory = new (std::nothrow) CClassFactory(rclsid);
         if (!pFactory) return E_OUTOFMEMORY;
@@ -188,7 +193,37 @@ STDAPI DllUnregisterServer() {
     RegDeleteKeyW(HKEY_CLASSES_ROOT, (clsidThumbKey + L"\\InProcServer32").c_str());
     RegDeleteKeyW(HKEY_CLASSES_ROOT, clsidThumbKey.c_str());
 
+    // Also clean WIC & Media Foundation codec registrations on uninstall
+    SystemCodecs::UnregisterWicCodecs();
+    SystemCodecs::UnregisterMftCodecs();
+
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return S_OK;
+}
+
+// Standard regsvr32 /i:<cmd> hook for selective system codec registration:
+//   regsvr32 /s /i:wic StarPlayerShellExt.dll
+//   regsvr32 /s /i:mft StarPlayerShellExt.dll
+//   regsvr32 /s /i:codecs StarPlayerShellExt.dll
+//   regsvr32 /u /s /i:codecs StarPlayerShellExt.dll
+STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine) {
+    wchar_t modulePath[MAX_PATH] = {};
+    GetModuleFileNameW(g_hModule, modulePath, MAX_PATH);
+    std::wstring dllPath(modulePath);
+    std::wstring cmd = pszCmdLine ? pszCmdLine : L"";
+    std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::towlower);
+
+    bool wantWic = (cmd.find(L"wic") != std::wstring::npos || cmd.find(L"codecs") != std::wstring::npos || cmd.find(L"all") != std::wstring::npos);
+    bool wantMft = (cmd.find(L"mft") != std::wstring::npos || cmd.find(L"codecs") != std::wstring::npos || cmd.find(L"all") != std::wstring::npos);
+
+    std::wstring err;
+    if (bInstall) {
+        if (wantWic && !SystemCodecs::RegisterWicCodecs(dllPath, err)) return E_FAIL;
+        if (wantMft && !SystemCodecs::RegisterMftCodecs(dllPath, err)) return E_FAIL;
+    } else {
+        if (wantWic) SystemCodecs::UnregisterWicCodecs();
+        if (wantMft) SystemCodecs::UnregisterMftCodecs();
+    }
     return S_OK;
 }
 
