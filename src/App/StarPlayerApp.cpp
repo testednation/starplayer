@@ -17,6 +17,7 @@
 #include "EqEditorDialog.h"
 #include "AudioCdDialog.h"
 #include "CodecManagerDialog.h"
+#include "../SystemCodecs.h"
 #include "../VisualizerPresets.h"
 #include "../Version.h"
 #include "../resource.h"
@@ -4212,7 +4213,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6507, L"QuickTime A/V Controls...", L"Ctrl+K / F5");
     menu.AddSeparator(hToolsMenu);
     menu.AddItem(hToolsMenu, 6405, L"Download / Update FFmpeg Runtime...");
-    menu.AddItem(hToolsMenu, 6603, L"Install System Codecs (WIC / Media Foundation / DirectShow)...");
+    menu.AddItem(hToolsMenu, 6603, L"System Codecs, Shell Namespace, Alias && Open With...");
     menu.AddSeparator(hToolsMenu);
     menu.AddItem(hToolsMenu, 7001, L"Download Web Video / Audio...  (RealDownloader)", L"Ctrl+Shift+D");
     menu.AddSeparator(hToolsMenu);
@@ -4301,8 +4302,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hRoot, 6507, L"Control Center (Box)...", L"F5", CQuickControlDialog::IsOpen());
     menu.AddItem(hRoot, 6404, L"MediaInfo Inspector...", L"Ctrl+F1");
     menu.AddSeparator(hRoot);
-    menu.AddItem(hRoot, 6601, L"Register Explorer 'Play with StarPlayer'");
-    menu.AddItem(hRoot, 6603, L"Install System Codecs (WIC / MF / DirectShow)...");
+    menu.AddItem(hRoot, 6601, L"Register Explorer 'Play with StarPlayer' && Open With");
+    menu.AddItem(hRoot, 6603, L"System Codecs, Shell Namespace && 'starplayer' Alias...");
     menu.AddItem(hRoot, 6999, L"Exit", L"Alt+F4");
 
     menu.Track(m_hwnd, screenX, screenY);
@@ -4416,6 +4417,11 @@ void CStarPlayerApp::RegisterFileAssociations() {
     }
 
     // Notify Windows Shell that associations changed
+    {
+        std::wstring err;
+        SystemCodecs::RegisterOpenWithMediaPlayer(exePath, err);
+        SystemCodecs::RegisterStarPlayerAlias(exePath, err);
+    }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
 }
 

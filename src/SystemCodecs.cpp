@@ -1,9 +1,11 @@
 #include "SystemCodecs.h"
 #include "MftDecoder.h"
+#include "Version.h"
 #include <wincodec.h>
 #include <mfapi.h>
 #include <urlmon.h>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 
 #pragma comment(lib, "mfplat.lib")
@@ -172,7 +174,7 @@ bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     SetRegStr(hBase, clsidKey, L"Author", L"StarPlayer Project");
     SetRegStr(hBase, clsidKey, L"FriendlyName", L"StarPlayer FFmpeg WIC Image Decoder");
     SetRegStr(hBase, clsidKey, L"Description", L"Decodes WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR, and PNM via FFmpeg");
-    SetRegStr(hBase, clsidKey, L"Version", L"2.0.0.0");
+    SetRegStr(hBase, clsidKey, L"Version", STARPLAYER_VERSION_WSTR);
     SetRegStr(hBase, clsidKey, L"SpecVersion", L"1.0.0.0");
     SetRegStr(hBase, clsidKey, L"ContainerFormat", SZ_CONTAINER_STAR_FFMPEG);
     SetRegStr(hBase, clsidKey, L"FileExtensions",
@@ -504,6 +506,240 @@ bool UninstallDirectShowLavFilters(const std::wstring& appDir) {
 }
 
 // ============================================================================
+// 6. Windows Explorer Shell Namespace Extension ("StarPlayer" in This PC & Sidebar)
+// ============================================================================
+bool RegisterShellNamespace(const std::wstring& dllPath, const std::wstring& exePath, std::wstring& errOut) {
+    if (!std::filesystem::exists(dllPath)) {
+        errOut = L"Missing StarPlayerShellExt.dll at " + dllPath;
+        return false;
+    }
+
+    HKEY hBase = IsProcessElevated() ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_SHELL_NAMESPACE;
+
+    if (!SetRegStr(hBase, clsidKey, nullptr, L"StarPlayer")) {
+        errOut = L"Failed to write Shell Namespace CLSID key.";
+        return false;
+    }
+    SetRegStr(hBase, clsidKey, L"InfoTip", L"StarPlayer Media Library — Recent Media & Quick Actions");
+    SetRegDword(hBase, clsidKey, L"System.IsPinnedToNameSpaceTree", 1);
+    SetRegDword(hBase, clsidKey, L"SortOrderIndex", 0x42);
+
+    std::wstring iconVal = exePath + L",0";
+    SetRegStr(hBase, clsidKey + L"\\DefaultIcon", nullptr, iconVal);
+    SetRegStr(hBase, clsidKey + L"\\InProcServer32", nullptr, dllPath);
+    SetRegStr(hBase, clsidKey + L"\\InProcServer32", L"ThreadingModel", L"Apartment");
+
+    // SFGAO_FOLDER (0x20000000) | SFGAO_BROWSABLE (0x08000000) | SFGAO_CANLINK (0x00000004)
+    SetRegDword(hBase, clsidKey + L"\\ShellFolder", L"Attributes", 0x28000004);
+    SetRegDword(hBase, clsidKey + L"\\ShellFolder", L"FolderValueFlags", 0x28);
+
+    // Mount in This PC (MyComputer) and Explorer Sidebar (Desktop)
+    std::wstring myCompNs = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\") + SZ_CLSID_SHELL_NAMESPACE;
+    std::wstring deskNs   = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace\\") + SZ_CLSID_SHELL_NAMESPACE;
+    SetRegStr(hBase, myCompNs, nullptr, L"StarPlayer");
+    SetRegStr(hBase, deskNs, nullptr, L"StarPlayer");
+
+    if (IsProcessElevated()) {
+        SetRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+                  SZ_CLSID_SHELL_NAMESPACE, L"StarPlayer Shell Namespace");
+    }
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+bool UnregisterShellNamespace() {
+    HKEY roots[2] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    for (HKEY r : roots) {
+        RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\") + SZ_CLSID_SHELL_NAMESPACE).c_str());
+        RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace\\") + SZ_CLSID_SHELL_NAMESPACE).c_str());
+        RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_SHELL_NAMESPACE).c_str());
+    }
+    HKEY hApp = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", 0, KEY_SET_VALUE, &hApp) == ERROR_SUCCESS) {
+        RegDeleteValueW(hApp, SZ_CLSID_SHELL_NAMESPACE);
+        RegCloseKey(hApp);
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+// ============================================================================
+// 7. "starplayer" Command Alias (App Paths + WindowsApps CLI Shim)
+// ============================================================================
+static std::wstring GetAliasShimPath() {
+    wchar_t localApp[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localApp))) {
+        return std::wstring(localApp) + L"\\Microsoft\\WindowsApps\\starplayer.cmd";
+    }
+    return L"";
+}
+
+bool RegisterStarPlayerAlias(const std::wstring& exePath, std::wstring& errOut) {
+    if (!std::filesystem::exists(exePath)) {
+        errOut = L"Missing StarPlayer.exe at " + exePath;
+        return false;
+    }
+    std::wstring appDir = std::filesystem::path(exePath).parent_path().wstring();
+
+    // 1. Register Windows App Paths (enables Win+R -> "starplayer", Start-Process starplayer)
+    HKEY hBase = IsProcessElevated() ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring appPathKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\starplayer.exe";
+    SetRegStr(hBase, appPathKey, nullptr, exePath);
+    SetRegStr(hBase, appPathKey, L"Path", appDir);
+    if (hBase == HKEY_LOCAL_MACHINE) {
+        // Also mirror in HKCU so non-elevated lookups resolve identically
+        SetRegStr(HKEY_CURRENT_USER, appPathKey, nullptr, exePath);
+        SetRegStr(HKEY_CURRENT_USER, appPathKey, L"Path", appDir);
+    }
+
+    // 2. Create starplayer.cmd alias inside %LOCALAPPDATA%\Microsoft\WindowsApps
+    //    (already on PATH in Windows 10/11, so "starplayer" works immediately in cmd/PowerShell!)
+    std::wstring shimPath = GetAliasShimPath();
+    if (!shimPath.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(shimPath).parent_path(), ec);
+        std::string exeUtf8 = WideToUtf8(exePath);
+        std::ofstream ofs(std::filesystem::path(shimPath), std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "@echo off\r\n";
+            ofs << "start \"\" \"" << exeUtf8 << "\" %*\r\n";
+            ofs.close();
+        }
+    }
+    return true;
+}
+
+bool UnregisterStarPlayerAlias() {
+    HKEY roots[2] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    for (HKEY r : roots) {
+        RegDeleteTreeW(r, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\starplayer.exe");
+    }
+    std::wstring shimPath = GetAliasShimPath();
+    if (!shimPath.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(shimPath, ec);
+    }
+    return true;
+}
+
+// ============================================================================
+// 8. Register StarPlayer as a Media Player in Windows "Open With" & Default Apps
+// ============================================================================
+static const wchar_t* g_mediaExtensions[] = {
+    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".wmv", L".ts",
+    L".m2ts", L".mts", L".vob", L".ogv", L".3gp", L".3g2", L".f4v", L".m4v",
+    L".mpg", L".mpeg", L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
+    L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
+    L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr",
+    L".shn", L".mka", L".ac3", L".dts", L".dtshd", L".eac3",
+    L".m3u", L".m3u8", L".pls", L".xspf"
+};
+
+static const wchar_t* g_mediaMimeTypes[] = {
+    L"video/mp4", L"video/x-matroska", L"video/webm", L"video/x-msvideo",
+    L"video/quicktime", L"video/x-ms-wmv", L"video/mpeg", L"video/x-flv",
+    L"video/mp2t", L"video/3gpp", L"audio/mpeg", L"audio/flac", L"audio/wav",
+    L"audio/ogg", L"audio/aac", L"audio/mp4", L"audio/opus", L"audio/x-ms-wma"
+};
+
+bool RegisterOpenWithMediaPlayer(const std::wstring& exePath, std::wstring& errOut) {
+    if (!std::filesystem::exists(exePath)) {
+        errOut = L"Missing StarPlayer.exe at " + exePath;
+        return false;
+    }
+
+    std::wstring openCmd = L"\"" + exePath + L"\" \"%1\"";
+    std::wstring iconVal = exePath + L",0";
+
+    // Register in HKLM (if elevated) AND HKCU so Windows Open With & Default Apps see it immediately
+    std::vector<HKEY> roots = { HKEY_CURRENT_USER };
+    if (IsProcessElevated()) roots.insert(roots.begin(), HKEY_LOCAL_MACHINE);
+
+    for (HKEY hRoot : roots) {
+        // 1. ProgID: StarPlayer.MediaFile
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\StarPlayer.MediaFile", nullptr, L"StarPlayer Media File");
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\StarPlayer.MediaFile", L"FriendlyTypeName", L"StarPlayer Media File");
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\StarPlayer.MediaFile\\DefaultIcon", nullptr, iconVal);
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\StarPlayer.MediaFile\\shell\\open", L"FriendlyAppName", L"StarPlayer Media Player");
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\StarPlayer.MediaFile\\shell\\open\\command", nullptr, openCmd);
+
+        // 2. Applications\StarPlayer.exe (the official Windows "Open With" registration)
+        std::wstring appKey = L"SOFTWARE\\Classes\\Applications\\StarPlayer.exe";
+        SetRegStr(hRoot, appKey, L"FriendlyAppName", L"StarPlayer Media Player");
+        SetRegStr(hRoot, appKey + L"\\DefaultIcon", nullptr, iconVal);
+        SetRegStr(hRoot, appKey + L"\\shell\\open", L"FriendlyAppName", L"StarPlayer Media Player");
+        SetRegStr(hRoot, appKey + L"\\shell\\open\\command", nullptr, openCmd);
+
+        for (const wchar_t* ext : g_mediaExtensions) {
+            SetRegStr(hRoot, appKey + L"\\SupportedTypes", ext, L"");
+            SetRegStr(hRoot, std::wstring(L"SOFTWARE\\Classes\\") + ext + L"\\OpenWithList\\StarPlayer.exe", nullptr, L"");
+            HKEY hOwp = NULL;
+            std::wstring owpKey = std::wstring(L"SOFTWARE\\Classes\\") + ext + L"\\OpenWithProgids";
+            if (RegCreateKeyExW(hRoot, owpKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hOwp, nullptr) == ERROR_SUCCESS) {
+                RegSetValueExW(hOwp, L"StarPlayer.MediaFile", 0, REG_NONE, nullptr, 0);
+                RegCloseKey(hOwp);
+            }
+        }
+
+        // 3. SystemFileAssociations\video & audio OpenWithList
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\SystemFileAssociations\\video\\OpenWithList\\StarPlayer.exe", nullptr, L"");
+        SetRegStr(hRoot, L"SOFTWARE\\Classes\\SystemFileAssociations\\audio\\OpenWithList\\StarPlayer.exe", nullptr, L"");
+
+        // 4. Default Programs / RegisteredApplications Capabilities
+        std::wstring capKey = L"SOFTWARE\\StarPlayer\\Capabilities";
+        SetRegStr(hRoot, capKey, L"ApplicationName", L"StarPlayer Media Player");
+        SetRegStr(hRoot, capKey, L"ApplicationDescription",
+                  L"Native Direct3D 11 & FFmpeg media player with Dolby 3D Spatial Sound, real-time video stabilization, TrueTheater, and LosslessCut trimming.");
+        SetRegStr(hRoot, capKey, L"ApplicationIcon", iconVal);
+        for (const wchar_t* ext : g_mediaExtensions) {
+            SetRegStr(hRoot, capKey + L"\\FileAssociations", ext, L"StarPlayer.MediaFile");
+        }
+        for (const wchar_t* mime : g_mediaMimeTypes) {
+            SetRegStr(hRoot, capKey + L"\\MIMEAssociations", mime, L"StarPlayer.MediaFile");
+        }
+        SetRegStr(hRoot, capKey + L"\\URLAssociations", L"mms",  L"StarPlayer.MediaFile");
+        SetRegStr(hRoot, capKey + L"\\URLAssociations", L"rtsp", L"StarPlayer.MediaFile");
+        SetRegStr(hRoot, capKey + L"\\URLAssociations", L"rtmp", L"StarPlayer.MediaFile");
+        SetRegStr(hRoot, L"SOFTWARE\\RegisteredApplications", L"StarPlayer", L"Software\\StarPlayer\\Capabilities");
+
+        // 5. Windows Clients\Media\StarPlayer (registers as an official Media Player in Default Apps)
+        std::wstring mediaClient = L"SOFTWARE\\Clients\\Media\\StarPlayer";
+        SetRegStr(hRoot, mediaClient, nullptr, L"StarPlayer Media Player");
+        SetRegStr(hRoot, mediaClient + L"\\DefaultIcon", nullptr, iconVal);
+        SetRegStr(hRoot, mediaClient + L"\\shell\\open\\command", nullptr, L"\"" + exePath + L"\"");
+        SetRegStr(hRoot, mediaClient + L"\\Capabilities", L"ApplicationName", L"StarPlayer Media Player");
+        SetRegStr(hRoot, mediaClient + L"\\Capabilities", L"ApplicationDescription",
+                  L"Native Direct3D 11 & FFmpeg media player with Dolby 3D, TrueTheater, and video stabilization.");
+        for (const wchar_t* ext : g_mediaExtensions) {
+            SetRegStr(hRoot, mediaClient + L"\\Capabilities\\FileAssociations", ext, L"StarPlayer.MediaFile");
+        }
+    }
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+bool UnregisterOpenWithMediaPlayer() {
+    HKEY roots[2] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    for (HKEY r : roots) {
+        RegDeleteTreeW(r, L"SOFTWARE\\Classes\\Applications\\StarPlayer.exe");
+        RegDeleteTreeW(r, L"SOFTWARE\\Classes\\SystemFileAssociations\\video\\OpenWithList\\StarPlayer.exe");
+        RegDeleteTreeW(r, L"SOFTWARE\\Classes\\SystemFileAssociations\\audio\\OpenWithList\\StarPlayer.exe");
+        RegDeleteTreeW(r, L"SOFTWARE\\StarPlayer\\Capabilities");
+        RegDeleteTreeW(r, L"SOFTWARE\\Clients\\Media\\StarPlayer");
+        HKEY hRegApp = NULL;
+        if (RegOpenKeyExW(r, L"SOFTWARE\\RegisteredApplications", 0, KEY_SET_VALUE, &hRegApp) == ERROR_SUCCESS) {
+            RegDeleteValueW(hRegApp, L"StarPlayer");
+            RegCloseKey(hRegApp);
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+// ============================================================================
 // Status Query, Bulk Apply & Live WIC End-to-End Test
 // ============================================================================
 SystemCodecStatus QueryStatus() {
@@ -525,12 +761,22 @@ SystemCodecStatus QueryStatus() {
 
     // Check LAV Video Decoder CLSID {EE30215D-164F-4A92-A4EB-9D4C13390F9F}
     st.directShowLavInstalled = RegKeyExists(HKEY_CLASSES_ROOT, L"CLSID\\{EE30215D-164F-4A92-A4EB-9D4C13390F9F}");
+
+    std::wstring nsPath = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace\\") + SZ_CLSID_SHELL_NAMESPACE;
+    st.shellNamespaceInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, nsPath) || RegKeyExists(HKEY_CURRENT_USER, nsPath);
+
+    std::wstring appPathKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\starplayer.exe";
+    st.cliAliasInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, appPathKey) || RegKeyExists(HKEY_CURRENT_USER, appPathKey);
+
+    std::wstring owPath = L"SOFTWARE\\Classes\\Applications\\StarPlayer.exe";
+    st.openWithMediaInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, owPath) || RegKeyExists(HKEY_CURRENT_USER, owPath);
     return st;
 }
 
 bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
     std::wstring dllPath = GetShellExtDllPath();
     std::wstring appDir = GetAppDirectory();
+    std::wstring exePath = appDir + L"\\StarPlayer.exe";
     std::wstringstream ss;
     bool allOk = true;
 
@@ -570,6 +816,33 @@ bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
         ss << L"• Shared FFmpeg Libraries (System PATH): Removed\r\n";
     }
 
+    if (desiredFlags & CODEC_SHELL_NAMESPACE) {
+        std::wstring err;
+        if (RegisterShellNamespace(dllPath, exePath, err)) ss << L"• Explorer Shell Namespace ('StarPlayer' in This PC & Sidebar): INSTALLED\r\n";
+        else { ss << L"• Shell Namespace: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterShellNamespace();
+        ss << L"• Explorer Shell Namespace: Removed\r\n";
+    }
+
+    if (desiredFlags & CODEC_CLI_ALIAS) {
+        std::wstring err;
+        if (RegisterStarPlayerAlias(exePath, err)) ss << L"• Command Alias ('starplayer' in Run/CMD/PowerShell): INSTALLED\r\n";
+        else { ss << L"• Command Alias: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterStarPlayerAlias();
+        ss << L"• Command Alias ('starplayer'): Removed\r\n";
+    }
+
+    if (desiredFlags & CODEC_OPEN_WITH_MEDIA) {
+        std::wstring err;
+        if (RegisterOpenWithMediaPlayer(exePath, err)) ss << L"• Open With & Default Media Player Registration: INSTALLED\r\n";
+        else { ss << L"• Open With Media Player: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterOpenWithMediaPlayer();
+        ss << L"• Open With & Default Media Player Registration: Removed\r\n";
+    }
+
     if (desiredFlags & CODEC_DIRECTSHOW_LAV) {
         std::wstring err;
         if (InstallDirectShowLavFilters(appDir, err)) ss << L"• DirectShow Legacy Filter Pack (LAV): INSTALLED\r\n";
@@ -587,8 +860,11 @@ bool UninstallAll(std::wstring& summaryOut) {
     UnregisterMftCodecs();
     UnregisterShellExtensions(dllPath);
     UnregisterSystemFFmpegPath(appDir);
+    UnregisterShellNamespace();
+    UnregisterStarPlayerAlias();
+    UnregisterOpenWithMediaPlayer();
     UninstallDirectShowLavFilters(appDir);
-    summaryOut = L"All StarPlayer system-wide codecs (WIC, Media Foundation, Shell Extensions, PATH, and DirectShow) have been cleanly unregistered.";
+    summaryOut = L"All StarPlayer system codecs, Explorer Shell Namespace, 'starplayer' alias, and Open With registrations have been cleanly removed.";
     return true;
 }
 

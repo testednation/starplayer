@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v2.0.0 (Build 20261201)
+;  StarPlayer Inno Setup installer  –  v2.1.0 (Build 20261202)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,8 +16,8 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "2.0.0"
-#define MyAppBuild "20261201"
+#define MyAppVersion "2.1.0"
+#define MyAppBuild "20261202"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitflic.ru/project/starware/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -51,6 +51,9 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"
 Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "shellnamespace"; Description: "Add 'StarPlayer' virtual folder to Windows Explorer (&This PC && Sidebar Shell Namespace)"; GroupDescription: "Windows Shell && Open With integration:"
+Name: "clialias"; Description: "Register '&starplayer' command alias (Win+R, Command Prompt && PowerShell)"; GroupDescription: "Windows Shell && Open With integration:"
+Name: "openwithmedia"; Description: "Register StarPlayer as a Media Player in Windows '&Open With' && Default Apps"; GroupDescription: "Windows Shell && Open With integration:"
 Name: "wiccodecs"; Description: "Install Windows Imaging Component (&WIC) image codecs (WebP, AVIF, HEIC, JXL, EXR, PSD, QOI, DDS)"; GroupDescription: "System-wide codecs (for other Windows apps):"
 Name: "mftcodecs"; Description: "Install Windows &Media Foundation video/audio decoders (HEVC, AV1, VP9, Opus, FLAC, AC-3)"; GroupDescription: "System-wide codecs (for other Windows apps):"
 Name: "ffmpegpath"; Description: "Expose StarPlayer FFmpeg shared libraries to System &PATH"; GroupDescription: "System-wide codecs (for other Windows apps):"; Flags: unchecked
@@ -165,10 +168,16 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"; ValueType: string; ValueName: "{{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"; ValueData: "StarPlayer Video Thumbnail Provider"
 
 [Run]
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:namespace ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: shellnamespace
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-alias"; Flags: runhidden; Tasks: clialias
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-openwith"; Flags: runhidden; Tasks: openwithmedia
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:wic ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: wiccodecs
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:mft ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: mftcodecs
 Filename: "{app}\{#MyAppExe}"; Parameters: "--register-ffmpeg-path"; Flags: runhidden; Tasks: ffmpegpath
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExe}"; Parameters: "--uninstall-codecs"; Flags: runhidden; RunOnceId: "StarPlayerUninstallIntegration"
 
 [UninstallDelete]
 ; User caches created at runtime (radio directory cache, extracted CD tracks)

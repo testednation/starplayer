@@ -4,6 +4,7 @@
 #include "ShellContextMenu.h"
 #include "WicDecoder.h"
 #include "MftDecoder.h"
+#include "ShellNamespace.h"
 
 CClassFactory::CClassFactory(REFCLSID rclsid) : m_cRef(1), m_clsid(rclsid) {
     DllAddRef();
@@ -82,6 +83,13 @@ IFACEMETHODIMP CClassFactory::CreateInstance(IUnknown *pUnkOuter, REFIID riid, v
         if (!pMftA) return E_OUTOFMEMORY;
         HRESULT hr = pMftA->QueryInterface(riid, ppv);
         pMftA->Release();
+        return hr;
+    }
+    else if (m_clsid == CLSID_StarPlayerNamespace) {
+        CStarShellNamespace *pNs = new (std::nothrow) CStarShellNamespace();
+        if (!pNs) return E_OUTOFMEMORY;
+        HRESULT hr = pNs->QueryInterface(riid, ppv);
+        pNs->Release();
         return hr;
     }
 

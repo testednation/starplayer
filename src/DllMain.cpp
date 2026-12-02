@@ -54,6 +54,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv) {
         IsEqualCLSID(rclsid, CLSID_StarPlayerWicDecoder) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoDecoder) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftAudioDecoder) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerNamespace) ||
         IsEqualCLSID(rclsid, CLSID_WMPRichPreviewHandler)) {
         CClassFactory *pFactory = new (std::nothrow) CClassFactory(rclsid);
         if (!pFactory) return E_OUTOFMEMORY;
@@ -193,36 +194,46 @@ STDAPI DllUnregisterServer() {
     RegDeleteKeyW(HKEY_CLASSES_ROOT, (clsidThumbKey + L"\\InProcServer32").c_str());
     RegDeleteKeyW(HKEY_CLASSES_ROOT, clsidThumbKey.c_str());
 
-    // Also clean WIC & Media Foundation codec registrations on uninstall
+    // Also clean WIC, Media Foundation & Shell Namespace registrations on uninstall
     SystemCodecs::UnregisterWicCodecs();
     SystemCodecs::UnregisterMftCodecs();
+    SystemCodecs::UnregisterShellNamespace();
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return S_OK;
 }
 
-// Standard regsvr32 /i:<cmd> hook for selective system codec registration:
-//   regsvr32 /s /i:wic StarPlayerShellExt.dll
-//   regsvr32 /s /i:mft StarPlayerShellExt.dll
-//   regsvr32 /s /i:codecs StarPlayerShellExt.dll
-//   regsvr32 /u /s /i:codecs StarPlayerShellExt.dll
+// Standard regsvr32 /i:<cmd> hook for selective system codec & namespace registration:
+//   regsvr32 /s /n /i:wic StarPlayerShellExt.dll
+//   regsvr32 /s /n /i:mft StarPlayerShellExt.dll
+//   regsvr32 /s /n /i:namespace StarPlayerShellExt.dll
+//   regsvr32 /s /n /i:codecs StarPlayerShellExt.dll
+//   regsvr32 /u /s /n /i:all StarPlayerShellExt.dll
 STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine) {
     wchar_t modulePath[MAX_PATH] = {};
     GetModuleFileNameW(g_hModule, modulePath, MAX_PATH);
     std::wstring dllPath(modulePath);
+    wchar_t dirPath[MAX_PATH] = {};
+    wcscpy_s(dirPath, modulePath);
+    PathRemoveFileSpecW(dirPath);
+    std::wstring exePath = std::wstring(dirPath) + L"\\StarPlayer.exe";
+
     std::wstring cmd = pszCmdLine ? pszCmdLine : L"";
     std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::towlower);
 
     bool wantWic = (cmd.find(L"wic") != std::wstring::npos || cmd.find(L"codecs") != std::wstring::npos || cmd.find(L"all") != std::wstring::npos);
     bool wantMft = (cmd.find(L"mft") != std::wstring::npos || cmd.find(L"codecs") != std::wstring::npos || cmd.find(L"all") != std::wstring::npos);
+    bool wantNs  = (cmd.find(L"namespace") != std::wstring::npos || cmd.find(L"all") != std::wstring::npos);
 
     std::wstring err;
     if (bInstall) {
         if (wantWic && !SystemCodecs::RegisterWicCodecs(dllPath, err)) return E_FAIL;
         if (wantMft && !SystemCodecs::RegisterMftCodecs(dllPath, err)) return E_FAIL;
+        if (wantNs  && !SystemCodecs::RegisterShellNamespace(dllPath, exePath, err)) return E_FAIL;
     } else {
         if (wantWic) SystemCodecs::UnregisterWicCodecs();
         if (wantMft) SystemCodecs::UnregisterMftCodecs();
+        if (wantNs)  SystemCodecs::UnregisterShellNamespace();
     }
     return S_OK;
 }

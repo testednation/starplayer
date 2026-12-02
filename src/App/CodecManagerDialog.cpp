@@ -12,6 +12,9 @@ enum {
     IDC_CM_CHK_SHELL     = 3003,
     IDC_CM_CHK_PATH      = 3004,
     IDC_CM_CHK_DSHOW_LAV = 3005,
+    IDC_CM_CHK_NAMESPACE = 3006,
+    IDC_CM_CHK_ALIAS     = 3007,
+    IDC_CM_CHK_OPENWITH  = 3008,
     IDC_CM_BTN_APPLY     = 3010,
     IDC_CM_BTN_UNINSTALL = 3011,
     IDC_CM_BTN_TEST_WIC  = 3012,
@@ -24,6 +27,9 @@ struct CodecMgrData {
     HWND hChkWic;
     HWND hChkMft;
     HWND hChkShell;
+    HWND hChkNamespace;
+    HWND hChkAlias;
+    HWND hChkOpenWith;
     HWND hChkPath;
     HWND hChkDShow;
     HWND hEditStatus;
@@ -38,21 +44,26 @@ static void RefreshStatusUI(CodecMgrData* d, const std::wstring& extraNote = L""
     if (!d) return;
     SystemCodecStatus st = SystemCodecs::QueryStatus();
 
-    SendMessageW(d->hChkWic,   BM_SETCHECK, st.wicInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(d->hChkMft,   BM_SETCHECK, st.mftInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(d->hChkShell, BM_SETCHECK, st.shellThumbsInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(d->hChkPath,  BM_SETCHECK, st.systemPathInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(d->hChkDShow, BM_SETCHECK, st.directShowLavInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkWic,       BM_SETCHECK, st.wicInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkMft,       BM_SETCHECK, st.mftInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkShell,     BM_SETCHECK, st.shellThumbsInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkNamespace, BM_SETCHECK, st.shellNamespaceInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkAlias,     BM_SETCHECK, st.cliAliasInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkOpenWith,  BM_SETCHECK, st.openWithMediaInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkPath,      BM_SETCHECK, st.systemPathInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkDShow,     BM_SETCHECK, st.directShowLavInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
 
     std::wstring info;
-    info += L"Privilege Level: ";
-    info += st.isAdmin ? L"Administrator (Direct Machine-Wide HKLM Install)\r\n"
-                       : L"Standard User (Will prompt for UAC elevation when applying HKLM codecs)\r\n";
-    info += L"Status:  WIC="; info += st.wicInstalled ? L"[ON]" : L"[OFF]";
-    info += L"  |  Media Foundation="; info += st.mftInstalled ? L"[ON]" : L"[OFF]";
-    info += L"  |  Shell="; info += st.shellThumbsInstalled ? L"[ON]" : L"[OFF]";
-    info += L"  |  PATH="; info += st.systemPathInstalled ? L"[ON]" : L"[OFF]";
-    info += L"  |  DirectShow="; info += st.directShowLavInstalled ? L"[ON]" : L"[OFF]";
+    info += L"Privilege: ";
+    info += st.isAdmin ? L"Administrator (Direct Machine-Wide Install)\r\n"
+                       : L"Standard User (Will prompt for UAC when applying HKLM codecs)\r\n";
+    info += L"WIC="; info += st.wicInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | MF="; info += st.mftInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | Namespace="; info += st.shellNamespaceInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | Alias="; info += st.cliAliasInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | OpenWith="; info += st.openWithMediaInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | PATH="; info += st.systemPathInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | DShow="; info += st.directShowLavInstalled ? L"[ON]" : L"[OFF]";
     if (!extraNote.empty()) {
         info += L"\r\n\r\n" + extraNote;
     }
@@ -90,74 +101,79 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         RECT rcP;
         GetWindowRect(d->hParent ? d->hParent : GetDesktopWindow(), &rcP);
-        int dw = 660, dh = 560;
+        int dw = 690, dh = 665;
         int dx = rcP.left + ((rcP.right - rcP.left) - dw) / 2;
         int dy = rcP.top + ((rcP.bottom - rcP.top) - dh) / 2;
         SetWindowPos(hwnd, nullptr, dx, dy, dw, dh, SWP_NOZORDER);
 
-        int y = 62;
+        int y = 58;
         auto makeChk = [&](int id, const wchar_t* title, const wchar_t* desc) -> HWND {
             HWND hC = CreateWindowExW(0, L"BUTTON", title,
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                22, y, 600, 22, hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
+                22, y, 635, 21, hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
             SendMessageW(hC, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
             HWND hS = CreateWindowExW(0, L"STATIC", desc,
                 WS_CHILD | WS_VISIBLE,
-                42, y + 22, 585, 32, hwnd, nullptr, hInst, nullptr);
+                42, y + 21, 615, 28, hwnd, nullptr, hInst, nullptr);
             SendMessageW(hS, WM_SETFONT, (WPARAM)d->hFontSmall, TRUE);
-            y += 60;
+            y += 52;
             return hC;
         };
 
         d->hChkWic = makeChk(IDC_CM_CHK_WIC,
             L"Windows Imaging Component (WIC) Image Codecs",
-            L"Registers WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR & PNM so Windows Photos, Explorer, Paint, Office & WPF apps can open them.");
+            L"WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR & PNM -> Windows Photos, Explorer, Paint & Office.");
 
         d->hChkMft = makeChk(IDC_CM_CHK_MFT,
             L"Windows Media Foundation Video && Audio Decoders (MFT)",
-            L"Registers HEVC/H.265, AV1, VP9, VP8, MPEG-2/4, Opus, FLAC, Vorbis, AC-3, E-AC-3 & ALAC decoders for Movies && TV, Edge, and MF-based editors.");
+            L"HEVC/H.265, AV1, VP9, VP8, MPEG-2/4, Opus, FLAC, Vorbis, AC-3, E-AC-3 & ALAC -> Movies & TV, Edge & Editors.");
 
         d->hChkShell = makeChk(IDC_CM_CHK_SHELL,
             L"Windows Explorer Thumbnails, Preview Pane && Context Menu",
-            L"Registers StarPlayerShellExt.dll for rich thumbnails, interactive preview pane, and Explorer right-click integration.");
+            L"Registers StarPlayerShellExt.dll for rich thumbnails, interactive preview pane, and Explorer right-click menus.");
+
+        d->hChkNamespace = makeChk(IDC_CM_CHK_NAMESPACE,
+            L"Windows Explorer Shell Namespace ('StarPlayer' in This PC && Sidebar)",
+            L"Mounts StarPlayer Media Library as a native Explorer virtual folder with Recent Media & Quick Actions.");
+
+        d->hChkAlias = makeChk(IDC_CM_CHK_ALIAS,
+            L"Command Alias: 'starplayer' (Win+R, CMD, PowerShell && Terminal)",
+            L"Registers App Paths + WindowsApps alias so typing 'starplayer [file]' works from anywhere.");
+
+        d->hChkOpenWith = makeChk(IDC_CM_CHK_OPENWITH,
+            L"Register as Media Player in Windows 'Open With' && Default Apps",
+            L"Adds 'StarPlayer Media Player' to Windows Open With, Clients\\Media, and Default Video/Music Player settings.");
 
         d->hChkPath = makeChk(IDC_CM_CHK_PATH,
             L"Expose Shared FFmpeg Libraries to System PATH",
-            L"Adds StarPlayer's FFmpeg shared DLL directory to Windows PATH && STARPLAYER_FFMPEG_DIR so external apps and scripts can use them.");
+            L"Adds StarPlayer's FFmpeg shared DLL directory to Windows PATH & STARPLAYER_FFMPEG_DIR for external tools.");
 
         d->hChkDShow = makeChk(IDC_CM_CHK_DSHOW_LAV,
             L"DirectShow Legacy Filter Pack (LAV Splitter / Video / Audio)",
-            L"Downloads && registers DirectShow .ax filters so legacy DirectShow apps (WMP Legacy, VirtualDub, GraphEdit) decode all modern formats.");
+            L"Downloads & registers DirectShow .ax filters for legacy DirectShow apps (WMP Legacy, VirtualDub, GraphEdit).");
 
         // Status box
         d->hEditStatus = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-            22, y + 4, 600, 96, hwnd, (HMENU)(INT_PTR)IDC_CM_EDIT_STATUS, hInst, nullptr);
+            22, y + 4, 635, 92, hwnd, (HMENU)(INT_PTR)IDC_CM_EDIT_STATUS, hInst, nullptr);
         SendMessageW(d->hEditStatus, WM_SETFONT, (WPARAM)d->hFontSmall, TRUE);
 
-        int btnY = y + 112;
-        HWND bApply = CreateWindowExW(0, L"BUTTON", L"Apply / Install Selected Codecs",
+        int btnY = y + 106;
+        HWND bApply = CreateWindowExW(0, L"BUTTON", L"Apply / Install Selected",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 22, btnY, 210, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_APPLY, hInst, nullptr);
         HWND bTest  = CreateWindowExW(0, L"BUTTON", L"Test WIC Codec Live",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 242, btnY, 145, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_TEST_WIC, hInst, nullptr);
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 244, btnY, 155, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_TEST_WIC, hInst, nullptr);
         HWND bUnin  = CreateWindowExW(0, L"BUTTON", L"Uninstall All",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 397, btnY, 115, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_UNINSTALL, hInst, nullptr);
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 411, btnY, 125, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_UNINSTALL, hInst, nullptr);
         HWND bClose = CreateWindowExW(0, L"BUTTON", L"Close",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 522, btnY, 100, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_CLOSE, hInst, nullptr);
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 548, btnY, 109, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_CLOSE, hInst, nullptr);
 
         SendMessageW(bApply, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bTest,  WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bUnin,  WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bClose, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
 
-        // Pre-check recommended native codecs if none are installed yet
         RefreshStatusUI(d);
-        SystemCodecStatus cur = SystemCodecs::QueryStatus();
-        if (!cur.wicInstalled && !cur.mftInstalled) {
-            SendMessageW(d->hChkWic, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageW(d->hChkMft, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageW(d->hChkShell, BM_SETCHECK, BST_CHECKED, 0);
-        }
         return 0;
     }
 
@@ -167,13 +183,16 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         if (id == IDC_CM_BTN_APPLY) {
             DWORD flags = CODEC_NONE;
-            if (SendMessageW(d->hChkWic,   BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_WIC;
-            if (SendMessageW(d->hChkMft,   BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_MFT;
-            if (SendMessageW(d->hChkShell, BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SHELL_THUMBS;
-            if (SendMessageW(d->hChkPath,  BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SYSTEM_PATH;
-            if (SendMessageW(d->hChkDShow, BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_DIRECTSHOW_LAV;
+            if (SendMessageW(d->hChkWic,       BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_WIC;
+            if (SendMessageW(d->hChkMft,       BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_MFT;
+            if (SendMessageW(d->hChkShell,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SHELL_THUMBS;
+            if (SendMessageW(d->hChkNamespace, BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SHELL_NAMESPACE;
+            if (SendMessageW(d->hChkAlias,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_CLI_ALIAS;
+            if (SendMessageW(d->hChkOpenWith,  BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_OPEN_WITH_MEDIA;
+            if (SendMessageW(d->hChkPath,      BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SYSTEM_PATH;
+            if (SendMessageW(d->hChkDShow,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_DIRECTSHOW_LAV;
 
-            SetWindowTextW(d->hEditStatus, L"Applying system codec configuration... Please wait.");
+            SetWindowTextW(d->hEditStatus, L"Applying Windows system integration & codecs... Please wait.");
             UpdateWindow(hwnd);
 
             if (SystemCodecs::IsProcessElevated()) {
@@ -184,8 +203,8 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
                 wchar_t arg[64];
                 swprintf_s(arg, L"--apply-codecs=%lu", (unsigned long)flags);
                 bool ok = RunElevatedCodecCommand(hwnd, arg);
-                RefreshStatusUI(d, ok ? L"Elevated codec installation completed successfully!"
-                                      : L"Elevation was cancelled or one or more codecs failed to register.");
+                RefreshStatusUI(d, ok ? L"Elevated system integration & codec setup completed!"
+                                      : L"Elevation was cancelled or one or more items failed to register.");
             }
             return 0;
         }
@@ -196,7 +215,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
                 RefreshStatusUI(d, summary);
             } else {
                 bool ok = RunElevatedCodecCommand(hwnd, L"--uninstall-codecs");
-                RefreshStatusUI(d, ok ? L"All StarPlayer system codecs unregistered."
+                RefreshStatusUI(d, ok ? L"All StarPlayer system codecs & Shell Namespace removed."
                                       : L"Elevation was cancelled.");
             }
             return 0;
@@ -221,23 +240,23 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, d->hBrBg);
 
-        RECT rcHdr = { 0, 0, rc.right, 48 };
+        RECT rcHdr = { 0, 0, rc.right, 46 };
         HBRUSH hHdr = CreateSolidBrush(RGB(14, 24, 44));
         FillRect(hdc, &rcHdr, hHdr);
         DeleteObject(hHdr);
 
         HPEN hLine = CreatePen(PS_SOLID, 1, RGB(0, 180, 240));
         HGDIOBJ oldP = SelectObject(hdc, hLine);
-        MoveToEx(hdc, 0, 48, nullptr);
-        LineTo(hdc, rc.right, 48);
+        MoveToEx(hdc, 0, 46, nullptr);
+        LineTo(hdc, rc.right, 46);
         SelectObject(hdc, oldP);
         DeleteObject(hLine);
 
         HGDIOBJ oldF = SelectObject(hdc, d->hFontTitle);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(0, 225, 255));
-        RECT rcTitle = { 20, 0, rc.right - 20, 48 };
-        DrawTextW(hdc, L"StarPlayer System Codecs Manager (WIC / Media Foundation / DirectShow)", -1, &rcTitle, DT_SINGLELINE | DT_VCENTER);
+        RECT rcTitle = { 20, 0, rc.right - 20, 46 };
+        DrawTextW(hdc, L"StarPlayer System Codecs, Shell Namespace, Alias & Open With", -1, &rcTitle, DT_SINGLELINE | DT_VCENTER);
         SelectObject(hdc, oldF);
 
         EndPaint(hwnd, &ps);
@@ -291,7 +310,7 @@ void CCodecManagerDialog::Show(HWND hParent) {
     CodecMgrData* d = new CodecMgrData();
     ZeroMemory(d, sizeof(*d));
     d->hParent = hParent;
-    d->hFontTitle = CreateFontW(19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    d->hFontTitle = CreateFontW(18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     d->hFontBody  = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
@@ -306,9 +325,9 @@ void CCodecManagerDialog::Show(HWND hParent) {
     HWND hDlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         SZ_CODEC_MGR_CLASS,
-        L"Install System Codecs — StarPlayer",
+        L"System Codecs, Shell Namespace & Open With — StarPlayer",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 660, 560,
+        CW_USEDEFAULT, CW_USEDEFAULT, 690, 665,
         hParent, nullptr, hInst, d);
 
     if (hDlg) {

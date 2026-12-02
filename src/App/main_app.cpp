@@ -1,5 +1,6 @@
 #include "StarPlayerApp.h"
 #include "FFmpegDownloader.h"
+#include "CodecManagerDialog.h"
 #include "../SystemCodecs.h"
 
 LONG g_cDllRef = 0;
@@ -49,6 +50,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--register-alias") == 0) {
+                wchar_t exePath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                std::wstring err;
+                bool ok = SystemCodecs::RegisterStarPlayerAlias(exePath, err);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--register-openwith") == 0) {
+                wchar_t exePath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                std::wstring err;
+                bool ok = SystemCodecs::RegisterOpenWithMediaPlayer(exePath, err);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--register-namespace") == 0) {
+                wchar_t exePath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                std::wstring err;
+                bool ok = SystemCodecs::RegisterShellNamespace(SystemCodecs::GetShellExtDllPath(), exePath, err);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--unregister-namespace") == 0) {
+                SystemCodecs::UnregisterShellNamespace();
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
+            } else if (_wcsicmp(pArgs[i], L"--codecs-ui") == 0) {
+                CCodecManagerDialog::Show(nullptr);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
             } else if (_wcsicmp(pArgs[i], L"--uninstall-codecs") == 0) {
                 std::wstring summary;
                 SystemCodecs::UninstallAll(summary);
@@ -80,10 +115,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     std::vector<std::wstring> mediaPaths;
     bool enqueueRequested = false;
+    bool openUrlRequested = false;
+    bool radioRequested = false;
     double startTime = 0.0;
     float startVol = 1.0f;
 
-    // Parse command line arguments: <filepath>... [/enqueue] [--time <sec>] [--volume <float>]
+    // Parse command line arguments: <filepath>... [/enqueue] [--time <sec>] [--volume <float>] [--open-url] [--radio]
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -94,6 +131,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 startVol = (float)_wtof(argv[++i]);
             } else if (_wcsicmp(argv[i], L"/enqueue") == 0 || _wcsicmp(argv[i], L"--enqueue") == 0) {
                 enqueueRequested = true;
+            } else if (_wcsicmp(argv[i], L"--open-url") == 0) {
+                openUrlRequested = true;
+            } else if (_wcsicmp(argv[i], L"--radio") == 0) {
+                radioRequested = true;
             } else if (argv[i][0] != L'-') {
                 mediaPaths.push_back(argv[i]);
             }
@@ -142,6 +183,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 app.EnqueueFiles(std::vector<std::wstring>(mediaPaths.begin() + 1, mediaPaths.end()));
             }
         }
+    } else if (openUrlRequested) {
+        app.LaunchOpenUrl();
+    } else if (radioRequested) {
+        app.LaunchRadioBrowser();
     }
 
     app.RunMessageLoop();

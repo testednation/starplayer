@@ -41,6 +41,8 @@ public:
     void EnqueueFiles(const std::vector<std::wstring>& files);
     // Audio CD track list (also invoked by AutoPlay on CD arrival)
     void ShowAudioCDDialog();
+    void LaunchOpenUrl() { OpenUrlDialog(); }
+    void LaunchRadioBrowser() { ShowRadioBrowser(); }
 
     HWND GetHwnd() const { return m_hwnd; }
     void RunMessageLoop();

@@ -72,6 +72,7 @@ set(COMMON_SOURCES
     src/ThumbnailProvider.cpp
     src/WicDecoder.cpp
     src/MftDecoder.cpp
+    src/ShellNamespace.cpp
     src/SystemCodecs.cpp
     src/StarPlayer.rc
 )
