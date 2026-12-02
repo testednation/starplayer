@@ -4,6 +4,12 @@ project(StarPlayer LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(MSVC)
+    # All source files are UTF-8; enforce UTF-8 source & execution charset for C/C++
+    # (scoped so rc.exe is not passed /utf-8) to prevent Windows-1252 mojibake.
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
+endif()
+
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/ffmpeg")
     set(FFMPEG_DELAYLOAD_LIST
