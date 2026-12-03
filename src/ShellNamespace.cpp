@@ -6,7 +6,16 @@ static const DWORD STAR_PIDL_MAGIC = 0x4C505453; // 'STPL'
 
 enum StarNsKind : BYTE {
     NS_KIND_ACTION = 0,
-    NS_KIND_RECENT = 1
+    NS_KIND_RECENT = 1,
+    NS_KIND_FOLDER = 2
+};
+
+enum StarNsFolderId : BYTE {
+    NS_FOLDER_ROOT     = 0,
+    NS_FOLDER_CONTINUE = 1,
+    NS_FOLDER_FAVS     = 2,
+    NS_FOLDER_RECENT   = 3,
+    NS_FOLDER_ACTIONS  = 4
 };
 
 #pragma pack(push, 1)
@@ -68,34 +77,89 @@ private:
     size_t m_idx;
 
 public:
-    CStarEnumIDList(bool includeItems) : m_cRef(1), m_idx(0) {
+    CStarEnumIDList(BYTE folderId, bool wantFolders, bool wantItems) : m_cRef(1), m_idx(0) {
         DllAddRef();
-        if (!includeItems) return;
 
-        // 1. Quick Actions
-        m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 0, L"Launch StarPlayer", L""));
-        m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 1, L"Open URL or Live Stream...", L"--open-url"));
-        m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 2, L"Internet Radio Browser", L"--radio"));
-        m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 3, L"System Codecs Manager (WIC / MFT / DirectShow)", L"--codecs-ui"));
+        if (folderId == NS_FOLDER_ROOT) {
+            if (wantFolders) {
+                m_items.push_back(CreateStarPidl(NS_KIND_FOLDER, NS_FOLDER_CONTINUE, L"Continue Watching", L""));
+                m_items.push_back(CreateStarPidl(NS_KIND_FOLDER, NS_FOLDER_FAVS,     L"Favorites",         L""));
+                m_items.push_back(CreateStarPidl(NS_KIND_FOLDER, NS_FOLDER_RECENT,   L"Recently Played",   L""));
+                m_items.push_back(CreateStarPidl(NS_KIND_FOLDER, NS_FOLDER_ACTIONS,  L"Quick Actions",     L""));
+            }
+            if (wantItems) {
+                m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 0, L"Launch StarPlayer", L""));
+            }
+            return;
+        }
 
-        // 2. Live Recent Media Files from HKCU\Software\StarPlayer\RecentFiles
+        if (!wantItems) return;
+
+        if (folderId == NS_FOLDER_ACTIONS) {
+            m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 0, L"Launch StarPlayer", L""));
+            m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 1, L"Open URL or Live Stream...", L"--open-url"));
+            m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 2, L"Internet Radio Browser", L"--radio"));
+            m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 3, L"Batch Transcoder, Remuxer & Joiner...", L"--batch"));
+            m_items.push_back(CreateStarPidl(NS_KIND_ACTION, 4, L"System Codecs & Shell Manager...", L"--codecs-ui"));
+            return;
+        }
+
+        if (folderId == NS_FOLDER_FAVS) {
+            HKEY hKey = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Favorites", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+                for (int i = 0; i < 40; i++) {
+                    wchar_t valName[20];
+                    swprintf_s(valName, L"Fav%d", i);
+                    wchar_t val[MAX_PATH] = {};
+                    DWORD cb = sizeof(val);
+                    if (RegQueryValueExW(hKey, valName, nullptr, nullptr, (LPBYTE)val, &cb) == ERROR_SUCCESS && wcslen(val) > 0) {
+                        std::wstring fullPath(val);
+                        if (std::filesystem::exists(fullPath)) {
+                            std::wstring fname = std::filesystem::path(fullPath).filename().wstring();
+                            m_items.push_back(CreateStarPidl(NS_KIND_RECENT, 0, fname, fullPath));
+                        }
+                    }
+                }
+                RegCloseKey(hKey);
+            }
+            return;
+        }
+
+        // Recently Played OR Continue Watching (matched against saved Resume timestamps)
         HKEY hKey = NULL;
+        HKEY hResume = NULL;
+        if (folderId == NS_FOLDER_CONTINUE) {
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Resume", 0, KEY_READ, &hResume);
+        }
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\RecentFiles", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-            for (int i = 0; i < 15; i++) {
+            for (int i = 0; i < 20; i++) {
                 wchar_t valName[16];
                 swprintf_s(valName, L"File%d", i);
                 wchar_t val[MAX_PATH] = {};
                 DWORD cb = sizeof(val);
                 if (RegQueryValueExW(hKey, valName, nullptr, nullptr, (LPBYTE)val, &cb) == ERROR_SUCCESS && wcslen(val) > 0) {
                     std::wstring fullPath(val);
-                    if (std::filesystem::exists(fullPath)) {
-                        std::wstring fname = std::filesystem::path(fullPath).filename().wstring();
+                    if (!std::filesystem::exists(fullPath)) continue;
+                    std::wstring fname = std::filesystem::path(fullPath).filename().wstring();
+                    if (folderId == NS_FOLDER_CONTINUE) {
+                        std::wstring sanitized = fullPath;
+                        for (auto& ch : sanitized) {
+                            if (ch == L'\\' || ch == L'/' || ch == L':') ch = L'_';
+                        }
+                        DWORD posSec = 0, rcb = sizeof(DWORD);
+                        if (hResume && RegQueryValueExW(hResume, sanitized.c_str(), nullptr, nullptr, (LPBYTE)&posSec, &rcb) == ERROR_SUCCESS && posSec > 5) {
+                            wchar_t lbl[128];
+                            swprintf_s(lbl, L"[%02u:%02u] %s", posSec / 60, posSec % 60, fname.c_str());
+                            m_items.push_back(CreateStarPidl(NS_KIND_RECENT, 0, lbl, fullPath));
+                        }
+                    } else {
                         m_items.push_back(CreateStarPidl(NS_KIND_RECENT, 0, fname, fullPath));
                     }
                 }
             }
             RegCloseKey(hKey);
         }
+        if (hResume) RegCloseKey(hResume);
     }
 
     ~CStarEnumIDList() {
@@ -292,7 +356,7 @@ public:
 // ============================================================================
 // CStarShellNamespace
 // ============================================================================
-CStarShellNamespace::CStarShellNamespace() : m_cRef(1), m_pidlRoot(nullptr) {
+CStarShellNamespace::CStarShellNamespace(BYTE folderId) : m_cRef(1), m_pidlRoot(nullptr), m_folderId(folderId) {
     DllAddRef();
 }
 
@@ -357,17 +421,37 @@ IFACEMETHODIMP CStarShellNamespace::ParseDisplayName(HWND, IBindCtx*, LPWSTR, UL
 
 IFACEMETHODIMP CStarShellNamespace::EnumObjects(HWND, SHCONTF grfFlags, IEnumIDList** ppenumIDList) {
     if (!ppenumIDList) return E_POINTER;
+    bool wantFolders = (grfFlags & SHCONTF_FOLDERS) != 0;
     bool wantNonFolders = (grfFlags & SHCONTF_NONFOLDERS) != 0;
-    CStarEnumIDList* pEnum = new (std::nothrow) CStarEnumIDList(wantNonFolders);
+    CStarEnumIDList* pEnum = new (std::nothrow) CStarEnumIDList(m_folderId, wantFolders, wantNonFolders);
     if (!pEnum) return E_OUTOFMEMORY;
     HRESULT hr = pEnum->QueryInterface(IID_PPV_ARGS(ppenumIDList));
     pEnum->Release();
     return hr;
 }
 
-IFACEMETHODIMP CStarShellNamespace::BindToObject(PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void** ppv) {
-    if (ppv) *ppv = nullptr;
-    return E_NOTIMPL;
+IFACEMETHODIMP CStarShellNamespace::BindToObject(PCUIDLIST_RELATIVE pidl, IBindCtx*, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    const StarNsPidlData* d = ValidateStarPidl(pidl);
+    if (!d || d->kind != NS_KIND_FOLDER) return E_INVALIDARG;
+
+    CStarShellNamespace* sub = new (std::nothrow) CStarShellNamespace(d->actionId);
+    if (!sub) return E_OUTOFMEMORY;
+    if (m_pidlRoot) {
+        PITEMID_CHILD first = ILCloneFirst(pidl);
+        if (first) {
+            PIDLIST_ABSOLUTE combined = ILCombine(m_pidlRoot, first);
+            if (combined) {
+                sub->Initialize(combined);
+                CoTaskMemFree(combined);
+            }
+            CoTaskMemFree(first);
+        }
+    }
+    HRESULT hr = sub->QueryInterface(riid, ppv);
+    sub->Release();
+    return hr;
 }
 
 IFACEMETHODIMP CStarShellNamespace::BindToStorage(PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void** ppv) {
@@ -410,6 +494,11 @@ IFACEMETHODIMP CStarShellNamespace::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_A
         *rgfInOut &= (SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_BROWSABLE);
         return S_OK;
     }
+    const StarNsPidlData* d = ValidateStarPidl(apidl[0]);
+    if (d && d->kind == NS_KIND_FOLDER) {
+        *rgfInOut &= (SFGAO_FOLDER | SFGAO_BROWSABLE | SFGAO_CANLINK);
+        return S_OK;
+    }
     *rgfInOut &= (SFGAO_CANLINK);
     return S_OK;
 }
@@ -422,8 +511,9 @@ IFACEMETHODIMP CStarShellNamespace::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CHI
     if (!d) return E_INVALIDARG;
 
     if (riid == __uuidof(IExtractIconW)) {
-        std::wstring exe = GetStarPlayerExePathFromDll();
-        CStarNamespaceIcon* pIcon = new (std::nothrow) CStarNamespaceIcon(exe, 0);
+        std::wstring iconFile = (d->kind == NS_KIND_FOLDER) ? L"shell32.dll" : GetStarPlayerExePathFromDll();
+        int iconIdx = (d->kind == NS_KIND_FOLDER) ? 3 : 0;
+        CStarNamespaceIcon* pIcon = new (std::nothrow) CStarNamespaceIcon(iconFile, iconIdx);
         if (!pIcon) return E_OUTOFMEMORY;
         HRESULT hr = pIcon->QueryInterface(riid, ppv);
         pIcon->Release();
@@ -482,12 +572,13 @@ IFACEMETHODIMP CStarShellNamespace::GetDetailsEx(PCUITEMID_CHILD pidl, const SHC
     }
     if (IsEqualPropertyKey(*pscid, PKEY_ItemTypeText)) {
         pv->vt = VT_BSTR;
-        pv->bstrVal = SysAllocString(d->kind == NS_KIND_RECENT ? L"Recent Media File" : L"StarPlayer Action");
+        pv->bstrVal = SysAllocString(d->kind == NS_KIND_FOLDER ? L"StarPlayer Library Folder" :
+                                     (d->kind == NS_KIND_RECENT ? L"Media File" : L"StarPlayer Action"));
         return S_OK;
     }
     if (IsEqualPropertyKey(*pscid, PKEY_ItemPathDisplay)) {
         pv->vt = VT_BSTR;
-        pv->bstrVal = SysAllocString(d->kind == NS_KIND_RECENT ? d->targetPath : L"StarPlayer Media Library");
+        pv->bstrVal = SysAllocString(d->kind == NS_KIND_RECENT ? d->targetPath : L"StarPlayer Smart Media Library");
         return S_OK;
     }
     return E_FAIL;
@@ -508,8 +599,9 @@ IFACEMETHODIMP CStarShellNamespace::GetDetailsOf(PCUITEMID_CHILD pidl, UINT iCol
     if (!d) return E_INVALIDARG;
     switch (iColumn) {
     case 0: return SetStrRetW(&psd->str, d->displayName);
-    case 1: return SetStrRetW(&psd->str, d->kind == NS_KIND_RECENT ? L"Recent Media File" : L"StarPlayer Action");
-    case 2: return SetStrRetW(&psd->str, d->kind == NS_KIND_RECENT ? d->targetPath : L"StarPlayer Quick Action");
+    case 1: return SetStrRetW(&psd->str, d->kind == NS_KIND_FOLDER ? L"Smart Library Folder" :
+                                         (d->kind == NS_KIND_RECENT ? L"Media File" : L"StarPlayer Action"));
+    case 2: return SetStrRetW(&psd->str, d->kind == NS_KIND_RECENT ? d->targetPath : L"StarPlayer Smart Library");
     }
     return E_INVALIDARG;
 }

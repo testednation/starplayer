@@ -13,7 +13,12 @@ CVideoRenderer::CVideoRenderer()
       m_deinterlaceMode(DEINTERLACE_OFF),
       m_zoomFactor(1.0f), m_panOffsetX(0), m_panOffsetY(0),
       m_stabMode(STAB_OFF), m_stabHasPrev(false),
-      m_stabOffsetX(0.0f), m_stabOffsetY(0.0f) {
+      m_stabOffsetX(0.0f), m_stabOffsetY(0.0f),
+      m_hdrToneMapMode(HDR_TM_AUTO_ACES), m_hdrPeakNits(400.0f),
+      m_hdrContentDetected(false), m_lastHdrTrc(0),
+      m_lutMode(HDR_TM_OFF), m_lutNits(0.0f), m_lutTrc(-1),
+      m_motionInterpEnabled(false), m_interpPrevW(0), m_interpPrevH(0) {
+    for (int i = 0; i < 256; ++i) m_hdrLut[i] = (uint8_t)i;
     ZeroMemory(&m_bmi, sizeof(m_bmi));
     m_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     m_bmi.bmiHeader.biPlanes = 1;
@@ -196,6 +201,8 @@ const wchar_t* CVideoRenderer::GetPixelShaderName(PixelShaderEffect shader) {
     case SHADER_X_REALITY: return L"Sony X-Reality (Super Resolution & Detail)";
     case SHADER_TRUETHEATER_LIGHTING: return L"PowerDVD TrueTheater Lighting & CLEV (Dynamic Contrast)";
     case SHADER_35MM_FILM_GRAIN: return L"CinePlayer 35mm Celluloid Film Grain Simulation";
+    case SHADER_AMD_CAS: return L"AMD FidelityFX CAS (Contrast-Adaptive Upscaler)";
+    case SHADER_ANIME4K_RESTORE: return L"Anime4K Edge Restore & Line Clarity";
     default: return L"None (Disabled)";
     }
 }
@@ -701,6 +708,85 @@ void CVideoRenderer::ApplyPixelShader(uint8_t* pData, int width, int height) {
         return;
     }
 
+    if (shader == SHADER_AMD_CAS) {
+        // AMD FidelityFX Contrast-Adaptive Sharpening (5-tap cross kernel, halo-free)
+        const float sharpness = 0.78f;
+        for (int y = 1; y < height - 1; y++) {
+            int row = y * width;
+            for (int x = 1; x < width - 1; x++) {
+                uint32_t pc = src[row + x];
+                uint32_t pn = src[row - width + x];
+                uint32_t ps = src[row + width + x];
+                uint32_t pw = src[row + x - 1];
+                uint32_t pe = src[row + x + 1];
+
+                uint8_t a = (pc >> 24) & 0xFF;
+                int outCh[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    int shift = (2 - ch) * 8;
+                    int c = (int)((pc >> shift) & 0xFF);
+                    int n = (int)((pn >> shift) & 0xFF);
+                    int s = (int)((ps >> shift) & 0xFF);
+                    int w = (int)((pw >> shift) & 0xFF);
+                    int e = (int)((pe >> shift) & 0xFF);
+
+                    int mn = (std::min)(c, (std::min)((std::min)(n, s), (std::min)(w, e)));
+                    int mx = (std::max)(c, (std::max)((std::max)(n, s), (std::max)(w, e)));
+                    float distToEdge = (float)(std::min)(mn, 255 - mx) / (float)(std::max)(1, mx);
+                    float wFactor = -sqrtf((std::max)(0.0f, distToEdge)) * (sharpness * 0.22f);
+                    float val = (c + wFactor * (float)(n + s + w + e)) / (1.0f + 4.0f * wFactor);
+                    outCh[ch] = (std::max)(0, (std::min)(255, (int)(val + 0.5f)));
+                }
+                dst[row + x] = (a << 24) | (outCh[0] << 16) | (outCh[1] << 8) | outCh[2];
+            }
+        }
+        return;
+    }
+
+    if (shader == SHADER_ANIME4K_RESTORE) {
+        // Anime4K-style thin-line edge restoration + vibrant clean chroma clarity
+        for (int y = 1; y < height - 1; y++) {
+            int row = y * width;
+            for (int x = 1; x < width - 1; x++) {
+                auto lumaAt = [&](int idx) -> int {
+                    uint32_t p = src[idx];
+                    return ((((p >> 16) & 0xFF) * 77) + (((p >> 8) & 0xFF) * 150) + ((p & 0xFF) * 29)) >> 8;
+                };
+                int yc = lumaAt(row + x);
+                int yn = lumaAt(row - width + x);
+                int ys = lumaAt(row + width + x);
+                int yw = lumaAt(row + x - 1);
+                int ye = lumaAt(row + x + 1);
+                int gx = ye - yw;
+                int gy = ys - yn;
+                int grad = (int)sqrtf((float)(gx * gx + gy * gy));
+
+                uint32_t pc = src[row + x];
+                uint8_t a = (pc >> 24) & 0xFF;
+                int r = (pc >> 16) & 0xFF;
+                int g = (pc >> 8) & 0xFF;
+                int b = pc & 0xFF;
+
+                // Darken ink outlines slightly & crisp bright edges (line-thinning feel)
+                if (grad > 24) {
+                    int avgNbr = (yn + ys + yw + ye) >> 2;
+                    int delta = (yc < avgNbr) ? -(std::min)(28, grad / 3) : (std::min)(22, grad / 4);
+                    r = (std::max)(0, (std::min)(255, r + delta));
+                    g = (std::max)(0, (std::min)(255, g + delta));
+                    b = (std::max)(0, (std::min)(255, b + delta));
+                } else {
+                    // Subtle anime cel vibrancy on flat shaded regions
+                    int avg = (r + g + b) / 3;
+                    r = (std::max)(0, (std::min)(255, avg + (int)((r - avg) * 1.12f)));
+                    g = (std::max)(0, (std::min)(255, avg + (int)((g - avg) * 1.12f)));
+                    b = (std::max)(0, (std::min)(255, avg + (int)((b - avg) * 1.12f)));
+                }
+                dst[row + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return;
+    }
+
     if (shader == SHADER_3DNR) {
         if (m_prevFrameBuf.size() != totalBytes) m_prevFrameBuf.resize(totalBytes);
         memcpy(m_prevFrameBuf.data(), pData, totalBytes);
@@ -1186,12 +1272,149 @@ void CVideoRenderer::ApplyColorAdjustments(uint8_t* pData, int width, int height
     }
 }
 
+const wchar_t* CVideoRenderer::GetHdrToneMapModeName(HdrToneMapMode mode) {
+    switch (mode) {
+    case HDR_TM_AUTO_ACES:  return L"Auto HDR -> ACES Filmic";
+    case HDR_TM_HABLE:      return L"HDR -> Hable / Uncharted-2";
+    case HDR_TM_REINHARD:   return L"HDR -> Reinhard Extended";
+    case HDR_TM_FORCE_ACES: return L"Force ACES Filmic (All Video)";
+    default:                return L"Off (Pass-through)";
+    }
+}
+
+const wchar_t* CVideoRenderer::CycleHdrToneMapMode() {
+    int next = ((int)m_hdrToneMapMode.load() + 1) % (int)HDR_TM_COUNT;
+    m_hdrToneMapMode = (HdrToneMapMode)next;
+    return GetHdrToneMapModeName((HdrToneMapMode)next);
+}
+
+void CVideoRenderer::SetHdrPeakNits(float nits) {
+    m_hdrPeakNits = (std::max)(200.0f, (std::min)(1000.0f, nits));
+}
+
+void CVideoRenderer::AdjustHdrPeakNits(float deltaNits) {
+    SetHdrPeakNits(m_hdrPeakNits.load() + deltaNits);
+}
+
+void CVideoRenderer::RebuildHdrLut(HdrToneMapMode mode, float peakNits, int trc) {
+    m_lutMode = mode;
+    m_lutNits = peakNits;
+    m_lutTrc = trc;
+
+    // PQ (ST.2084) inverse EOTF constants
+    const float m1 = 2610.0f / 16384.0f;
+    const float m2 = 2523.0f / 32.0f;
+    const float c1 = 3424.0f / 4096.0f;
+    const float c2 = 2413.0f / 128.0f;
+    const float c3 = 2392.0f / 128.0f;
+    float exposure = 1000.0f / (std::max)(200.0f, peakNits);
+
+    for (int i = 0; i < 256; ++i) {
+        float v = (float)i / 255.0f;
+        float lin = v;
+        if (trc == AVCOL_TRC_SMPTE2084) {
+            float vp = powf((std::max)(1e-6f, v), 1.0f / m2);
+            float num = (std::max)(0.0f, vp - c1);
+            float den = (std::max)(1e-6f, c2 - c3 * vp);
+            lin = powf(num / den, 1.0f / m1) * 10.0f * exposure;
+        } else if (trc == AVCOL_TRC_ARIB_STD_B67) {
+            // HLG inverse OETF approximation
+            lin = (v <= 0.5f) ? (v * v / 3.0f) : ((expf((v - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f);
+            lin *= 2.2f * exposure;
+        } else {
+            // Forced ACES on SDR/untagged HDR
+            lin = powf(v, 2.2f) * (exposure * 0.65f);
+        }
+
+        float mapped = lin;
+        if (mode == HDR_TM_HABLE) {
+            auto hable = [](float x) -> float {
+                const float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+                return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+            };
+            float w = hable(4.0f);
+            mapped = hable(lin * 2.0f) / (std::max)(1e-5f, w);
+        } else if (mode == HDR_TM_REINHARD) {
+            float wp2 = 9.0f;
+            mapped = (lin * (1.0f + lin / wp2)) / (1.0f + lin);
+        } else {
+            // ACES Filmic (Narkowicz)
+            mapped = (lin * (2.51f * lin + 0.03f)) / (lin * (2.43f * lin + 0.59f) + 0.14f);
+        }
+
+        mapped = (std::max)(0.0f, (std::min)(1.0f, mapped));
+        // Encode to sRGB gamma
+        float srgb = (mapped <= 0.0031308f) ? (12.92f * mapped) : (1.055f * powf(mapped, 1.0f / 2.4f) - 0.055f);
+        int out = (int)(srgb * 255.0f + 0.5f);
+        m_hdrLut[i] = (uint8_t)(std::max)(0, (std::min)(255, out));
+    }
+}
+
+void CVideoRenderer::ApplyHdrToneMapping(uint8_t* pData, int width, int height, int trc) {
+    HdrToneMapMode mode = m_hdrToneMapMode.load();
+    if (mode == HDR_TM_OFF) return;
+    bool isHdrMeta = (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67);
+    if (!isHdrMeta && mode != HDR_TM_FORCE_ACES) return;
+
+    float nits = m_hdrPeakNits.load();
+    if (m_lutMode != mode || fabsf(m_lutNits - nits) > 0.5f || m_lutTrc != trc) {
+        RebuildHdrLut(mode, nits, trc);
+    }
+
+    int total = width * height;
+    for (int i = 0; i < total; ++i) {
+        uint8_t* px = pData + i * 4;
+        int b = m_hdrLut[px[0]];
+        int g = m_hdrLut[px[1]];
+        int r = m_hdrLut[px[2]];
+        // Gentle BT.2020 -> BT.709 chroma saturation lift so HDR reds/greens stay rich
+        if (isHdrMeta) {
+            int l = (r * 77 + g * 150 + b * 29) >> 8;
+            r = (std::max)(0, (std::min)(255, l + (int)((r - l) * 1.15f)));
+            g = (std::max)(0, (std::min)(255, l + (int)((g - l) * 1.15f)));
+            b = (std::max)(0, (std::min)(255, l + (int)((b - l) * 1.15f)));
+        }
+        px[0] = (uint8_t)b;
+        px[1] = (uint8_t)g;
+        px[2] = (uint8_t)r;
+    }
+}
+
+void CVideoRenderer::ApplyMotionInterpolation(uint8_t* pData, int width, int height) {
+    if (!m_motionInterpEnabled.load()) return;
+    size_t totalBytes = (size_t)width * height * 4;
+    if (m_interpPrevFrame.size() == totalBytes && m_interpPrevW == width && m_interpPrevH == height) {
+        // Motion-adaptive temporal blend: blends subtle frame persistence on smooth motion,
+        // skips blending on high-delta edges / scene cuts to avoid ghosting.
+        for (size_t i = 0; i < totalBytes; i += 4) {
+            int db = abs((int)pData[i]     - (int)m_interpPrevFrame[i]);
+            int dg = abs((int)pData[i + 1] - (int)m_interpPrevFrame[i + 1]);
+            int dr = abs((int)pData[i + 2] - (int)m_interpPrevFrame[i + 2]);
+            int diff = (db + dg + dr);
+            if (diff < 110) {
+                pData[i]     = (uint8_t)(((int)pData[i]     * 3 + (int)m_interpPrevFrame[i])     >> 2);
+                pData[i + 1] = (uint8_t)(((int)pData[i + 1] * 3 + (int)m_interpPrevFrame[i + 1]) >> 2);
+                pData[i + 2] = (uint8_t)(((int)pData[i + 2] * 3 + (int)m_interpPrevFrame[i + 2]) >> 2);
+            }
+        }
+    }
+    m_interpPrevFrame.assign(pData, pData + totalBytes);
+    m_interpPrevW = width;
+    m_interpPrevH = height;
+}
+
 void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
     if (!frame) return;
 
     int srcW = frame->width;
     int srcH = frame->height;
     if (srcW <= 0 || srcH <= 0) return;
+
+    int trc = (int)frame->color_trc;
+    bool hdrDetected = (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67 ||
+                        frame->color_primaries == AVCOL_PRI_BT2020);
+    m_hdrContentDetected = hdrDetected;
+    m_lastHdrTrc = trc;
 
     {
         std::lock_guard<std::mutex> lock(m_renderLock);
@@ -1227,10 +1450,12 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
         int dstLinesize[4] = { linesize, 0, 0, 0 };
 
         sws_scale(swsCtx, frame->data, frame->linesize, 0, srcH, dstData, dstLinesize);
+        ApplyHdrToneMapping(m_frameData.data(), srcW, srcH, trc);
         ApplyDeinterlacing(m_frameData.data(), srcW, srcH);
         UpdateStabilization(m_frameData.data(), srcW, srcH);
         ApplyColorAdjustments(m_frameData.data(), srcW, srcH);
         ApplyPixelShader(m_frameData.data(), srcW, srcH);
+        ApplyMotionInterpolation(m_frameData.data(), srcW, srcH);
     }
 
     InvalidateRect(m_hwnd, nullptr, FALSE);

@@ -17,6 +17,7 @@
 #include "EqEditorDialog.h"
 #include "AudioCdDialog.h"
 #include "CodecManagerDialog.h"
+#include "BatchTranscoderDialog.h"
 #include "../SystemCodecs.h"
 #include "../VisualizerPresets.h"
 #include "../Version.h"
@@ -35,6 +36,7 @@ static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a :
 static const wchar_t* SZ_APP_WINDOW_CLASS = L"StarPlayerAppClass";
 static const UINT_PTR APP_TIMER_UI = 2001;
 static const UINT WM_APPBAR = WM_USER + 560;
+static const UINT WM_APP_MEDIA_OPENED = WM_USER + 610;
 
 CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
     : m_hwnd(NULL), m_hInst(hInst),
@@ -46,6 +48,8 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_refreshRateMode(0), m_displayModeChanged(false),
       m_autoDeinterlace(true), m_userDeinterlaceSet(false),
       m_autoPlayOnOpen(false), m_previewAutoPlay(false), m_highVisibilityUI(true),
+      m_pendingStartTime(0.0), m_pendingStartVol(1.0f), m_pendingAutoPlay(false),
+      m_slideshowIntervalSec(0), m_lastSlideTick(0),
       m_compareMode(false), m_compareEngine(nullptr),
       m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
       m_isDraggingCanvas(false),
@@ -136,6 +140,7 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
 
     ShowWindow(m_hwnd, nCmdShow);
     UpdateWindow(m_hwnd);
+    m_taskbar.Init(m_hwnd);
     SetTimer(m_hwnd, APP_TIMER_UI, 40, nullptr);
     return true;
 }
@@ -368,40 +373,217 @@ void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float 
     AddRecentFile(path);
     BuildPlaylistFromFolder(path);
 
-    std::wstring title = L"StarPlayer - " + std::filesystem::path(path).filename().wstring();
+    std::wstring fname = std::filesystem::path(path).filename().wstring();
+    std::wstring title = L"StarPlayer - " + fname;
     SetWindowTextW(m_hwnd, title.c_str());
-    m_uiOverlay.SetMediaTitle(std::filesystem::path(path).filename().wstring());
+    m_uiOverlay.SetMediaTitle(fname);
     if (m_inTray) {
-        ShowTrayNotification(L"StarPlayer - Loaded", std::filesystem::path(path).filename().wstring());
+        ShowTrayNotification(L"StarPlayer - Loading", fname);
     }
 
-    bool shouldAutoPlay = forceAutoPlay || m_autoPlayOnOpen;
-    m_playerEngine.OpenMedia(path.c_str(), m_hwnd, shouldAutoPlay);
+    m_pendingStartTime = startTime;
+    m_pendingStartVol = startVol;
+    m_pendingAutoPlay = forceAutoPlay || m_autoPlayOnOpen;
+    m_lastSlideTick = GetTickCount();
+
+    m_uiOverlay.SetLoadingState(true, fname);
+    m_uiOverlay.SetTimelineWaveform({});
+    m_uiOverlay.SetVisible(true);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+
+    // Non-blocking async open on cancellable worker thread (zero UI freeze!)
+    m_playerEngine.OpenMediaAsync(path.c_str(), m_hwnd, m_pendingAutoPlay, WM_APP_MEDIA_OPENED);
+}
+
+void CStarPlayerApp::OnAsyncMediaOpened(bool success) {
+    m_uiOverlay.SetLoadingState(false);
+    if (!success) {
+        m_uiOverlay.ShowOSD(L"Failed to open media", 3000);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+
     LoadBookmarks();
     LoadLyricsForCurrentFile();
     m_uiOverlay.SetHWAccelName(m_playerEngine.GetHWAccelName());
-    if (startVol >= 0.0f) {
-        m_playerEngine.SetVolume(startVol);
+    m_uiOverlay.SetHdrActive(m_playerEngine.GetVideoRenderer()->IsHdrContentDetected());
+    if (m_pendingStartVol >= 0.0f) {
+        m_playerEngine.SetVolume(m_pendingStartVol);
     }
-    if (shouldAutoPlay) {
+
+    if (m_playerEngine.IsStillImage()) {
+        MediaStats st = m_playerEngine.GetStats();
+        wchar_t ib[128];
+        swprintf_s(ib, L"Image Viewer (%dx%d) — Wheel/+/- Zoom, Alt+R Rotate, N/B Next/Prev", st.width, st.height);
+        m_uiOverlay.ShowOSD(ib, 3200);
+        m_lastSlideTick = GetTickCount();
+    } else if (m_pendingAutoPlay) {
         m_playerEngine.Play();
+        TriggerAutoDeinterlaceCheck();
     } else {
         m_uiOverlay.SetVisible(true);
         m_uiOverlay.ShowOSD(L"Loaded (Paused) — Click Play or Press Space", 3000);
     }
 
-    if (startTime <= 0.0) {
-        startTime = CheckAndResumePlayback(path);
+    double stSec = m_pendingStartTime;
+    if (stSec <= 0.0 && !m_playerEngine.IsStillImage()) {
+        stSec = CheckAndResumePlayback(m_currentFile);
     }
-    if (startTime > 0.0) {
-        m_playerEngine.Seek(startTime / (std::max)(1.0, m_playerEngine.GetDuration()));
-    }
-
-    // Only run background auto-deinterlace probe when actively playing (keeps paused open instant)
-    if (shouldAutoPlay) {
-        TriggerAutoDeinterlaceCheck();
+    if (stSec > 0.0 && m_playerEngine.GetDuration() > 1.0) {
+        m_playerEngine.Seek(stSec / m_playerEngine.GetDuration());
     }
     InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::LaunchBatchTranscoder() {
+    CBatchTranscoderDialog::Show(m_hwnd, m_currentFile);
+}
+
+void CStarPlayerApp::OpenSecondarySubtitleDialog() {
+    wchar_t szFile[MAX_PATH] = {};
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"Subtitle Files (*.srt;*.vtt;*.ass;*.ssa)\0*.srt;*.vtt;*.ass;*.ssa\0All Files\0*.*\0";
+    ofn.lpstrTitle = L"Load Secondary Subtitle Track (Dual-Subtitles)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        if (m_playerEngine.LoadSecondarySubtitleFile(szFile)) {
+            m_uiOverlay.ShowOSD(L"Dual-Subtitles Active: " + std::filesystem::path(szFile).filename().wstring(), 3000);
+        } else {
+            m_uiOverlay.ShowOSD(L"Failed to parse secondary subtitle file", 2500);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+bool CStarPlayerApp::IsCurrentFileFavorite() const {
+    if (m_currentFile.empty()) return false;
+    HKEY hKey = NULL;
+    bool found = false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Favorites", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        for (int i = 0; i < 40; ++i) {
+            wchar_t vn[20], val[MAX_PATH] = {};
+            swprintf_s(vn, L"Fav%d", i);
+            DWORD cb = sizeof(val);
+            if (RegQueryValueExW(hKey, vn, nullptr, nullptr, (LPBYTE)val, &cb) == ERROR_SUCCESS) {
+                if (_wcsicmp(val, m_currentFile.c_str()) == 0) { found = true; break; }
+            }
+        }
+        RegCloseKey(hKey);
+    }
+    return found;
+}
+
+void CStarPlayerApp::ToggleFavoriteCurrentFile() {
+    if (m_currentFile.empty()) {
+        m_uiOverlay.ShowOSD(L"No media file open to favorite");
+        return;
+    }
+    std::vector<std::wstring> favs;
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Favorites", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        for (int i = 0; i < 40; ++i) {
+            wchar_t vn[20], val[MAX_PATH] = {};
+            swprintf_s(vn, L"Fav%d", i);
+            DWORD cb = sizeof(val);
+            if (RegQueryValueExW(hKey, vn, nullptr, nullptr, (LPBYTE)val, &cb) == ERROR_SUCCESS && wcslen(val) > 0) {
+                favs.push_back(val);
+            }
+        }
+        RegCloseKey(hKey);
+    }
+    bool removed = false;
+    for (auto it = favs.begin(); it != favs.end(); ) {
+        if (_wcsicmp(it->c_str(), m_currentFile.c_str()) == 0) {
+            it = favs.erase(it);
+            removed = true;
+        } else ++it;
+    }
+    if (!removed) {
+        favs.insert(favs.begin(), m_currentFile);
+        if (favs.size() > 40) favs.resize(40);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Favorites");
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\Favorites", 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        for (size_t i = 0; i < favs.size(); ++i) {
+            wchar_t vn[20];
+            swprintf_s(vn, L"Fav%zu", i);
+            RegSetValueExW(hKey, vn, 0, REG_SZ, (const BYTE*)favs[i].c_str(), (DWORD)((favs[i].size() + 1) * sizeof(wchar_t)));
+        }
+        RegCloseKey(hKey);
+    }
+    m_uiOverlay.ShowOSD(removed ? L"Removed from StarPlayer Library Favorites" : L"Added to StarPlayer Library Favorites");
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::ToggleRemoteControlServer() {
+    if (m_remoteServer.IsRunning()) {
+        m_remoteServer.Stop();
+        m_uiOverlay.ShowOSD(L"Wi-Fi Remote & Watch-Party Server: STOPPED", 3000);
+    } else {
+        if (m_remoteServer.Start(m_hwnd, 8765)) {
+            std::wstring url = m_remoteServer.GetLocalLanUrl();
+            m_uiOverlay.ShowOSD(L"Wi-Fi Remote Running: " + url, 5000);
+            MessageBoxW(m_hwnd,
+                (L"StarPlayer Wi-Fi Remote & Watch-Party Host is running!\n\n"
+                 L"Open on your phone or another browser on Wi-Fi:\n" + url +
+                 L"\n\nOr enter this address in another PC's StarPlayer under\n"
+                 L"Tools -> Join Watch-Party LAN Host to sync playback.").c_str(),
+                L"StarPlayer Wi-Fi Remote & Watch-Party", MB_OK | MB_ICONINFORMATION);
+        } else {
+            m_uiOverlay.ShowOSD(L"Failed to bind port 8765 for Wi-Fi Remote", 3000);
+        }
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::JoinWatchPartyPrompt() {
+    if (m_remoteServer.IsWatchPartyClientRunning()) {
+        m_remoteServer.StopWatchPartyClient();
+        m_uiOverlay.ShowOSD(L"Disconnected from Watch-Party LAN Host", 3000);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    // Simple native prompt reusing UrlPromptWndProc
+    UrlDialogContext ctx;
+    ctx.hEdit = NULL;
+    const wchar_t* SZ_WP_CLASS = L"StarPlayerWatchPartyPrompt";
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = UrlPromptWndProc;
+    wc.hInstance = m_hInst;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = SZ_WP_CLASS;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassExW(&wc);
+
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, SZ_WP_CLASS,
+        L"Join Watch-Party LAN Host (e.g. 192.168.1.50:8765)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        0, 0, 480, 150, m_hwnd, NULL, m_hInst, &ctx);
+    if (!hDlg) return;
+    EnableWindow(m_hwnd, FALSE);
+    MSG msg;
+    while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            SendMessage(hDlg, WM_COMMAND, 1, 0);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessage(hDlg, WM_COMMAND, 2, 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    EnableWindow(m_hwnd, TRUE);
+    SetForegroundWindow(m_hwnd);
+    if (!ctx.enteredUrl.empty()) {
+        m_remoteServer.StartWatchPartyClient(m_hwnd, ctx.enteredUrl, 8765);
+        m_uiOverlay.ShowOSD(L"Watch-Party Syncing with " + ctx.enteredUrl, 4000);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
@@ -418,7 +600,9 @@ void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
             L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
             L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
             L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr", L".shn",
-            L".mka", L".ac3", L".dts", L".m3u", L".m3u8", L".pls", L".xspf"
+            L".mka", L".ac3", L".dts", L".m3u", L".m3u8", L".pls", L".xspf",
+            L".webp", L".avif", L".heic", L".heif", L".jxl", L".gif", L".apng",
+            L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff", L".psd", L".exr", L".qoi", L".dds"
         };
 
         for (const auto& entry : std::filesystem::directory_iterator(parent)) {
@@ -898,7 +1082,7 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             ofn.hwndOwner = m_hwnd;
             ofn.lpstrFile = szFile;
             ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0RealMedia & QuickTime\0*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mov;*.qt\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Animated Formats\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
                 OpenFile(szFile);
@@ -1420,7 +1604,56 @@ LRESULT CALLBACK CStarPlayerApp::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
 }
 
 LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (m_taskbar.GetTaskbarCreatedMsg() != 0 && uMsg == m_taskbar.GetTaskbarCreatedMsg()) {
+        m_taskbar.OnTaskbarCreated();
+        return 0;
+    }
     switch (uMsg) {
+    case WM_APP_MEDIA_OPENED: {
+        OnAsyncMediaOpened(wParam != 0);
+        return 0;
+    }
+    case CRemoteControlServer::WM_REMOTE_CMD: {
+        switch ((CRemoteControlServer::RemoteAction)wParam) {
+        case CRemoteControlServer::ACT_TOGGLE_PLAY: m_playerEngine.TogglePlay(); break;
+        case CRemoteControlServer::ACT_PLAY: m_playerEngine.Play(); break;
+        case CRemoteControlServer::ACT_PAUSE: m_playerEngine.Pause(); break;
+        case CRemoteControlServer::ACT_STOP: m_playerEngine.Stop(); break;
+        case CRemoteControlServer::ACT_PREV: PrevTrack(); break;
+        case CRemoteControlServer::ACT_NEXT: NextTrack(); break;
+        case CRemoteControlServer::ACT_MUTE: m_playerEngine.ToggleMute(); break;
+        case CRemoteControlServer::ACT_VOL_UP: m_playerEngine.VolumeChange(+0.05f); break;
+        case CRemoteControlServer::ACT_VOL_DOWN: m_playerEngine.VolumeChange(-0.05f); break;
+        case CRemoteControlServer::ACT_SEEK_REL_BACK: m_playerEngine.SeekRelative(-10.0); break;
+        case CRemoteControlServer::ACT_SEEK_REL_FWD: m_playerEngine.SeekRelative(+10.0); break;
+        case CRemoteControlServer::ACT_FULLSCREEN: ToggleFullscreen(); break;
+        case CRemoteControlServer::ACT_SEEK_ABS_MS: {
+            double dur = m_playerEngine.GetDuration();
+            if (dur > 0.1) m_playerEngine.Seek(((double)lParam / 1000.0) / dur);
+            break;
+        }
+        case CRemoteControlServer::ACT_SET_VOL_PCT:
+            m_playerEngine.SetVolume((float)lParam / 100.0f);
+            break;
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_APPCOMMAND: {
+        UINT appCmd = GET_APPCOMMAND_LPARAM(lParam);
+        switch (appCmd) {
+        case APPCOMMAND_MEDIA_PLAY_PAUSE: m_playerEngine.TogglePlay(); InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_MEDIA_PLAY:       m_playerEngine.Play();       InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_MEDIA_PAUSE:      m_playerEngine.Pause();      InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_MEDIA_STOP:       m_playerEngine.Stop();       InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_MEDIA_NEXTTRACK:  NextTrack();                 return TRUE;
+        case APPCOMMAND_MEDIA_PREVIOUSTRACK: PrevTrack();              return TRUE;
+        case APPCOMMAND_VOLUME_MUTE:      m_playerEngine.ToggleMute(); InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_VOLUME_UP:        m_playerEngine.VolumeChange(+0.05f); InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        case APPCOMMAND_VOLUME_DOWN:      m_playerEngine.VolumeChange(-0.05f); InvalidateRect(m_hwnd, nullptr, FALSE); return TRUE;
+        }
+        break;
+    }
     case WM_HELP: {
         CTutorialDialog::Show(m_hwnd);
         return TRUE;
@@ -1554,7 +1787,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             wchar_t szFile[MAX_PATH] = {};
             OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
             ofn.hwndOwner = m_hwnd; ofn.lpstrFile = szFile; ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0RealMedia & QuickTime\0*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mov;*.qt\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Animated Formats\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) OpenFile(szFile);
             return 0;
@@ -1733,6 +1966,41 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
         }
+        // Taskbar Thumbnail Toolbar Buttons (ITaskbarList3)
+        case CTaskbarIntegration::THUMB_BTN_PREV: PrevTrack(); return 0;
+        case CTaskbarIntegration::THUMB_BTN_PLAY: m_playerEngine.TogglePlay(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case CTaskbarIntegration::THUMB_BTN_NEXT: NextTrack(); return 0;
+        // v2.2.0 Smart Library Favorites, Slideshow, Dual-Subs, HDR, Motion Interp, Batch, Remote, Waveform/LUFS
+        case 7240: ToggleFavoriteCurrentFile(); return 0;
+        case 7241: m_slideshowIntervalSec = 0;  m_uiOverlay.ShowOSD(L"Image Slideshow: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7242: m_slideshowIntervalSec = 3;  m_lastSlideTick = GetTickCount(); m_uiOverlay.ShowOSD(L"Image Slideshow: Every 3s"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7243: m_slideshowIntervalSec = 5;  m_lastSlideTick = GetTickCount(); m_uiOverlay.ShowOSD(L"Image Slideshow: Every 5s"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7244: m_slideshowIntervalSec = 10; m_lastSlideTick = GetTickCount(); m_uiOverlay.ShowOSD(L"Image Slideshow: Every 10s"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7245: OpenSecondarySubtitleDialog(); return 0;
+        case 7246: m_playerEngine.ToggleDualSubtitles(); m_uiOverlay.ShowOSD(m_playerEngine.AreDualSubtitlesEnabled() ? L"Dual-Subtitles: ON" : L"Dual-Subtitles: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7247: m_playerEngine.ClearSecondarySubtitles(); m_uiOverlay.ShowOSD(L"Secondary Subtitle Cleared"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7248: m_playerEngine.AdjustSubtitleSync(+100); { wchar_t b[48]; swprintf_s(b, L"Subtitle Sync: %+.2fs", m_playerEngine.GetSubtitleSyncOffsetMs() / 1000.0); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7249: m_playerEngine.AdjustSubtitleSync(-100); { wchar_t b[48]; swprintf_s(b, L"Subtitle Sync: %+.2fs", m_playerEngine.GetSubtitleSyncOffsetMs() / 1000.0); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7250: case 7251: case 7252: case 7253: case 7254: {
+            HdrToneMapMode tm = (HdrToneMapMode)(cmdId - 7250);
+            m_playerEngine.GetVideoRenderer()->SetHdrToneMapMode(tm);
+            m_uiOverlay.ShowOSD(std::wstring(L"HDR Tone-Mapping: ") + CVideoRenderer::GetHdrToneMapModeName(tm));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7255: m_playerEngine.GetVideoRenderer()->AdjustHdrPeakNits(+100.0f); { wchar_t b[48]; swprintf_s(b, L"HDR Peak Nits: %.0f nits", m_playerEngine.GetVideoRenderer()->GetHdrPeakNits()); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7256: m_playerEngine.GetVideoRenderer()->AdjustHdrPeakNits(-100.0f); { wchar_t b[48]; swprintf_s(b, L"HDR Peak Nits: %.0f nits", m_playerEngine.GetVideoRenderer()->GetHdrPeakNits()); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7257: {
+            bool on = m_playerEngine.GetVideoRenderer()->ToggleMotionInterp();
+            m_uiOverlay.ShowOSD(on ? L"Motion Interpolation (Smooth Motion): ON" : L"Motion Interpolation: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7260: LaunchBatchTranscoder(); return 0;
+        case 7261: ToggleRemoteControlServer(); return 0;
+        case 7262: JoinWatchPartyPrompt(); return 0;
+        case 7265: m_uiOverlay.ToggleTimelineWaveform(); m_uiOverlay.ShowOSD(m_uiOverlay.IsTimelineWaveformVisible() ? L"Timeline Audio Waveform: ON" : L"Timeline Audio Waveform: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7266: m_uiOverlay.ToggleLoudnessMeter(); m_uiOverlay.ShowOSD(m_uiOverlay.IsLoudnessMeterVisible() ? L"Broadcast Loudness Meter (LUFS): ON" : L"Broadcast Loudness Meter: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7189:
             m_autoDeinterlace = !m_autoDeinterlace;
             {
@@ -1777,7 +2045,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6510: m_uiOverlay.SetSkin(SKIN_MODERN_DARK); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6511: m_uiOverlay.SetSkin(SKIN_WMP_CLASSIC); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6512: m_uiOverlay.SetSkin(SKIN_MINIMAL_COMPACT); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
-        case 6800: case 6801: case 6802: case 6803: case 6804: case 6805: case 6806: case 6807: case 6808: case 6809: case 6810: case 6811: case 6812: case 6813: case 6814: case 6815: case 6816: {
+        case 6800: case 6801: case 6802: case 6803: case 6804: case 6805: case 6806: case 6807: case 6808: case 6809: case 6810: case 6811: case 6812: case 6813: case 6814: case 6815: case 6816: case 6817: case 6818: {
             PixelShaderEffect effect = (PixelShaderEffect)(cmdId - 6800);
             m_playerEngine.GetVideoRenderer()->SetPixelShader(effect);
             std::wstring osd = L"Pixel Shader: ";
@@ -2082,7 +2350,42 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 m_playerEngine.GetPosition(),
                 m_playerEngine.GetDuration(),
                 m_playerEngine.GetSpeed());
-            m_uiOverlay.SetSubtitleText(m_playerEngine.GetCurrentSubtitle());
+            {
+                std::wstring priSub;
+                bool hasClr = false;
+                COLORREF subClr = RGB(255, 255, 255);
+                m_playerEngine.GetCurrentSubtitleStyled(priSub, hasClr, subClr);
+                std::wstring secSub = m_playerEngine.GetCurrentSecondarySubtitle();
+                m_uiOverlay.SetSubtitleStyled(priSub, hasClr, subClr, secSub);
+            }
+            {
+                float lufs = -70.0f, peakDb = -70.0f;
+                m_playerEngine.GetLoudnessStats(lufs, peakDb);
+                m_uiOverlay.SetLoudnessStats(lufs, peakDb);
+                std::vector<float> wf;
+                m_playerEngine.GetTimelineWaveform(wf);
+                if (!wf.empty()) m_uiOverlay.SetTimelineWaveform(wf);
+            }
+            m_uiOverlay.SetHdrActive(m_playerEngine.GetVideoRenderer()->IsHdrContentDetected());
+            m_taskbar.UpdatePlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsOpening(),
+                                          m_playerEngine.GetPosition(), m_playerEngine.GetDuration());
+            if (m_remoteServer.IsRunning() || m_remoteServer.IsWatchPartyClientRunning()) {
+                RemotePlayerSnapshot snap;
+                snap.isPlaying = m_playerEngine.IsPlaying();
+                snap.isMuted = m_playerEngine.IsMuted();
+                snap.volume = m_playerEngine.GetVolume();
+                snap.positionSec = m_playerEngine.GetPosition();
+                snap.durationSec = m_playerEngine.GetDuration();
+                snap.title = m_uiOverlay.GetMediaTitle();
+                m_remoteServer.UpdateSnapshot(snap);
+            }
+            if (m_slideshowIntervalSec > 0 && m_playerEngine.IsStillImage() && m_playlist.size() > 1) {
+                DWORD nowT = GetTickCount();
+                if (nowT - m_lastSlideTick >= (DWORD)(m_slideshowIntervalSec * 1000)) {
+                    m_lastSlideTick = nowT;
+                    NextTrack();
+                }
+            }
             MediaStats st = m_playerEngine.GetStats();
             wchar_t hudBuf[512] = {};
             swprintf_s(hudBuf,
@@ -2659,6 +2962,10 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             SHAppBarMessage(ABM_REMOVE, &abd);
         }
         CVideoRecorder::Stop();
+        m_remoteServer.Stop();
+        m_remoteServer.StopWatchPartyClient();
+        m_taskbar.Cleanup();
+        m_playerEngine.CancelPendingOpen();
         PostQuitMessage(0);
         return 0;
     }
@@ -3995,6 +4302,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hOpenMenu, 6002, L"Reveal in Explorer", L"Ctrl+E");
     menu.AddItem(hOpenMenu, 6003, L"Rename File...", L"F2");
     menu.AddItem(hOpenMenu, 6004, L"Copy File to Clipboard", L"Ctrl+C");
+    menu.AddItem(hOpenMenu, 7240, IsCurrentFileFavorite() ? L"Remove from Library Favorites" : L"Add to Library Favorites", L"", IsCurrentFileFavorite());
     menu.AddItem(hOpenMenu, 6005, L"Move to Recycle Bin", L"Del");
     menu.AddSubMenu(hRoot, hOpenMenu, L"&File");
 
@@ -4051,6 +4359,12 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddSeparator(hPlayMenu);
     menu.AddItem(hPlayMenu, 7230, L"Auto-Play Media on Open", L"", m_autoPlayOnOpen);
     menu.AddItem(hPlayMenu, 7231, L"Auto-Play in Explorer Preview Pane", L"", m_previewAutoPlay);
+    HMENU hSlideMenu = menu.CreateSubMenu();
+    menu.AddItem(hSlideMenu, 7241, L"Off", L"", (m_slideshowIntervalSec == 0));
+    menu.AddItem(hSlideMenu, 7242, L"Every 3 Seconds", L"", (m_slideshowIntervalSec == 3));
+    menu.AddItem(hSlideMenu, 7243, L"Every 5 Seconds", L"", (m_slideshowIntervalSec == 5));
+    menu.AddItem(hSlideMenu, 7244, L"Every 10 Seconds", L"", (m_slideshowIntervalSec == 10));
+    menu.AddSubMenu(hPlayMenu, hSlideMenu, L"Image Slideshow Timer");
     menu.AddSeparator(hPlayMenu);
     menu.AddItem(hPlayMenu, 8003, L"Previous Track", L"B");
     menu.AddItem(hPlayMenu, 8002, L"Next Track", L"N");
@@ -4121,6 +4435,9 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     // 4. Subtitles Submenu
     HMENU hSubMenu = menu.CreateSubMenu();
     menu.AddItem(hSubMenu, 6300, L"Load External Subtitle File...", L"Ctrl+L");
+    menu.AddItem(hSubMenu, 7245, L"Load Secondary Subtitle (Dual-Subtitles)...");
+    menu.AddItem(hSubMenu, 7246, L"Show Dual-Subtitles (Top + Bottom)", L"", m_playerEngine.AreDualSubtitlesEnabled());
+    menu.AddItem(hSubMenu, 7247, L"Clear Secondary Subtitle", L"", false, !m_playerEngine.HasSecondarySubtitles());
     menu.AddItem(hSubMenu, 7160, L"Auto-Search Subtitles Online...", L"Ctrl+Shift+S");
     menu.AddItem(hSubMenu, 7185, L"Load Synced Lyrics File (.lrc)...", L"Ctrl+Shift+Y");
     menu.AddItem(hSubMenu, 6301, L"Show / Hide Subtitles", L"V", m_playerEngine.AreSubtitlesEnabled());
@@ -4148,6 +4465,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     HMENU hSubSyncMenu = menu.CreateSubMenu();
     menu.AddItem(hSubSyncMenu, 6302, L"Subtitle Sync +0.5s", L"Shift+>");
     menu.AddItem(hSubSyncMenu, 6303, L"Subtitle Sync -0.5s", L"Shift+<");
+    menu.AddItem(hSubSyncMenu, 7248, L"Fine Subtitle Sync +0.1s (+100ms)");
+    menu.AddItem(hSubSyncMenu, 7249, L"Fine Subtitle Sync -0.1s (-100ms)");
     menu.AddItem(hSubSyncMenu, 6304, L"Reset Subtitle Sync (0.00s)");
     menu.AddSubMenu(hSubMenu, hSubSyncMenu, L"Subtitle Sync");
     menu.AddSeparator(hSubMenu);
@@ -4214,7 +4533,23 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddSeparator(hShaderMenu);
     menu.AddItem(hShaderMenu, 6815, L"CyberLink TrueTheater Lighting (CLEV Dynamic Luma)", L"Shift+T", (curShader == SHADER_TRUETHEATER_LIGHTING));
     menu.AddItem(hShaderMenu, 6816, L"Sonic CinePlayer 35mm Celluloid Film Grain", L"Shift+G", (curShader == SHADER_35MM_FILM_GRAIN));
-    menu.AddSubMenu(hVideoMenu, hShaderMenu, L"Pixel Shaders / Post-Processing", L"Ctrl+P");
+    menu.AddSeparator(hShaderMenu);
+    menu.AddItem(hShaderMenu, 6817, L"AMD FidelityFX CAS (Contrast-Adaptive Upscaler)", L"", (curShader == SHADER_AMD_CAS));
+    menu.AddItem(hShaderMenu, 6818, L"Anime4K Edge Restore && Line Clarity Upscaler", L"", (curShader == SHADER_ANIME4K_RESTORE));
+    menu.AddSubMenu(hVideoMenu, hShaderMenu, L"Pixel Shaders / Upscalers", L"Ctrl+P");
+
+    HMENU hHdrMenu = menu.CreateSubMenu();
+    HdrToneMapMode curTm = m_playerEngine.GetVideoRenderer()->GetHdrToneMapMode();
+    menu.AddItem(hHdrMenu, 7250, L"Off (Pass-through)", L"", (curTm == HDR_TM_OFF));
+    menu.AddItem(hHdrMenu, 7251, L"Auto HDR10/HLG -> ACES Filmic (Default)", L"", (curTm == HDR_TM_AUTO_ACES));
+    menu.AddItem(hHdrMenu, 7252, L"HDR -> Hable / Uncharted-2 Filmic", L"", (curTm == HDR_TM_HABLE));
+    menu.AddItem(hHdrMenu, 7253, L"HDR -> Reinhard Extended", L"", (curTm == HDR_TM_REINHARD));
+    menu.AddItem(hHdrMenu, 7254, L"Force ACES Filmic (All Video)", L"", (curTm == HDR_TM_FORCE_ACES));
+    menu.AddSeparator(hHdrMenu);
+    menu.AddItem(hHdrMenu, 7255, L"Increase Peak Nits (+100 nits)");
+    menu.AddItem(hHdrMenu, 7256, L"Decrease Peak Nits (-100 nits)");
+    menu.AddSubMenu(hVideoMenu, hHdrMenu, L"HDR10 / HLG / Dolby Vision Tone-Mapping");
+    menu.AddItem(hVideoMenu, 7257, L"Motion Interpolation (Smooth 60Hz Motion)", L"", m_playerEngine.GetVideoRenderer()->IsMotionInterpEnabled());
     menu.AddSeparator(hVideoMenu);
 
     // KMPlayer Deinterlacing Submenu
@@ -4265,6 +4600,13 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6402, L"Export Animated GIF Clip...", L"Ctrl+Shift+G");
     menu.AddItem(hToolsMenu, 7182, L"Burst Capture Frames (A-B \x2192 PNGs)", L"Alt+E");
     menu.AddItem(hToolsMenu, 6406, L"Trim Video Clip (RealTrimmer)...", L"Ctrl+T");
+    menu.AddItem(hToolsMenu, 7260, L"Batch Transcoder, Remuxer && Lossless Joiner...");
+    menu.AddItem(hToolsMenu, 7261, m_remoteServer.IsRunning()
+                 ? L"\x25CF Stop Wi-Fi Remote && Watch-Party Host"
+                 : L"Start Wi-Fi Remote Control && Watch-Party Host...");
+    menu.AddItem(hToolsMenu, 7262, m_remoteServer.IsWatchPartyClientRunning()
+                 ? L"\x25CF Disconnect Watch-Party LAN Sync"
+                 : L"Join Watch-Party LAN Host...");
     menu.AddItem(hToolsMenu, 6744, L"Zoom Timeline to Trim Selection", L"Ctrl+Z");
     menu.AddItem(hToolsMenu, 6403, L"Capture Snapshot to File", L"Ctrl+E");
     menu.AddItem(hToolsMenu, 7181, L"Capture Snapshot as JPEG", L"Ctrl+Alt+E");
@@ -4317,6 +4659,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
+    menu.AddItem(hViewMenu, 7265, L"Timeline Audio Waveform", L"", m_uiOverlay.IsTimelineWaveformVisible());
+    menu.AddItem(hViewMenu, 7266, L"Broadcast Loudness Meter (LUFS / True-Peak)", L"", m_uiOverlay.IsLoudnessMeterVisible());
     menu.AddItem(hViewMenu, 7232, L"High-Visibility Large UI && Text", L"Alt+H", m_highVisibilityUI);
     menu.AddItem(hViewMenu, 6740, L"Timeline Zoom (LosslessCut)", L"Z", m_uiOverlay.IsTimelineZoomed());
     menu.AddItem(hViewMenu, 6505, L"Audio Spectrum Visualizer", L"Ctrl+V", m_uiOverlay.IsVisualizerEnabled());

@@ -19,9 +19,12 @@ enum HWAccelType {
 };
 
 struct SubtitleItem {
-    int64_t startMs;
-    int64_t endMs;
+    int64_t startMs = 0;
+    int64_t endMs = 0;
     std::wstring text;
+    bool hasColor = false;
+    COLORREF color = RGB(255, 255, 255);
+    int alignment = 2; // ASS \an1..9 (2 = bottom-center, 8 = top-center)
 };
 
 struct ChapterInfo {
@@ -93,9 +96,11 @@ private:
     std::atomic<int> m_targetAudioTrackIndex;
     std::atomic<int64_t> m_audioSyncOffsetMs;
 
-    // Subtitles
+    // Subtitles (Primary + Secondary Dual-Subtitles & ASS/SSA Rich Styling)
     std::vector<SubtitleItem> m_subtitles;
+    std::vector<SubtitleItem> m_subtitlesSecondary;
     std::atomic<bool> m_subtitlesEnabled;
+    std::atomic<bool> m_dualSubtitlesEnabled;
     std::atomic<int64_t> m_subtitleSyncOffsetMs;
     std::wstring m_activeSubtitleText;
     std::mutex m_subMutex;
@@ -141,6 +146,20 @@ private:
     std::atomic<double> m_durationSec;
     std::atomic<bool> m_isMuted;
     std::atomic<float> m_playbackSpeed;
+    std::atomic<bool> m_isStillImage;
+
+    // Async Non-Blocking Open (Zero UI Freeze)
+    std::thread m_openThread;
+    std::atomic<bool> m_isOpening;
+    std::atomic<bool> m_abortOpen;
+    std::atomic<uint64_t> m_openGen;
+    std::mutex m_openMutex;
+
+    // Background Timeline Audio Waveform Peak Extractor
+    std::thread m_waveformThread;
+    std::atomic<bool> m_abortWaveform;
+    std::vector<float> m_timelineWaveform;
+    mutable std::mutex m_waveformMutex;
 
 public:
     CPlayerEngine();
@@ -148,6 +167,14 @@ public:
 
     bool OpenMedia(const wchar_t* filePath, HWND hwnd, bool autoPlay = false);
     bool OpenMediaStream(IStream* pStream, HWND hwnd, bool autoPlay = false);
+    void OpenMediaAsync(const wchar_t* filePath, HWND hwnd, bool autoPlay, UINT completeMsg);
+    void CancelPendingOpen();
+    bool IsOpening() const { return m_isOpening.load(); }
+    bool IsStillImage() const { return m_isStillImage.load(); }
+    void GetTimelineWaveform(std::vector<float>& outPeaks) const;
+    void GetLoudnessStats(float& outLufs, float& outTruePeakDb) const {
+        m_audioRenderer.GetLoudnessStats(outLufs, outTruePeakDb);
+    }
     void Play();
     void Pause();
     void TogglePlay();
@@ -189,10 +216,17 @@ public:
     void SetHWAccel(HWAccelType type);
     const wchar_t* CycleHWAccel();
 
-    // Subtitles
+    // Subtitles (Primary, Dual-Subtitles & ASS/SSA Rich Styling)
     void ToggleSubtitles();
     bool AreSubtitlesEnabled() const { return m_subtitlesEnabled.load(); }
     std::wstring GetCurrentSubtitle();
+    bool GetCurrentSubtitleStyled(std::wstring& outText, bool& outHasColor, COLORREF& outColor);
+    bool LoadSecondarySubtitleFile(const std::wstring& subPath);
+    void ClearSecondarySubtitles();
+    std::wstring GetCurrentSecondarySubtitle();
+    bool HasSecondarySubtitles() const { return !m_subtitlesSecondary.empty(); }
+    void ToggleDualSubtitles() { m_dualSubtitlesEnabled = !m_dualSubtitlesEnabled.load(); }
+    bool AreDualSubtitlesEnabled() const { return m_dualSubtitlesEnabled.load(); }
     void AdjustSubtitleSync(int deltaMs) { m_subtitleSyncOffsetMs += deltaMs; }
     void ResetSubtitleSync() { m_subtitleSyncOffsetMs = 0; }
     int64_t GetSubtitleSyncOffsetMs() const { return m_subtitleSyncOffsetMs.load(); }
@@ -334,6 +368,10 @@ private:
     bool InitStreamsAndStart(bool autoPlay);
     void DecodeLoop();
     void CleanupFFmpeg();
+    void StartWaveformExtraction(const std::wstring& path);
+    void StopWaveformExtraction();
+    static bool ParseSubtitleFileInternal(const std::wstring& subPath, std::vector<SubtitleItem>& outSubs);
+    static int InterruptCallback(void* opaque);
 
     static enum AVPixelFormat GetHwFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts);
     static int ReadStreamCallback(void* opaque, uint8_t* buf, int buf_size);

@@ -2,6 +2,8 @@
 #include "../Common.h"
 #include "../PlayerEngine.h"
 #include "../UIOverlay.h"
+#include "TaskbarIntegration.h"
+#include "RemoteControlServer.h"
 #include <vector>
 #include <string>
 
@@ -43,6 +45,7 @@ public:
     void ShowAudioCDDialog();
     void LaunchOpenUrl() { OpenUrlDialog(); }
     void LaunchRadioBrowser() { ShowRadioBrowser(); }
+    void LaunchBatchTranscoder();
 
     HWND GetHwnd() const { return m_hwnd; }
     void RunMessageLoop();
@@ -131,6 +134,21 @@ private:
     bool m_autoPlayOnOpen;
     bool m_previewAutoPlay;
     bool m_highVisibilityUI;
+
+    // v2.2.0: Async Open, Taskbar SMTC, Wi-Fi Remote & Watch-Party, Image Slideshow, Favorites
+    double m_pendingStartTime;
+    float m_pendingStartVol;
+    bool m_pendingAutoPlay;
+    int m_slideshowIntervalSec; // 0=off, 3, 5, 10
+    DWORD m_lastSlideTick;
+    CTaskbarIntegration m_taskbar;
+    CRemoteControlServer m_remoteServer;
+    void OnAsyncMediaOpened(bool success);
+    void OpenSecondarySubtitleDialog();
+    void ToggleFavoriteCurrentFile();
+    bool IsCurrentFileFavorite() const;
+    void ToggleRemoteControlServer();
+    void JoinWatchPartyPrompt();
 
     // Dual-Video Comparison (A|B split screen)
     void StartVideoComparison();

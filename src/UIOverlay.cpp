@@ -17,8 +17,15 @@ CUIOverlay::CUIOverlay()
       m_isHoveringSeek(false), m_isHoveringVolume(false),
       m_hoverMouseX(0), m_hoverMouseY(0), m_hoverRatio(0.0),
       m_osdExpireTime(0),
+      m_subHasOverrideColor(false),
+      m_subOverrideColor(RGB(255, 255, 255)),
       m_subtitleVerticalOffset(0),
       m_subtitleFontSize(28), m_subtitleColor(RGB(255, 255, 255)),
+      m_isLoading(false),
+      m_showTimelineWaveform(true),
+      m_showLoudnessMeter(false),
+      m_momentaryLufs(-70.0f),
+      m_truePeakDb(-70.0f),
       m_showVisualizer(true),
       m_highVisibility(true),
       m_showPlaylist(false),
@@ -1704,11 +1711,40 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
                 }
             }
         }
-        SetTextColor(hdc, m_subtitleColor);
+        SetTextColor(hdc, m_subHasOverrideColor ? m_subOverrideColor : m_subtitleColor);
         DrawTextW(hdc, m_subtitleText.c_str(), -1, &rcSub, DT_CENTER | DT_BOTTOM | DT_WORDBREAK);
         SelectObject(hdc, hOldFont);
         DeleteObject(hDynSubFont);
     }
+
+    // 1.2 Render Secondary Dual-Subtitle Track (top-center, gold/cyan outlined for language learning)
+    if (!m_subtitleSecondaryText.empty()) {
+        int secSz = (std::max)(18, m_subtitleFontSize - 2);
+        HFONT hSecSubFont = CreateFontW(
+            -secSz, 0, 0, 0, m_subBold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ hOldFont = SelectObject(hdc, hSecSubFont);
+        SetBkMode(hdc, TRANSPARENT);
+        RECT rcTopSub = { 24, 18, winWidth - 24, 18 + (std::max)(56, secSz * 3) };
+        SetTextColor(hdc, RGB(0, 0, 0));
+        int oMax = (std::max)(2, m_subOutlinePx);
+        for (int dx = -oMax; dx <= oMax; dx++) {
+            for (int dy = -oMax; dy <= oMax; dy++) {
+                if (dx || dy) {
+                    RECT rO = { rcTopSub.left + dx, rcTopSub.top + dy, rcTopSub.right + dx, rcTopSub.bottom + dy };
+                    DrawTextW(hdc, m_subtitleSecondaryText.c_str(), -1, &rO, DT_CENTER | DT_TOP | DT_WORDBREAK);
+                }
+            }
+        }
+        SetTextColor(hdc, RGB(255, 226, 70));
+        DrawTextW(hdc, m_subtitleSecondaryText.c_str(), -1, &rcTopSub, DT_CENTER | DT_TOP | DT_WORDBREAK);
+        SelectObject(hdc, hOldFont);
+        DeleteObject(hSecSubFont);
+    }
+
+    // 1.5 Render Broadcast Loudness Meter (LUFS / True-Peak dBTP)
+    DrawLoudnessMeter(hdc, winWidth, winHeight);
 
     // 1.8 Render Idle Welcome Screen or Paused Ready Prompt (high readability)
     DrawPausedOrIdleBanner(hdc, winWidth, winHeight);
@@ -2064,7 +2100,7 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     SetTextColor(hdc, RGB(248, 250, 255));
     DrawTextW(hdc, timeStr.c_str(), -1, &m_rcTimeText, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
-    // Seek Bar Track & Fill
+    // Seek Bar Track & Fill (+ Timeline Audio Waveform silhouette)
     int barW = m_rcSeekBar.right - m_rcSeekBar.left;
     int barH = m_highVisibility ? 6 : 4;
     int barY = (m_rcSeekBar.top + m_rcSeekBar.bottom - barH) / 2;
@@ -2072,6 +2108,7 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     HBRUSH hTrackBg = CreateSolidBrush(RGB(82, 88, 104));
     FillRect(hdc, &rcTrack, hTrackBg);
     DeleteObject(hTrackBg);
+    DrawTimelineWaveformOnSeekbar(hdc, m_rcSeekBar);
 
     // Mini-map overview when timeline is zoomed (LosslessCut style)
     if (m_timelineZoom > 1.001f && m_durationSec > 0.0) {
@@ -2203,8 +2240,134 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     SelectObject(hdc, hOldFont);
 }
 
+void CUIOverlay::DrawTimelineWaveformOnSeekbar(HDC hdc, const RECT& rcBar) {
+    if (!m_showTimelineWaveform || m_timelineWaveform.empty()) return;
+    int barW = rcBar.right - rcBar.left;
+    if (barW < 24) return;
+
+    int midY = (rcBar.top + rcBar.bottom) / 2;
+    int maxHalfH = m_highVisibility ? 13 : 9;
+    size_t n = m_timelineWaveform.size();
+    double playRatio = (m_durationSec > 0.0) ? (std::max)(0.0, (std::min)(1.0, MediaRatioToWindowRatio(m_currentSec / m_durationSec))) : 0.0;
+    int playedX = rcBar.left + (int)(barW * playRatio);
+
+    HBRUSH hPlayed = CreateSolidBrush(RGB(56, 196, 255));
+    HBRUSH hUnplayed = CreateSolidBrush(RGB(92, 114, 148));
+
+    int stepPx = (std::max)(2, barW / (int)n);
+    for (int x = rcBar.left; x < rcBar.right; x += stepPx) {
+        double wr = (double)(x - rcBar.left) / (double)barW;
+        double mr = WindowRatioToMediaRatio(wr);
+        size_t idx = (size_t)((std::max)(0.0, (std::min)(0.9999, mr)) * (double)n);
+        float amp = m_timelineWaveform[idx];
+        int h = (std::max)(1, (int)(amp * maxHalfH));
+        RECT col = { x, midY - h, (std::min)((int)rcBar.right, x + (std::max)(1, stepPx - 1)), midY + h };
+        FillRect(hdc, &col, (x <= playedX) ? hPlayed : hUnplayed);
+    }
+
+    DeleteObject(hPlayed);
+    DeleteObject(hUnplayed);
+}
+
+void CUIOverlay::DrawLoudnessMeter(HDC hdc, int winWidth, int winHeight) {
+    if (!m_showLoudnessMeter || winWidth < 340 || winHeight < 140) return;
+
+    int w = m_highVisibility ? 210 : 176;
+    int h = m_highVisibility ? 78 : 66;
+    int x = winWidth - w - 16 - (m_showPlaylist ? m_playlistWidth : 0);
+    int y = 16;
+    if (x < 16) return;
+
+    RECT rcPanel = { x, y, x + w, y + h };
+    HBRUSH hBg = CreateSolidBrush(RGB(10, 14, 22));
+    HPEN hPen = CreatePen(PS_SOLID, 2, RGB(55, 165, 255));
+    HGDIOBJ oldB = SelectObject(hdc, hBg);
+    HGDIOBJ oldP = SelectObject(hdc, hPen);
+    RoundRect(hdc, rcPanel.left, rcPanel.top, rcPanel.right, rcPanel.bottom, 10, 10);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(hBg);
+    DeleteObject(hPen);
+
+    HGDIOBJ oldF = SelectObject(hdc, m_hThumbFont);
+    SetBkMode(hdc, TRANSPARENT);
+    wchar_t line1[64], line2[64];
+    swprintf_s(line1, L"LUFS : %5.1f  (M)", m_momentaryLufs);
+    swprintf_s(line2, L"PEAK : %5.1f dBTP", m_truePeakDb);
+
+    RECT r1 = { x + 12, y + 8, x + w - 10, y + 28 };
+    RECT r2 = { x + 12, y + 28, x + w - 10, y + 48 };
+    SetTextColor(hdc, RGB(230, 246, 255));
+    DrawTextW(hdc, line1, -1, &r1, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    SetTextColor(hdc, (m_truePeakDb > -1.0f) ? RGB(255, 95, 95) : ((m_truePeakDb > -6.0f) ? RGB(255, 210, 60) : RGB(90, 240, 150)));
+    DrawTextW(hdc, line2, -1, &r2, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+    // Horizontal LUFS meter bar (-60..0)
+    RECT rcMeterBg = { x + 12, y + h - 20, x + w - 12, y + h - 9 };
+    HBRUSH hMBg = CreateSolidBrush(RGB(34, 42, 56));
+    FillRect(hdc, &rcMeterBg, hMBg);
+    DeleteObject(hMBg);
+
+    float norm = (std::max)(0.0f, (std::min)(1.0f, (m_momentaryLufs + 60.0f) / 60.0f));
+    int fillW = (int)((rcMeterBg.right - rcMeterBg.left) * norm);
+    if (fillW > 0) {
+        RECT rcFill = { rcMeterBg.left, rcMeterBg.top, rcMeterBg.left + fillW, rcMeterBg.bottom };
+        COLORREF c = (m_momentaryLufs > -9.0f) ? RGB(255, 80, 80) :
+                     (m_momentaryLufs > -18.0f) ? RGB(255, 205, 45) : RGB(50, 230, 130);
+        HBRUSH hMF = CreateSolidBrush(c);
+        FillRect(hdc, &rcFill, hMF);
+        DeleteObject(hMF);
+    }
+    SelectObject(hdc, oldF);
+}
+
 void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
     if (m_isAppbarMode || m_isTaskbarMode || m_isMiniPlayer || winWidth < 260 || winHeight < 140) return;
+
+    // Async Non-Blocking Loading Spinner Card
+    if (m_isLoading) {
+        std::wstring msg = L"Loading: " + (m_loadingLabel.empty() ? L"Media..." : m_loadingLabel);
+        HGDIOBJ oldF = SelectObject(hdc, m_hOsdFont);
+        RECT rcCalc = { 0, 0, 0, 0 };
+        DrawTextW(hdc, msg.c_str(), -1, &rcCalc, DT_CALCRECT);
+        int pw = (std::min)(winWidth - 48, (std::max)(260, (int)(rcCalc.right - rcCalc.left) + 48));
+        int ph = 64;
+        int px = (winWidth - pw) / 2;
+        int py = (winHeight - m_overlayHeight - ph) / 2;
+        RECT rcCard = { px, py, px + pw, py + ph };
+
+        HBRUSH hBg = CreateSolidBrush(RGB(14, 18, 28));
+        HPEN hPen = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
+        HGDIOBJ oldB = SelectObject(hdc, hBg);
+        HGDIOBJ oldP = SelectObject(hdc, hPen);
+        RoundRect(hdc, rcCard.left, rcCard.top, rcCard.right, rcCard.bottom, 14, 14);
+        SelectObject(hdc, oldB);
+        SelectObject(hdc, oldP);
+        DeleteObject(hBg);
+        DeleteObject(hPen);
+
+        RECT rcTxt = { px + 14, py + 8, px + pw - 14, py + 40 };
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(248, 252, 255));
+        DrawTextW(hdc, msg.c_str(), -1, &rcTxt, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+
+        // Animated progress shimmer bar
+        int barL = px + 24, barR = px + pw - 24, barW = barR - barL;
+        RECT rcTr = { barL, py + 46, barR, py + 52 };
+        HBRUSH hTr = CreateSolidBrush(RGB(36, 46, 66));
+        FillRect(hdc, &rcTr, hTr);
+        DeleteObject(hTr);
+        int segW = (std::max)(40, barW / 3);
+        int pos = (int)((GetTickCount() / 6) % (barW + segW)) - segW;
+        RECT rcSeg = { (std::max)(barL, barL + pos), py + 46, (std::min)(barR, barL + pos + segW), py + 52 };
+        if (rcSeg.right > rcSeg.left) {
+            HBRUSH hSeg = CreateSolidBrush(RGB(56, 189, 248));
+            FillRect(hdc, &rcSeg, hSeg);
+            DeleteObject(hSeg);
+        }
+        SelectObject(hdc, oldF);
+        return;
+    }
 
     // Idle welcome screen when no media is loaded (standalone player)
     if (!m_showPopOut && m_durationSec <= 0.0 && m_mediaTitle.empty() && !m_isPlaying) {

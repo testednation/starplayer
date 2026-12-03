@@ -28,7 +28,18 @@ enum PixelShaderEffect {
     SHADER_X_REALITY,       // Sony X-Reality for Mobile (Super Resolution + Texture Detail Reconstruction)
     SHADER_TRUETHEATER_LIGHTING, // CyberLink PowerDVD TrueTheater Lighting & CLEV (Dynamic Contrast & Detail)
     SHADER_35MM_FILM_GRAIN,      // Sonic CinePlayer 35mm Celluloid Film Grain Simulation
+    SHADER_AMD_CAS,              // AMD FidelityFX Contrast-Adaptive Sharpening (CAS) Upscaler
+    SHADER_ANIME4K_RESTORE,      // Anime4K Edge Restoration & Line Thinning Upscaler
     SHADER_COUNT
+};
+
+enum HdrToneMapMode {
+    HDR_TM_OFF = 0,
+    HDR_TM_AUTO_ACES,    // Auto-detect HDR10/HLG/Dolby Vision -> ACES Filmic
+    HDR_TM_HABLE,        // Uncharted 2 / Hable Filmic Tone-Mapping
+    HDR_TM_REINHARD,     // Reinhard Extended Luminance Tone-Mapping
+    HDR_TM_FORCE_ACES,   // Force ACES Filmic even without HDR metadata
+    HDR_TM_COUNT
 };
 
 enum AspectRatioMode {
@@ -111,6 +122,22 @@ private:
     float m_stabOffsetX;
     float m_stabOffsetY;
 
+    // HDR10 / HLG / Dolby Vision Tone-Mapping (ACES / Hable / Reinhard)
+    std::atomic<HdrToneMapMode> m_hdrToneMapMode;
+    std::atomic<float> m_hdrPeakNits; // 200..1000 nits, default 400
+    std::atomic<bool> m_hdrContentDetected;
+    int m_lastHdrTrc;
+    HdrToneMapMode m_lutMode;
+    float m_lutNits;
+    int m_lutTrc;
+    uint8_t m_hdrLut[256];
+
+    // Motion Interpolation (Smooth Motion temporal frame blend)
+    std::atomic<bool> m_motionInterpEnabled;
+    std::vector<uint8_t> m_interpPrevFrame;
+    int m_interpPrevW;
+    int m_interpPrevH;
+
 public:
     CVideoRenderer();
     ~CVideoRenderer();
@@ -185,7 +212,25 @@ public:
     static const wchar_t* GetStabilizationModeName(StabilizationMode mode);
     void ResetStabilizer();
 
+    // HDR10 / HLG / Dolby Vision Tone-Mapping
+    void SetHdrToneMapMode(HdrToneMapMode mode) { m_hdrToneMapMode = mode; }
+    HdrToneMapMode GetHdrToneMapMode() const { return m_hdrToneMapMode.load(); }
+    const wchar_t* CycleHdrToneMapMode();
+    static const wchar_t* GetHdrToneMapModeName(HdrToneMapMode mode);
+    void SetHdrPeakNits(float nits);
+    void AdjustHdrPeakNits(float deltaNits);
+    float GetHdrPeakNits() const { return m_hdrPeakNits.load(); }
+    bool IsHdrContentDetected() const { return m_hdrContentDetected.load(); }
+
+    // Motion Interpolation (24->60fps Smooth Motion)
+    void SetMotionInterpEnabled(bool on) { m_motionInterpEnabled = on; }
+    bool IsMotionInterpEnabled() const { return m_motionInterpEnabled.load(); }
+    bool ToggleMotionInterp() { bool n = !m_motionInterpEnabled.load(); m_motionInterpEnabled = n; return n; }
+
 private:
+    void RebuildHdrLut(HdrToneMapMode mode, float peakNits, int trc);
+    void ApplyHdrToneMapping(uint8_t* pData, int width, int height, int trc);
+    void ApplyMotionInterpolation(uint8_t* pData, int width, int height);
     void ApplyDeinterlacing(uint8_t* pData, int width, int height);
     void ApplyColorAdjustments(uint8_t* pData, int width, int height);
     void ApplyPixelShader(uint8_t* pData, int width, int height);

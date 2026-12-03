@@ -245,6 +245,7 @@ IFACEMETHODIMP CStarPlayerPreviewHandler::DoPreview() {
 
 IFACEMETHODIMP CStarPlayerPreviewHandler::Unload() {
     LogDebug(L"Unload called");
+    m_playerEngine.CancelPendingOpen();
     m_playerEngine.Close();
 
     if (m_isFullscreen) {

@@ -38,6 +38,7 @@ CAudioRenderer::CAudioRenderer()
       m_prebufferReady(false), m_needFadeIn(true), m_wasUnderrun(false),
       m_smoothedVol(1.0f),
       m_audioClockSec(-1.0), m_totalFramesPushed(0), m_basePtsSec(-1.0),
+      m_momentaryLufs(-70.0f), m_truePeakDb(-70.0f),
       m_wavePos(0) {
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     for (int i = 0; i < WAVE_POINTS; i++) m_waveBuf[i] = 0.0f;
@@ -238,11 +239,29 @@ void CAudioRenderer::UpdateVisualizerData(const float* pSamples, int writeFrames
         float scaled = (std::min)(1.0f, avg * 2.5f);
         m_spectrumBands[band] = m_spectrumBands[band] * 0.7f + scaled * 0.3f;
     }
+    double sumSq = 0.0;
+    float maxPeak = 0.0f;
     for (int s = 0; s < writeFrames; s++) {
         float mono = 0.0f;
-        for (int ch = 0; ch < outChannels; ch++) mono += pSamples[s * outChannels + ch];
+        for (int ch = 0; ch < outChannels; ch++) {
+            float v = pSamples[s * outChannels + ch];
+            mono += v;
+            float av = fabsf(v);
+            if (av > maxPeak) maxPeak = av;
+            sumSq += (double)v * (double)v;
+        }
         m_waveBuf[m_wavePos] = mono / (float)outChannels;
         m_wavePos = (m_wavePos + 1) % WAVE_POINTS;
+    }
+    int totalSamples = writeFrames * outChannels;
+    if (totalSamples > 0) {
+        double meanSq = sumSq / (double)totalSamples;
+        float instLufs = (meanSq > 1e-10) ? (float)(-0.691 + 10.0 * log10(meanSq)) : -70.0f;
+        float instPeak = (maxPeak > 1e-5f) ? (float)(20.0 * log10((double)maxPeak)) : -70.0f;
+        float prevLufs = m_momentaryLufs.load();
+        float prevPeak = m_truePeakDb.load();
+        m_momentaryLufs = prevLufs * 0.80f + instLufs * 0.20f;
+        m_truePeakDb = (instPeak > prevPeak) ? instPeak : (prevPeak * 0.90f + instPeak * 0.10f);
     }
 }
 

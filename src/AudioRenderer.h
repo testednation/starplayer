@@ -127,9 +127,11 @@ private:
     std::atomic<int64_t> m_totalFramesPushed;
     std::atomic<double> m_basePtsSec;
 
-    // Real-Time Audio Spectrum
+    // Real-Time Audio Spectrum & Broadcast Loudness (LUFS / True-Peak)
     float m_spectrumBands[16];
     std::mutex m_spectrumLock;
+    std::atomic<float> m_momentaryLufs;
+    std::atomic<float> m_truePeakDb;
 
     // Recent waveform ring (mono) for visualizer oscilloscope presets
     static const int WAVE_POINTS = 2048;
@@ -212,7 +214,11 @@ public:
     void SetEqGains(const float gains[10]);
     void GetEqGains(float outGains[10]) const;
 
-    // Audio Spectrum API
+    // Audio Spectrum & Broadcast Loudness API
     void GetSpectrum(float* outBands, int count);
     void GetWaveform(float* out, int count);
+    void GetLoudnessStats(float& outLufs, float& outTruePeakDb) const {
+        outLufs = m_momentaryLufs.load();
+        outTruePeakDb = m_truePeakDb.load();
+    }
 };

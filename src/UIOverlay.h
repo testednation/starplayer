@@ -107,13 +107,27 @@ private:
     std::wstring m_osdText;
     DWORD m_osdExpireTime;
 
-    // Subtitle text and styling
+    // Subtitle text and styling (Primary + Secondary Dual-Subtitles & ASS color)
     std::wstring m_subtitleText;
+    bool m_subHasOverrideColor;
+    COLORREF m_subOverrideColor;
+    std::wstring m_subtitleSecondaryText;
     int m_subtitleVerticalOffset; // pixels above bottom (default 0)
-    int m_subtitleFontSize;       // pt size (default 24)
+    int m_subtitleFontSize;       // pt size (default 28)
     COLORREF m_subtitleColor;     // subtitle text color
     bool m_subBold;               // bold subtitle font (default on)
-    int m_subOutlinePx;           // readability outline width 0..4 (default 2)
+    int m_subOutlinePx;           // readability outline width 0..4 (default 3)
+
+    // Async Loading Indicator
+    bool m_isLoading;
+    std::wstring m_loadingLabel;
+
+    // Timeline Audio Waveform & Broadcast Loudness Meter (LUFS / True-Peak)
+    bool m_showTimelineWaveform;
+    std::vector<float> m_timelineWaveform;
+    bool m_showLoudnessMeter;
+    float m_momentaryLufs;
+    float m_truePeakDb;
 
     // .lrc Synced Lyrics (Winamp heritage)
     std::wstring m_lyricsText;
@@ -300,6 +314,23 @@ public:
 
     void SetHighVisibility(bool enabled);
     bool IsHighVisibility() const { return m_highVisibility; }
+    void SetHdrActive(bool hdr) { m_isHdr = hdr; }
+
+    // Async Loading, Dual-Subtitles, Timeline Waveform & Broadcast LUFS Meter
+    void SetLoadingState(bool loading, const std::wstring& label = L"") { m_isLoading = loading; m_loadingLabel = label; }
+    bool IsLoading() const { return m_isLoading; }
+    void SetSubtitleStyled(const std::wstring& primary, bool hasColor, COLORREF color, const std::wstring& secondary) {
+        m_subtitleText = primary;
+        m_subHasOverrideColor = hasColor;
+        m_subOverrideColor = color;
+        m_subtitleSecondaryText = secondary;
+    }
+    void SetTimelineWaveform(const std::vector<float>& peaks) { m_timelineWaveform = peaks; }
+    void ToggleTimelineWaveform() { m_showTimelineWaveform = !m_showTimelineWaveform; }
+    bool IsTimelineWaveformVisible() const { return m_showTimelineWaveform; }
+    void SetLoudnessStats(float lufs, float truePeakDb) { m_momentaryLufs = lufs; m_truePeakDb = truePeakDb; }
+    void ToggleLoudnessMeter() { m_showLoudnessMeter = !m_showLoudnessMeter; }
+    bool IsLoudnessMeterVisible() const { return m_showLoudnessMeter; }
 
     void UpdateLayout(int winWidth, int winHeight);
     Action OnMouseMove(int x, int y, int winWidth, int winHeight);
@@ -313,6 +344,8 @@ public:
 private:
     void RebuildFonts();
     void DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight);
+    void DrawLoudnessMeter(HDC hdc, int winWidth, int winHeight);
+    void DrawTimelineWaveformOnSeekbar(HDC hdc, const RECT& rcBar);
     void PaintModernDark(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintWmpClassic(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintMinimalCompact(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);

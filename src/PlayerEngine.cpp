@@ -73,13 +73,15 @@ CPlayerEngine::CPlayerEngine()
       m_swsCtx(nullptr), m_swrCtx(nullptr),
       m_thumbFmt(nullptr), m_thumbCodec(nullptr), m_thumbStream(-1),
       m_currentAudioTrackIndex(0), m_targetAudioTrackIndex(-1),
-      m_subtitlesEnabled(true), m_activeSubtitleStreamIndex(-1),
+      m_subtitlesEnabled(true), m_dualSubtitlesEnabled(true), m_activeSubtitleStreamIndex(-1),
       m_isRunning(false), m_isPaused(false),
       m_seekRequested(false), m_seekTargetPts(0),
       m_stepFrameRequest(0), m_loopPointA(-1), m_loopPointB(-1), m_isPalindromeLoop(false),
       m_subtitleSyncOffsetMs(0), m_audioSyncOffsetMs(0),
       m_currentPositionSec(0.0), m_durationSec(0.0),
-      m_isMuted(false), m_playbackSpeed(1.0f),
+      m_isMuted(false), m_playbackSpeed(1.0f), m_isStillImage(false),
+      m_isOpening(false), m_abortOpen(false), m_openGen(0),
+      m_abortWaveform(false),
       m_hwAccelType(HW_ACCEL_D3D11VA),
       m_hwDeviceCtx(nullptr), m_hwPixFmt(AV_PIX_FMT_NONE) {
     m_videoTimeBase = { 1, 1000 };
@@ -87,7 +89,188 @@ CPlayerEngine::CPlayerEngine()
 }
 
 CPlayerEngine::~CPlayerEngine() {
+    CancelPendingOpen();
     Close();
+}
+
+int CPlayerEngine::InterruptCallback(void* opaque) {
+    CPlayerEngine* self = static_cast<CPlayerEngine*>(opaque);
+    return (self && self->m_abortOpen.load()) ? 1 : 0;
+}
+
+void CPlayerEngine::CancelPendingOpen() {
+    m_openGen++;
+    m_abortOpen = true;
+    if (m_openThread.joinable()) {
+        m_openThread.join();
+    }
+    m_abortOpen = false;
+    m_isOpening = false;
+}
+
+void CPlayerEngine::OpenMediaAsync(const wchar_t* filePath, HWND hwnd, bool autoPlay, UINT completeMsg) {
+    std::wstring pathCopy = filePath ? filePath : L"";
+    CancelPendingOpen();
+    uint64_t myGen = ++m_openGen;
+    m_abortOpen = false;
+    m_isOpening = true;
+
+    m_openThread = std::thread([this, pathCopy, hwnd, autoPlay, completeMsg, myGen]() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(m_openMutex);
+            if (!m_abortOpen.load() && m_openGen.load() == myGen) {
+                ok = OpenMedia(pathCopy.c_str(), hwnd, autoPlay);
+            }
+        }
+        bool stillCurrent = (!m_abortOpen.load() && m_openGen.load() == myGen);
+        if (stillCurrent) {
+            m_isOpening = false;
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, completeMsg, ok ? 1 : 0, (LPARAM)(uint32_t)myGen);
+            }
+        }
+        CoUninitialize();
+    });
+}
+
+void CPlayerEngine::StopWaveformExtraction() {
+    m_abortWaveform = true;
+    if (m_waveformThread.joinable()) {
+        m_waveformThread.join();
+    }
+    m_abortWaveform = false;
+}
+
+void CPlayerEngine::GetTimelineWaveform(std::vector<float>& outPeaks) const {
+    std::lock_guard<std::mutex> lk(m_waveformMutex);
+    outPeaks = m_timelineWaveform;
+}
+
+void CPlayerEngine::StartWaveformExtraction(const std::wstring& path) {
+    StopWaveformExtraction();
+    {
+        std::lock_guard<std::mutex> lk(m_waveformMutex);
+        m_timelineWaveform.clear();
+    }
+    if (path.empty() || path.find(L"://") != std::wstring::npos || m_audioStreamIdx < 0 || m_durationSec <= 0.5) {
+        return;
+    }
+
+    m_abortWaveform = false;
+    double dur = m_durationSec.load();
+    m_waveformThread = std::thread([this, path, dur]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        char utf8Path[MAX_PATH * 4] = {};
+        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8Path, sizeof(utf8Path), nullptr, nullptr);
+
+        AVFormatContext* fmt = nullptr;
+        if (avformat_open_input(&fmt, utf8Path, nullptr, nullptr) < 0) return;
+        if (avformat_find_stream_info(fmt, nullptr) < 0) {
+            avformat_close_input(&fmt);
+            return;
+        }
+
+        int aIdx = -1;
+        for (unsigned int i = 0; i < fmt->nb_streams; ++i) {
+            if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                aIdx = (int)i;
+                break;
+            }
+        }
+        if (aIdx < 0) {
+            avformat_close_input(&fmt);
+            return;
+        }
+
+        const AVCodec* dec = avcodec_find_decoder(fmt->streams[aIdx]->codecpar->codec_id);
+        AVCodecContext* ctx = dec ? avcodec_alloc_context3(dec) : nullptr;
+        if (!ctx || avcodec_parameters_to_context(ctx, fmt->streams[aIdx]->codecpar) < 0 || avcodec_open2(ctx, dec, nullptr) < 0) {
+            if (ctx) avcodec_free_context(&ctx);
+            avformat_close_input(&fmt);
+            return;
+        }
+
+        const int BUCKETS = 256;
+        std::vector<float> peaks(BUCKETS, 0.0f);
+        AVPacket* pkt = av_packet_alloc();
+        AVFrame* frm = av_frame_alloc();
+        AVRational tb = fmt->streams[aIdx]->time_base;
+
+        // Sample up to 256 evenly spaced seek points for fast extraction even on 2-hour movies
+        for (int b = 0; b < BUCKETS && !m_abortWaveform.load(); ++b) {
+            double tSec = (dur * (b + 0.5)) / (double)BUCKETS;
+            int64_t ts = (int64_t)(tSec * AV_TIME_BASE);
+            if (av_seek_frame(fmt, -1, ts, AVSEEK_FLAG_BACKWARD) < 0) continue;
+            avcodec_flush_buffers(ctx);
+
+            float bucketPeak = 0.0f;
+            int decodedFrames = 0;
+            int readLimit = 40;
+            while (readLimit-- > 0 && decodedFrames < 3 && !m_abortWaveform.load()) {
+                if (av_read_frame(fmt, pkt) < 0) break;
+                if (pkt->stream_index == aIdx) {
+                    if (avcodec_send_packet(ctx, pkt) == 0) {
+                        while (avcodec_receive_frame(ctx, frm) == 0) {
+                            decodedFrames++;
+                            int n = frm->nb_samples;
+                            if (n > 0 && frm->data[0]) {
+                                if (frm->format == AV_SAMPLE_FMT_FLTP) {
+                                    const float* p = reinterpret_cast<const float*>(frm->data[0]);
+                                    for (int s = 0; s < n; s += 4) {
+                                        float v = fabsf(p[s]);
+                                        if (v > bucketPeak) bucketPeak = v;
+                                    }
+                                } else if (frm->format == AV_SAMPLE_FMT_FLT) {
+                                    const float* p = reinterpret_cast<const float*>(frm->data[0]);
+                                    int ch = (std::max)(1, frm->ch_layout.nb_channels);
+                                    for (int s = 0; s < n; s += 4) {
+                                        float v = fabsf(p[s * ch]);
+                                        if (v > bucketPeak) bucketPeak = v;
+                                    }
+                                } else if (frm->format == AV_SAMPLE_FMT_S16P) {
+                                    const int16_t* p = reinterpret_cast<const int16_t*>(frm->data[0]);
+                                    for (int s = 0; s < n; s += 4) {
+                                        float v = fabsf((float)p[s] / 32768.0f);
+                                        if (v > bucketPeak) bucketPeak = v;
+                                    }
+                                } else if (frm->format == AV_SAMPLE_FMT_S16) {
+                                    const int16_t* p = reinterpret_cast<const int16_t*>(frm->data[0]);
+                                    int ch = (std::max)(1, frm->ch_layout.nb_channels);
+                                    for (int s = 0; s < n; s += 4) {
+                                        float v = fabsf((float)p[s * ch] / 32768.0f);
+                                        if (v > bucketPeak) bucketPeak = v;
+                                    }
+                                }
+                            }
+                            av_frame_unref(frm);
+                        }
+                    }
+                }
+                av_packet_unref(pkt);
+            }
+            peaks[b] = (std::min)(1.0f, bucketPeak);
+            if ((b & 15) == 15) {
+                std::lock_guard<std::mutex> lk(m_waveformMutex);
+                m_timelineWaveform = peaks;
+            }
+        }
+
+        if (!m_abortWaveform.load()) {
+            // Normalize gently so quiet tracks still show clear silhouette
+            float maxP = 0.05f;
+            for (float v : peaks) if (v > maxP) maxP = v;
+            for (float& v : peaks) v = (std::min)(1.0f, v / maxP);
+            std::lock_guard<std::mutex> lk(m_waveformMutex);
+            m_timelineWaveform = std::move(peaks);
+        }
+
+        av_frame_free(&frm);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+    });
 }
 
 bool CPlayerEngine::OpenMedia(const wchar_t* filePath, HWND hwnd, bool autoPlay) {
@@ -118,42 +301,154 @@ bool CPlayerEngine::OpenMediaStream(IStream* pStream, HWND hwnd, bool autoPlay) 
     return InitStreamsAndStart(autoPlay);
 }
 
-bool CPlayerEngine::LoadSubtitleFile(const std::wstring& subPath) {
+static void ParseAssTagsAndClean(const std::string& rawUtf8, std::string& outCleanUtf8,
+                                 bool& outHasColor, COLORREF& outColor, int& outAlign) {
+    outHasColor = false;
+    outColor = RGB(255, 255, 255);
+    outAlign = 2;
+    outCleanUtf8.clear();
+    outCleanUtf8.reserve(rawUtf8.size());
+
+    for (size_t i = 0; i < rawUtf8.size(); ++i) {
+        if (rawUtf8[i] == '{') {
+            size_t close = rawUtf8.find('}', i + 1);
+            if (close != std::string::npos) {
+                std::string tags = rawUtf8.substr(i + 1, close - i - 1);
+                // Extract ASS primary color {\c&HBBGGRR&} or {\1c&HBBGGRR&}
+                size_t cPos = tags.find("\\1c&H");
+                int skipLen = 5;
+                if (cPos == std::string::npos) {
+                    cPos = tags.find("\\c&H");
+                    skipLen = 4;
+                }
+                if (cPos != std::string::npos && cPos + skipLen + 6 <= tags.size()) {
+                    unsigned int bgr = 0;
+                    if (sscanf_s(tags.c_str() + cPos + skipLen, "%6x", &bgr) == 1) {
+                        BYTE b = (BYTE)((bgr >> 16) & 0xFF);
+                        BYTE g = (BYTE)((bgr >> 8) & 0xFF);
+                        BYTE r = (BYTE)(bgr & 0xFF);
+                        outColor = RGB(r, g, b);
+                        outHasColor = true;
+                    }
+                }
+                // Extract alignment {\an1..\an9}
+                size_t aPos = tags.find("\\an");
+                if (aPos != std::string::npos && aPos + 3 < tags.size() &&
+                    tags[aPos + 3] >= '1' && tags[aPos + 3] <= '9') {
+                    outAlign = tags[aPos + 3] - '0';
+                }
+                i = close;
+                continue;
+            }
+        } else if (rawUtf8[i] == '\\' && i + 1 < rawUtf8.size() && (rawUtf8[i + 1] == 'N' || rawUtf8[i + 1] == 'n')) {
+            outCleanUtf8.push_back('\n');
+            i++;
+            continue;
+        }
+        outCleanUtf8.push_back(rawUtf8[i]);
+    }
+}
+
+bool CPlayerEngine::ParseSubtitleFileInternal(const std::wstring& subPath, std::vector<SubtitleItem>& parsedSubs) {
     if (subPath.empty()) return false;
     std::ifstream file(subPath.c_str());
     if (!file.is_open()) return false;
 
-    std::vector<SubtitleItem> parsedSubs;
+    std::wstring ext = std::filesystem::path(subPath).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    bool isAss = (ext == L".ass" || ext == L".ssa");
+
     std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty() || line.find("-->") == std::string::npos) continue;
-        int sh = 0, sm = 0, ss = 0, sms = 0, eh = 0, em = 0, es = 0, ems = 0;
-        char sep1 = 0, sep2 = 0;
-        int matched = sscanf_s(line.c_str(), "%d:%d:%d%c%d --> %d:%d:%d%c%d",
-                               &sh, &sm, &ss, &sep1, 1, &sms,
-                               &eh, &em, &es, &sep2, 1, &ems);
-        if (matched >= 8) {
-            int64_t startMs = ((int64_t)sh * 3600 + (int64_t)sm * 60 + ss) * 1000 + sms;
-            int64_t endMs = ((int64_t)eh * 3600 + (int64_t)em * 60 + es) * 1000 + ems;
-
-            std::string subTextUtf8;
-            while (std::getline(file, line)) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line.empty()) break;
-                if (!subTextUtf8.empty()) subTextUtf8 += "\n";
-                subTextUtf8 += line;
+    if (isAss) {
+        while (std::getline(file, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("Dialogue:", 0) != 0) continue;
+            // Format: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+            std::vector<std::string> fields;
+            size_t start = 9;
+            for (int f = 0; f < 9; ++f) {
+                size_t comma = line.find(',', start);
+                if (comma == std::string::npos) break;
+                fields.push_back(line.substr(start, comma - start));
+                start = comma + 1;
             }
+            if (fields.size() < 9 || start >= line.size()) continue;
+            std::string rawText = line.substr(start);
 
-            int wlen = MultiByteToWideChar(CP_UTF8, 0, subTextUtf8.c_str(), -1, nullptr, 0);
-            if (wlen > 1) {
-                std::wstring wText(wlen - 1, 0);
-                MultiByteToWideChar(CP_UTF8, 0, subTextUtf8.c_str(), -1, &wText[0], wlen);
-                parsedSubs.push_back({ startMs, endMs, wText });
+            int sh = 0, sm = 0, ss = 0, scs = 0, eh = 0, em = 0, es = 0, ecs = 0;
+            if (sscanf_s(fields[1].c_str(), "%d:%d:%d.%d", &sh, &sm, &ss, &scs) >= 3 &&
+                sscanf_s(fields[2].c_str(), "%d:%d:%d.%d", &eh, &em, &es, &ecs) >= 3) {
+                int64_t startMs = ((int64_t)sh * 3600 + (int64_t)sm * 60 + ss) * 1000 + scs * 10;
+                int64_t endMs   = ((int64_t)eh * 3600 + (int64_t)em * 60 + es) * 1000 + ecs * 10;
+                std::string cleanUtf8;
+                bool hasColor = false;
+                COLORREF clr = RGB(255, 255, 255);
+                int align = 2;
+                ParseAssTagsAndClean(rawText, cleanUtf8, hasColor, clr, align);
+
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, cleanUtf8.c_str(), -1, nullptr, 0);
+                if (wlen > 1) {
+                    std::wstring wText(wlen - 1, 0);
+                    MultiByteToWideChar(CP_UTF8, 0, cleanUtf8.c_str(), -1, &wText[0], wlen);
+                    SubtitleItem item;
+                    item.startMs = startMs;
+                    item.endMs = endMs;
+                    item.text = std::move(wText);
+                    item.hasColor = hasColor;
+                    item.color = clr;
+                    item.alignment = align;
+                    parsedSubs.push_back(std::move(item));
+                }
+            }
+        }
+    } else {
+        while (std::getline(file, line)) {
+            if (line.empty() || line.find("-->") == std::string::npos) continue;
+            int sh = 0, sm = 0, ss = 0, sms = 0, eh = 0, em = 0, es = 0, ems = 0;
+            char sep1 = 0, sep2 = 0;
+            int matched = sscanf_s(line.c_str(), "%d:%d:%d%c%d --> %d:%d:%d%c%d",
+                                   &sh, &sm, &ss, &sep1, 1, &sms,
+                                   &eh, &em, &es, &sep2, 1, &ems);
+            if (matched >= 8) {
+                int64_t startMs = ((int64_t)sh * 3600 + (int64_t)sm * 60 + ss) * 1000 + sms;
+                int64_t endMs = ((int64_t)eh * 3600 + (int64_t)em * 60 + es) * 1000 + ems;
+
+                std::string subTextUtf8;
+                while (std::getline(file, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) break;
+                    if (!subTextUtf8.empty()) subTextUtf8 += "\n";
+                    subTextUtf8 += line;
+                }
+
+                std::string cleanUtf8;
+                bool hasColor = false;
+                COLORREF clr = RGB(255, 255, 255);
+                int align = 2;
+                ParseAssTagsAndClean(subTextUtf8, cleanUtf8, hasColor, clr, align);
+
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, cleanUtf8.c_str(), -1, nullptr, 0);
+                if (wlen > 1) {
+                    std::wstring wText(wlen - 1, 0);
+                    MultiByteToWideChar(CP_UTF8, 0, cleanUtf8.c_str(), -1, &wText[0], wlen);
+                    SubtitleItem item;
+                    item.startMs = startMs;
+                    item.endMs = endMs;
+                    item.text = std::move(wText);
+                    item.hasColor = hasColor;
+                    item.color = clr;
+                    item.alignment = align;
+                    parsedSubs.push_back(std::move(item));
+                }
             }
         }
     }
+    return !parsedSubs.empty();
+}
 
-    if (!parsedSubs.empty()) {
+bool CPlayerEngine::LoadSubtitleFile(const std::wstring& subPath) {
+    std::vector<SubtitleItem> parsedSubs;
+    if (ParseSubtitleFileInternal(subPath, parsedSubs)) {
         std::lock_guard<std::mutex> lock(m_subMutex);
         m_subtitles = std::move(parsedSubs);
         m_subtitlesEnabled = true;
@@ -161,6 +456,23 @@ bool CPlayerEngine::LoadSubtitleFile(const std::wstring& subPath) {
         return true;
     }
     return false;
+}
+
+bool CPlayerEngine::LoadSecondarySubtitleFile(const std::wstring& subPath) {
+    std::vector<SubtitleItem> parsedSubs;
+    if (ParseSubtitleFileInternal(subPath, parsedSubs)) {
+        std::lock_guard<std::mutex> lock(m_subMutex);
+        m_subtitlesSecondary = std::move(parsedSubs);
+        m_dualSubtitlesEnabled = true;
+        LogDebug(L"Loaded %zu secondary subtitles from %s", m_subtitlesSecondary.size(), subPath.c_str());
+        return true;
+    }
+    return false;
+}
+
+void CPlayerEngine::ClearSecondarySubtitles() {
+    std::lock_guard<std::mutex> lock(m_subMutex);
+    m_subtitlesSecondary.clear();
 }
 
 void CPlayerEngine::LoadExternalSubtitles(const std::wstring& mediaPath) {
@@ -263,10 +575,36 @@ void CPlayerEngine::GetCurrentLyric(std::wstring& cur, std::wstring& next) {
 }
 
 std::wstring CPlayerEngine::GetCurrentSubtitle() {
-    if (!m_subtitlesEnabled.load()) return L"";
+    std::wstring txt;
+    bool hc = false;
+    COLORREF clr = RGB(255, 255, 255);
+    GetCurrentSubtitleStyled(txt, hc, clr);
+    return txt;
+}
+
+bool CPlayerEngine::GetCurrentSubtitleStyled(std::wstring& outText, bool& outHasColor, COLORREF& outColor) {
+    outText.clear();
+    outHasColor = false;
+    outColor = RGB(255, 255, 255);
+    if (!m_subtitlesEnabled.load()) return false;
     std::lock_guard<std::mutex> lock(m_subMutex);
     int64_t curMs = (int64_t)(m_currentPositionSec.load() * 1000.0) + m_subtitleSyncOffsetMs.load();
     for (const auto& item : m_subtitles) {
+        if (curMs >= item.startMs && curMs <= item.endMs) {
+            outText = item.text;
+            outHasColor = item.hasColor;
+            outColor = item.color;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring CPlayerEngine::GetCurrentSecondarySubtitle() {
+    if (!m_subtitlesEnabled.load() || !m_dualSubtitlesEnabled.load()) return L"";
+    std::lock_guard<std::mutex> lock(m_subMutex);
+    int64_t curMs = (int64_t)(m_currentPositionSec.load() * 1000.0) + m_subtitleSyncOffsetMs.load();
+    for (const auto& item : m_subtitlesSecondary) {
         if (curMs >= item.startMs && curMs <= item.endMs) {
             return item.text;
         }
@@ -281,6 +619,8 @@ void CPlayerEngine::ToggleSubtitles() {
 bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
     m_fmtCtx = avformat_alloc_context();
     if (!m_fmtCtx) return false;
+    m_fmtCtx->interrupt_callback.callback = &CPlayerEngine::InterruptCallback;
+    m_fmtCtx->interrupt_callback.opaque = this;
 
     if (m_pStream) {
         size_t bufferSize = 64 * 1024;
@@ -433,12 +773,31 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
         m_audioRenderer.SetMuted(m_isMuted);
     }
 
+    // Detect still image mode (single-frame WebP/AVIF/HEIC/JXL/PNG/JPG/BMP/PSD/EXR/QOI/DDS)
+    m_isStillImage = false;
+    if (m_videoStreamIdx >= 0 && m_audioStreamIdx < 0) {
+        AVStream* vs = m_fmtCtx->streams[m_videoStreamIdx];
+        std::wstring ext = std::filesystem::path(m_filePath).extension().wstring();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+        bool knownStillExt = (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" ||
+                              ext == L".tif" || ext == L".tiff" || ext == L".heic" || ext == L".heif" ||
+                              ext == L".avif" || ext == L".jxl" || ext == L".psd" || ext == L".exr" ||
+                              ext == L".qoi" || ext == L".dds" || ext == L".tga" || ext == L".hdr");
+        if (knownStillExt || (m_durationSec.load() <= 0.05 && vs && vs->nb_frames <= 1)) {
+            m_isStillImage = true;
+            autoPlay = false; // Still images render their single frame and stay crisp/idle
+        }
+    }
+
     m_isRunning = true;
     m_isPaused = !autoPlay;
     // When opening paused (autoPlay == false), decode a single poster frame and stay idle
     // so Explorer / Windows never hangs from eager audio+video decoding on file selection.
     m_stepFrameRequest = (!autoPlay && m_videoStreamIdx >= 0) ? 1 : 0;
     m_decodeThread = std::thread(&CPlayerEngine::DecodeLoop, this);
+    if (!m_isStillImage && m_audioStreamIdx >= 0 && !m_filePath.empty()) {
+        StartWaveformExtraction(m_filePath);
+    }
     return true;
 }
 
@@ -736,6 +1095,7 @@ bool CPlayerEngine::CaptureSnapshotEx(std::wstring& outSavedPath, bool asJpeg) {
 }
 
 void CPlayerEngine::Close() {
+    StopWaveformExtraction();
     m_isRunning = false;
     m_isPaused = false;
     m_cvWake.notify_all();

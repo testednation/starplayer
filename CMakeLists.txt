@@ -65,6 +65,7 @@ set(WIN_LIBS
     windowscodecs
     mfplat
     mfuuid
+    ws2_32
 )
 
 set(COMMON_SOURCES
@@ -114,6 +115,9 @@ add_executable(StarPlayer WIN32
     src/App/AudioCdDialog.cpp
     src/App/EqEditorDialog.cpp
     src/App/CodecManagerDialog.cpp
+    src/App/TaskbarIntegration.cpp
+    src/App/BatchTranscoderDialog.cpp
+    src/App/RemoteControlServer.cpp
     src/VisualizerPresets.cpp
     src/App/main_app.cpp
 )

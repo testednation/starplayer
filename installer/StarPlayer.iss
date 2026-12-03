@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v2.1.0 (Build 20261202)
+;  StarPlayer Inno Setup installer  –  v2.2.0 (Build 20261203)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,8 +16,8 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "2.1.0"
-#define MyAppBuild "20261202"
+#define MyAppVersion "2.2.0"
+#define MyAppBuild "20261203"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitflic.ru/project/starware/starplayer"
 #define MyAppExe "StarPlayer.exe"

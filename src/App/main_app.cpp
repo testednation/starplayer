@@ -1,6 +1,7 @@
 #include "StarPlayerApp.h"
 #include "FFmpegDownloader.h"
 #include "CodecManagerDialog.h"
+#include "BatchTranscoderDialog.h"
 #include "../SystemCodecs.h"
 
 LONG g_cDllRef = 0;
@@ -81,6 +82,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 return 0;
             } else if (_wcsicmp(pArgs[i], L"--codecs-ui") == 0) {
                 CCodecManagerDialog::Show(nullptr);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
+            } else if (_wcsicmp(pArgs[i], L"--batch") == 0) {
+                CBatchTranscoderDialog::Show(nullptr);
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;

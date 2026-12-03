@@ -16,9 +16,10 @@ class CStarShellNamespace : public IShellFolder2, public IPersistFolder2 {
 private:
     LONG m_cRef;
     PIDLIST_ABSOLUTE m_pidlRoot;
+    BYTE m_folderId; // 0=Root, 1=Continue Watching, 2=Favorites, 3=Recently Played, 4=Quick Actions
 
 public:
-    CStarShellNamespace();
+    CStarShellNamespace(BYTE folderId = 0);
     ~CStarShellNamespace();
 
     // IUnknown
