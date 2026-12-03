@@ -1,4 +1,5 @@
 #include "PreviewHandler.h"
+#include "Version.h"
 
 template<typename T, typename U>
 static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
@@ -206,15 +207,38 @@ IFACEMETHODIMP CStarPlayerPreviewHandler::DoPreview() {
         ShowWindow(m_hwndPreview, SW_SHOW);
     }
 
+    // Check user preference for Explorer Preview Auto-Play (default: OFF to prevent Explorer/system hangs)
+    bool previewAutoPlay = false;
+    bool highVis = true;
+    {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\General", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            DWORD v = 0, cb = sizeof(DWORD);
+            if (RegQueryValueExW(hKey, L"PreviewAutoPlay", nullptr, nullptr, (LPBYTE)&v, &cb) == ERROR_SUCCESS)
+                previewAutoPlay = (v != 0);
+            cb = sizeof(DWORD);
+            if (RegQueryValueExW(hKey, L"HighVisibilityUI", nullptr, nullptr, (LPBYTE)&v, &cb) == ERROR_SUCCESS)
+                highVis = (v != 0);
+            RegCloseKey(hKey);
+        }
+    }
+    m_uiOverlay.SetHighVisibility(highVis);
+
     bool opened = false;
     if (m_pStream) {
-        opened = m_playerEngine.OpenMediaStream(m_pStream.Get(), m_hwndPreview);
+        opened = m_playerEngine.OpenMediaStream(m_pStream.Get(), m_hwndPreview, previewAutoPlay);
     } else if (!m_filePath.empty()) {
-        opened = m_playerEngine.OpenMedia(m_filePath.c_str(), m_hwndPreview);
+        opened = m_playerEngine.OpenMedia(m_filePath.c_str(), m_hwndPreview, previewAutoPlay);
     }
 
     if (opened) {
-        m_playerEngine.Play();
+        if (previewAutoPlay) {
+            m_playerEngine.Play();
+        } else {
+            m_uiOverlay.SetVisible(true);
+            m_uiOverlay.ShowOSD(L"Preview Paused — Click Play or Press Space", 3000);
+        }
+        if (m_hwndPreview) InvalidateRect(m_hwndPreview, nullptr, FALSE);
     }
     return S_OK;
 }
@@ -686,11 +710,7 @@ LRESULT CStarPlayerPreviewHandler::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wP
             MediaStats st = m_playerEngine.GetStats();
             wchar_t hudBuf[512] = {};
             swprintf_s(hudBuf,
-#if defined(_WIN64)
-                L"[StarPlayer v1.3.0 x64 (Build 2026.10.18)]\n"
-#else
-                L"[StarPlayer v1.3.0 x86 (Build 2026.10.18)]\n"
-#endif
+                L"[%s]\n"
                 L"------------------------------------\n"
                 L"Video Codec : %s\n"
                 L"Resolution  : %dx%d (%d deg, %s)\n"
@@ -702,6 +722,7 @@ LRESULT CStarPlayerPreviewHandler::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wP
                 L"Bitrate     : %lld kbps\n"
                 L"Markers     : %zu Chapters, %zu Bookmarks\n"
                 L"A-B Loop    : %s",
+                STARPLAYER_FULL_NAME_W,
                 st.videoCodec.c_str(), st.width, st.height,
                 m_playerEngine.GetRotationDegrees(), m_playerEngine.IsFlippedHorizontal() ? L"Mirrored" : L"Normal",
                 st.decoder.c_str(), st.fps,

@@ -45,6 +45,7 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_sleepMode(0), m_sleepAction(0), m_sleepDeadlineTick(0), m_sleepWarned(false),
       m_refreshRateMode(0), m_displayModeChanged(false),
       m_autoDeinterlace(true), m_userDeinterlaceSet(false),
+      m_autoPlayOnOpen(false), m_previewAutoPlay(false), m_highVisibilityUI(true),
       m_compareMode(false), m_compareEngine(nullptr),
       m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
       m_isDraggingCanvas(false),
@@ -101,8 +102,19 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
             cb = sizeof(DWORD);
             if (RegQueryValueExW(hKey, L"SubOutline", NULL, NULL, (LPBYTE)&v, &cb) == ERROR_SUCCESS && v <= 4)
                 m_uiOverlay.SetSubtitleOutline((int)v);
+            cb = sizeof(DWORD);
+            if (RegQueryValueExW(hKey, L"AutoPlayOnOpen", NULL, NULL, (LPBYTE)&v, &cb) == ERROR_SUCCESS)
+                m_autoPlayOnOpen = (v != 0);
+            cb = sizeof(DWORD);
+            if (RegQueryValueExW(hKey, L"PreviewAutoPlay", NULL, NULL, (LPBYTE)&v, &cb) == ERROR_SUCCESS)
+                m_previewAutoPlay = (v != 0);
+            cb = sizeof(DWORD);
+            if (RegQueryValueExW(hKey, L"HighVisibilityUI", NULL, NULL, (LPBYTE)&v, &cb) == ERROR_SUCCESS)
+                m_highVisibilityUI = (v != 0);
             RegCloseKey(hKey);
         }
+        m_uiOverlay.SetHighVisibility(m_highVisibilityUI);
+        CPotPlayerMenu::SetHighVisibility(m_highVisibilityUI);
     }
 
     m_hwnd = CreateWindowExW(
@@ -347,7 +359,7 @@ std::wstring CStarPlayerApp::ResolveStreamUrl(const std::wstring& inputUrl) {
     return inputUrl;
 }
 
-void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float startVol) {
+void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float startVol, bool forceAutoPlay) {
     if (path.empty()) return;
     StopVideoComparison(); // a fresh file ends any A|B session
     SavePlaybackPosition();
@@ -360,17 +372,23 @@ void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float 
     SetWindowTextW(m_hwnd, title.c_str());
     m_uiOverlay.SetMediaTitle(std::filesystem::path(path).filename().wstring());
     if (m_inTray) {
-        ShowTrayNotification(L"StarPlayer - Now Playing", std::filesystem::path(path).filename().wstring());
+        ShowTrayNotification(L"StarPlayer - Loaded", std::filesystem::path(path).filename().wstring());
     }
 
-    m_playerEngine.OpenMedia(path.c_str(), m_hwnd);
+    bool shouldAutoPlay = forceAutoPlay || m_autoPlayOnOpen;
+    m_playerEngine.OpenMedia(path.c_str(), m_hwnd, shouldAutoPlay);
     LoadBookmarks();
     LoadLyricsForCurrentFile();
     m_uiOverlay.SetHWAccelName(m_playerEngine.GetHWAccelName());
     if (startVol >= 0.0f) {
         m_playerEngine.SetVolume(startVol);
     }
-    m_playerEngine.Play();
+    if (shouldAutoPlay) {
+        m_playerEngine.Play();
+    } else {
+        m_uiOverlay.SetVisible(true);
+        m_uiOverlay.ShowOSD(L"Loaded (Paused) — Click Play or Press Space", 3000);
+    }
 
     if (startTime <= 0.0) {
         startTime = CheckAndResumePlayback(path);
@@ -379,8 +397,11 @@ void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float 
         m_playerEngine.Seek(startTime / (std::max)(1.0, m_playerEngine.GetDuration()));
     }
 
-    // Sample the first seconds for interlaced field coding (ffmpeg idet)
-    TriggerAutoDeinterlaceCheck();
+    // Only run background auto-deinterlace probe when actively playing (keeps paused open instant)
+    if (shouldAutoPlay) {
+        TriggerAutoDeinterlaceCheck();
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
@@ -647,6 +668,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'H':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + H: High-Visibility Large UI
+            PostMessageW(m_hwnd, WM_COMMAND, 7232, 0);
+            return true;
+        }
         if (isCtrlDown && isShiftDown) {
             ShowChapterList();
             return true;
@@ -1670,6 +1695,44 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7226: ToggleTaskbarDock(); return 0;
         case 7224: ShowAudioCDDialog(); return 0;
         case 7225: CheckForUpdates(true); return 0;
+        case 7230: {
+            m_autoPlayOnOpen = !m_autoPlayOnOpen;
+            HKEY hKey = NULL;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\General", 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+                DWORD v = m_autoPlayOnOpen ? 1 : 0;
+                RegSetValueExW(hKey, L"AutoPlayOnOpen", 0, REG_DWORD, (const BYTE*)&v, sizeof(DWORD));
+                RegCloseKey(hKey);
+            }
+            m_uiOverlay.ShowOSD(m_autoPlayOnOpen ? L"Auto-Play on Open: ON" : L"Auto-Play on Open: OFF (Safer)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7231: {
+            m_previewAutoPlay = !m_previewAutoPlay;
+            HKEY hKey = NULL;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\General", 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+                DWORD v = m_previewAutoPlay ? 1 : 0;
+                RegSetValueExW(hKey, L"PreviewAutoPlay", 0, REG_DWORD, (const BYTE*)&v, sizeof(DWORD));
+                RegCloseKey(hKey);
+            }
+            m_uiOverlay.ShowOSD(m_previewAutoPlay ? L"Explorer Preview Auto-Play: ON" : L"Explorer Preview Auto-Play: OFF (Safer)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7232: {
+            m_highVisibilityUI = !m_highVisibilityUI;
+            HKEY hKey = NULL;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\StarPlayer\\General", 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+                DWORD v = m_highVisibilityUI ? 1 : 0;
+                RegSetValueExW(hKey, L"HighVisibilityUI", 0, REG_DWORD, (const BYTE*)&v, sizeof(DWORD));
+                RegCloseKey(hKey);
+            }
+            m_uiOverlay.SetHighVisibility(m_highVisibilityUI);
+            CPotPlayerMenu::SetHighVisibility(m_highVisibilityUI);
+            m_uiOverlay.ShowOSD(m_highVisibilityUI ? L"High-Visibility Large UI: ON" : L"High-Visibility Large UI: OFF (Compact)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
         case 7189:
             m_autoDeinterlace = !m_autoDeinterlace;
             {
@@ -3986,6 +4049,9 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hPlayMenu, 7184, L"Bookmark Manager...", L"Ctrl+Shift+B");
     menu.AddItem(hPlayMenu, 7186, L"Add Named Bookmark / Note Here...", L"Ctrl+Alt+B");
     menu.AddSeparator(hPlayMenu);
+    menu.AddItem(hPlayMenu, 7230, L"Auto-Play Media on Open", L"", m_autoPlayOnOpen);
+    menu.AddItem(hPlayMenu, 7231, L"Auto-Play in Explorer Preview Pane", L"", m_previewAutoPlay);
+    menu.AddSeparator(hPlayMenu);
     menu.AddItem(hPlayMenu, 8003, L"Previous Track", L"B");
     menu.AddItem(hPlayMenu, 8002, L"Next Track", L"N");
     menu.AddSubMenu(hRoot, hPlayMenu, L"&Playback");
@@ -4251,6 +4317,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
+    menu.AddItem(hViewMenu, 7232, L"High-Visibility Large UI && Text", L"Alt+H", m_highVisibilityUI);
     menu.AddItem(hViewMenu, 6740, L"Timeline Zoom (LosslessCut)", L"Z", m_uiOverlay.IsTimelineZoomed());
     menu.AddItem(hViewMenu, 6505, L"Audio Spectrum Visualizer", L"Ctrl+V", m_uiOverlay.IsVisualizerEnabled());
     menu.AddItem(hViewMenu, 7150, L"Fullscreen Visualizer (MilkDrop)", L"Ctrl+Shift+V", m_showFullscreenVis);

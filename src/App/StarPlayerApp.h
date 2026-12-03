@@ -36,7 +36,7 @@ public:
     ~CStarPlayerApp();
 
     bool Create(int nCmdShow, int initialW = 960, int initialH = 540);
-    void OpenFile(const std::wstring& path, double startTime = 0.0, float startVol = 1.0f);
+    void OpenFile(const std::wstring& path, double startTime = 0.0, float startVol = 1.0f, bool forceAutoPlay = false);
     // Append files to the running playlist (shell "Enqueue" / second instance)
     void EnqueueFiles(const std::vector<std::wstring>& files);
     // Audio CD track list (also invoked by AutoPlay on CD arrival)
@@ -128,6 +128,9 @@ private:
     void TriggerAutoDeinterlaceCheck();
     bool m_autoDeinterlace;
     bool m_userDeinterlaceSet;
+    bool m_autoPlayOnOpen;
+    bool m_previewAutoPlay;
+    bool m_highVisibilityUI;
 
     // Dual-Video Comparison (A|B split screen)
     void StartVideoComparison();

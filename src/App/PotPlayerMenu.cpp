@@ -3,6 +3,15 @@
 
 HFONT CPotPlayerMenu::s_hFont = NULL;
 HFONT CPotPlayerMenu::s_hFontShortcut = NULL;
+bool CPotPlayerMenu::s_highVisibility = true;
+
+void CPotPlayerMenu::SetHighVisibility(bool enabled) {
+    if (s_highVisibility == enabled && s_hFont && s_hFontShortcut) return;
+    s_highVisibility = enabled;
+    if (s_hFont) { DeleteObject(s_hFont); s_hFont = NULL; }
+    if (s_hFontShortcut) { DeleteObject(s_hFontShortcut); s_hFontShortcut = NULL; }
+    EnsureFonts();
+}
 
 CPotPlayerMenu::CPotPlayerMenu() {
     m_hRootMenu = CreatePopupMenu();
@@ -99,13 +108,15 @@ BOOL CPotPlayerMenu::Track(HWND hwndParent, int screenX, int screenY, UINT flags
 void CPotPlayerMenu::EnsureFonts() {
     if (!s_hFont) {
         s_hFont = CreateFontW(
-            -12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            s_highVisibility ? -15 : -13, 0, 0, 0,
+            s_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     }
     if (!s_hFontShortcut) {
         s_hFontShortcut = CreateFontW(
-            -11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            s_highVisibility ? -13 : -11, 0, 0, 0,
+            s_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     }
@@ -117,13 +128,13 @@ bool CPotPlayerMenu::OnMeasureItem(MEASUREITEMSTRUCT* pMIS) {
     if (!pItem) return false;
 
     if (pItem->isSeparator) {
-        pMIS->itemHeight = 9;
+        pMIS->itemHeight = 10;
         pMIS->itemWidth = 100;
         return true;
     }
 
     EnsureFonts();
-    pMIS->itemHeight = 26; // Generous comfortable row height matching PotPlayer
+    pMIS->itemHeight = s_highVisibility ? 31 : 26; // Generous high-readability row height
 
     HDC hdc = GetDC(NULL);
     HGDIOBJ hOldFont = SelectObject(hdc, s_hFont);
@@ -151,9 +162,10 @@ bool CPotPlayerMenu::OnMeasureItem(MEASUREITEMSTRUCT* pMIS) {
     ReleaseDC(NULL, hdc);
 
     // Total Width:
-    // Left Gutter (32px) + Label + Gap (32px) + Shortcut + Submenu Margin (26px)
-    int totalWidth = 32 + szLabel.cx + (szShortcut.cx > 0 ? (32 + szShortcut.cx) : 0) + 26;
-    if (totalWidth < 250) totalWidth = 250; // Minimum width for spacious PotPlayer look
+    // Left Gutter (34px) + Label + Gap (36px) + Shortcut + Submenu Margin (28px)
+    int totalWidth = 34 + szLabel.cx + (szShortcut.cx > 0 ? (36 + szShortcut.cx) : 0) + 28;
+    int minW = s_highVisibility ? 290 : 250;
+    if (totalWidth < minW) totalWidth = minW;
 
     pMIS->itemWidth = totalWidth;
     return true;
@@ -183,16 +195,16 @@ bool CPotPlayerMenu::OnDrawItem(DRAWITEMSTRUCT* pDIS) {
     bool isDisabled = (pDIS->itemState & ODS_DISABLED) != 0 || (pDIS->itemState & ODS_GRAYED) != 0 || pItem->isDisabled;
     bool isChecked = (pDIS->itemState & ODS_CHECKED) != 0 || pItem->isChecked;
 
-    // PotPlayer Onyx Palette
-    const COLORREF CLR_BG_NORMAL     = RGB(28, 28, 32);     // #1C1C20 Dark Onyx
-    const COLORREF CLR_BG_HOVER      = RGB(42, 40, 38);     // #2A2826 Warm Dark Charcoal
-    const COLORREF CLR_AMBER_ACCENT  = RGB(255, 187, 0);    // #FFBB00 PotPlayer Amber
-    const COLORREF CLR_TEXT_NORMAL   = RGB(234, 234, 234);  // #EAEAEA Crisp White
-    const COLORREF CLR_TEXT_HOVER    = RGB(255, 194, 34);   // #FFC222 PotPlayer Amber Highlight
-    const COLORREF CLR_TEXT_DISABLED = RGB(96, 96, 104);    // #606068 Muted Gray
-    const COLORREF CLR_SHORTCUT_NORM = RGB(154, 154, 166);  // #9A9AA6 Muted Silver
-    const COLORREF CLR_SHORTCUT_HOVR = RGB(255, 214, 112);  // #FFD670 Light Amber
-    const COLORREF CLR_SEPARATOR     = RGB(56, 56, 66);     // #383842 Subtle Line
+    // High-Contrast Onyx & Amber Palette
+    const COLORREF CLR_BG_NORMAL     = RGB(22, 24, 30);     // Deep Dark Onyx
+    const COLORREF CLR_BG_HOVER      = RGB(52, 50, 44);     // Clearly distinct warm highlight
+    const COLORREF CLR_AMBER_ACCENT  = RGB(255, 198, 26);   // Vivid Amber
+    const COLORREF CLR_TEXT_NORMAL   = RGB(248, 250, 255);  // Pure Crisp White
+    const COLORREF CLR_TEXT_HOVER    = RGB(255, 218, 72);   // Bright Amber Highlight
+    const COLORREF CLR_TEXT_DISABLED = RGB(132, 136, 148);  // Readable Muted Gray
+    const COLORREF CLR_SHORTCUT_NORM = RGB(196, 204, 220);  // Crisp Bright Silver
+    const COLORREF CLR_SHORTCUT_HOVR = RGB(255, 232, 140);  // Bright Gold
+    const COLORREF CLR_SEPARATOR     = RGB(74, 78, 92);     // Visible Divider Line
 
     // 1. Draw Background
     COLORREF bgClr = (isSelected && !isDisabled) ? CLR_BG_HOVER : CLR_BG_NORMAL;
@@ -200,9 +212,9 @@ bool CPotPlayerMenu::OnDrawItem(DRAWITEMSTRUCT* pDIS) {
     FillRect(memDC, &localRc, hBrBg);
     DeleteObject(hBrBg);
 
-    // 2. Draw Left Amber Indicator Strip on Hover (3px)
+    // 2. Draw Left Amber Indicator Strip on Hover (4px)
     if (isSelected && !isDisabled && !pItem->isSeparator) {
-        RECT rcBar = { 0, 0, 3, h };
+        RECT rcBar = { 0, 0, 4, h };
         HBRUSH hBrBar = CreateSolidBrush(CLR_AMBER_ACCENT);
         FillRect(memDC, &rcBar, hBrBar);
         DeleteObject(hBrBar);

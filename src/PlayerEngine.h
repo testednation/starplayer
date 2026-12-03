@@ -146,8 +146,8 @@ public:
     CPlayerEngine();
     ~CPlayerEngine();
 
-    bool OpenMedia(const wchar_t* filePath, HWND hwnd);
-    bool OpenMediaStream(IStream* pStream, HWND hwnd);
+    bool OpenMedia(const wchar_t* filePath, HWND hwnd, bool autoPlay = false);
+    bool OpenMediaStream(IStream* pStream, HWND hwnd, bool autoPlay = false);
     void Play();
     void Pause();
     void TogglePlay();
@@ -331,7 +331,7 @@ public:
     std::wstring GetCurrentFilePath() const { return m_filePath; }
 
 private:
-    bool InitStreamsAndStart();
+    bool InitStreamsAndStart(bool autoPlay);
     void DecodeLoop();
     void CleanupFFmpeg();
 

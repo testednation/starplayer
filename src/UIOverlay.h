@@ -143,6 +143,7 @@ private:
     // Real-Time Audio Spectrum
     bool m_showVisualizer;
     float m_spectrumBands[16];
+    bool m_highVisibility;
 
     // Slide-Out Playlist Drawer
     bool m_showPlaylist;
@@ -297,6 +298,9 @@ public:
     const RECT& GetMiniRestoreRect() const { return m_rcMiniRestoreBtn; }
     const RECT& GetMiniCloseRect() const { return m_rcMiniCloseBtn; }
 
+    void SetHighVisibility(bool enabled);
+    bool IsHighVisibility() const { return m_highVisibility; }
+
     void UpdateLayout(int winWidth, int winHeight);
     Action OnMouseMove(int x, int y, int winWidth, int winHeight);
     Action OnMouseDown(int x, int y);
@@ -307,6 +311,8 @@ public:
     void Paint(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra = nullptr, int thumbW = 128, int thumbH = 72);
 
 private:
+    void RebuildFonts();
+    void DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight);
     void PaintModernDark(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintWmpClassic(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
     void PaintMinimalCompact(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);

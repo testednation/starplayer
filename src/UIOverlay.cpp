@@ -8,7 +8,7 @@ static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a :
 CUIOverlay::CUIOverlay()
     : m_skinType(SKIN_MODERN_DARK),
       m_visible(true), m_isScrubbing(false), m_isDraggingVolume(false),
-      m_lastMouseMoveTime(GetTickCount()), m_overlayHeight(50),
+      m_lastMouseMoveTime(GetTickCount()), m_overlayHeight(58),
       m_showPopOut(false),
       m_isPlaying(false), m_isMuted(false), m_volume(1.0f),
       m_currentSec(0.0), m_durationSec(0.0), m_scrubRatio(0.0),
@@ -18,10 +18,11 @@ CUIOverlay::CUIOverlay()
       m_hoverMouseX(0), m_hoverMouseY(0), m_hoverRatio(0.0),
       m_osdExpireTime(0),
       m_subtitleVerticalOffset(0),
-      m_subtitleFontSize(24), m_subtitleColor(RGB(255, 255, 255)),
+      m_subtitleFontSize(28), m_subtitleColor(RGB(255, 255, 255)),
       m_showVisualizer(true),
+      m_highVisibility(true),
       m_showPlaylist(false),
-      m_playlistWidth(280),
+      m_playlistWidth(320),
       m_playlistScrollY(0),
       m_activePlaylistIndex(-1),
       m_clickedPlaylistItem(-1),
@@ -29,10 +30,11 @@ CUIOverlay::CUIOverlay()
       m_isShuffle(false),
       m_isMiniPlayer(false) {
     m_subBold = true;
-    m_subOutlinePx = 2;
+    m_subOutlinePx = 3;
     m_isAppbarMode = false;
     m_isTaskbarMode = false;
     m_timelineZoom = 1.0f;
+    m_hFont = m_hThumbFont = m_hOsdFont = m_hSubFont = m_hWmpFont = nullptr;
 
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     ZeroMemory(&m_rcPlaylistPanel, sizeof(RECT));
@@ -71,30 +73,53 @@ CUIOverlay::CUIOverlay()
     m_hwAccelName = L"H/W";
     m_isHdr = false;
 
+    RebuildFonts();
+}
+
+void CUIOverlay::RebuildFonts() {
+    if (m_hFont) DeleteObject(m_hFont);
+    if (m_hThumbFont) DeleteObject(m_hThumbFont);
+    if (m_hOsdFont) DeleteObject(m_hOsdFont);
+    if (m_hSubFont) DeleteObject(m_hSubFont);
+    if (m_hWmpFont) DeleteObject(m_hWmpFont);
+
+    int mainSz  = m_highVisibility ? -15 : -12;
+    int thumbSz = m_highVisibility ? -13 : -11;
+    int osdSz   = m_highVisibility ? -20 : -16;
+    int subSz   = m_highVisibility ? -26 : -20;
+    int wmpSz   = m_highVisibility ? -14 : -11;
+
     m_hFont = CreateFontW(
-        -12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        mainSz, 0, 0, 0, m_highVisibility ? FW_BOLD : FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
     m_hThumbFont = CreateFontW(
-        -11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        thumbSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
     m_hOsdFont = CreateFontW(
-        -16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        osdSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
     m_hSubFont = CreateFontW(
-        -20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        subSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
     m_hWmpFont = CreateFontW(
-        -11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        wmpSz, 0, 0, 0, m_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+}
+
+void CUIOverlay::SetHighVisibility(bool enabled) {
+    m_highVisibility = enabled;
+    m_playlistWidth = enabled ? 320 : 280;
+    RebuildFonts();
+    SetSkin(m_skinType); // Refresh overlay height for current mode
 }
 
 CUIOverlay::~CUIOverlay() {
@@ -251,28 +276,29 @@ COLORREF CUIOverlay::CycleSubtitleColor() {
 
 void CUIOverlay::SetSkin(SkinType skin) {
     m_skinType = skin;
+    int bonus = m_highVisibility ? 8 : 0;
     if (skin == SKIN_WMP_CLASSIC) {
-        m_overlayHeight = 56;
+        m_overlayHeight = 56 + bonus;
     } else if (skin == SKIN_MINIMAL_COMPACT) {
-        m_overlayHeight = 36;
+        m_overlayHeight = 36 + bonus;
     } else if (skin == SKIN_REALPLAYER) {
-        m_overlayHeight = 52;
+        m_overlayHeight = 52 + bonus;
     } else if (skin == SKIN_POTPLAYER || skin == SKIN_KMPLAYER) {
-        m_overlayHeight = 48;
+        m_overlayHeight = 48 + bonus;
     } else if (skin == SKIN_WINAMP) {
-        m_overlayHeight = 54;
+        m_overlayHeight = 54 + bonus;
     } else if (skin == SKIN_VLC) {
-        m_overlayHeight = 44;
+        m_overlayHeight = 44 + bonus;
     } else if (skin == SKIN_QUICKTIME) {
-        m_overlayHeight = 52;
+        m_overlayHeight = 52 + bonus;
     } else if (skin == SKIN_SONY_XPERIA) {
-        m_overlayHeight = 54;
+        m_overlayHeight = 54 + bonus;
     } else if (skin == SKIN_POWERDVD) {
-        m_overlayHeight = 56;
+        m_overlayHeight = 56 + bonus;
     } else if (skin == SKIN_CINEPLAYER) {
-        m_overlayHeight = 54;
+        m_overlayHeight = 54 + bonus;
     } else {
-        m_overlayHeight = 50;
+        m_overlayHeight = 50 + bonus;
     }
 }
 
@@ -324,12 +350,12 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
 
         // Left side: Time text & Speed
         m_rcTimeText.left = 12;
-        m_rcTimeText.right = 100;
+        m_rcTimeText.right = m_highVisibility ? 132 : 104;
         m_rcTimeText.top = top + 14;
         m_rcTimeText.bottom = winHeight;
 
         m_rcSpeedButton.left = m_rcTimeText.right + 4;
-        m_rcSpeedButton.right = m_rcSpeedButton.left + 36;
+        m_rcSpeedButton.right = m_rcSpeedButton.left + (m_highVisibility ? 44 : 36);
         m_rcSpeedButton.top = top + 22;
         m_rcSpeedButton.bottom = m_rcSpeedButton.top + 20;
 
@@ -1208,7 +1234,7 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         rX = m_rcMuteButton.left - pad;
 
         m_rcTimeText.right = rX;
-        m_rcTimeText.left = max(m_rcTimeText.right - 85, m_rcPlayButton.right + 70);
+        m_rcTimeText.left = max(m_rcTimeText.right - (m_highVisibility ? 124 : 92), m_rcPlayButton.right + 70);
         m_rcTimeText.top = top;
         m_rcTimeText.bottom = winHeight;
 
@@ -1316,7 +1342,7 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
         }
         if (PtInRect(&m_rcPlaylistPanel, pt)) {
             int listY = m_rcPlaylistHeader.bottom + 4 - m_playlistScrollY;
-            int itemH = 34;
+            int itemH = m_highVisibility ? 40 : 34;
             if (y >= m_rcPlaylistHeader.bottom) {
                 int clickedIdx = (y - listY) / itemH;
                 if (clickedIdx >= 0 && clickedIdx < (int)m_playlistFiles.size()) {
@@ -1684,38 +1710,45 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
         DeleteObject(hDynSubFont);
     }
 
+    // 1.8 Render Idle Welcome Screen or Paused Ready Prompt (high readability)
+    DrawPausedOrIdleBanner(hdc, winWidth, winHeight);
+
     // 2. Render OSD Badge
     if (now < m_osdExpireTime && !m_osdText.empty()) {
         HGDIOBJ hOldFont = SelectObject(hdc, m_hOsdFont);
         RECT rcCalc = { 0, 0, 0, 0 };
         DrawTextW(hdc, m_osdText.c_str(), -1, &rcCalc, DT_CALCRECT);
-        int badgeW = (rcCalc.right - rcCalc.left) + 28;
-        int badgeH = (rcCalc.bottom - rcCalc.top) + 14;
+        int badgeW = (rcCalc.right - rcCalc.left) + (m_highVisibility ? 40 : 28);
+        int badgeH = (rcCalc.bottom - rcCalc.top) + (m_highVisibility ? 20 : 14);
         int badgeX = (winWidth - badgeW) / 2;
         int badgeY = 24;
 
         RECT rcBadge = { badgeX, badgeY, badgeX + badgeW, badgeY + badgeH };
-        HBRUSH hBadgeBg = CreateSolidBrush(m_skinType == SKIN_WMP_CLASSIC ? RGB(10, 30, 60) :
-                                           m_skinType == SKIN_REALPLAYER ? RGB(12, 16, 24) :
-                                           m_skinType == SKIN_POTPLAYER ? RGB(20, 20, 22) :
-                                           m_skinType == SKIN_KMPLAYER ? RGB(14, 14, 18) :
-                                           m_skinType == SKIN_WINAMP ? RGB(22, 24, 28) :
-                                           m_skinType == SKIN_VLC ? RGB(32, 34, 38) : RGB(15, 18, 24));
-        HPEN hBadgeBorder = CreatePen(PS_SOLID, 1, m_skinType == SKIN_WMP_CLASSIC ? RGB(40, 140, 230) :
-                                                   m_skinType == SKIN_REALPLAYER ? RGB(0, 168, 236) :
-                                                   m_skinType == SKIN_POTPLAYER ? RGB(255, 187, 0) :
-                                                   m_skinType == SKIN_KMPLAYER ? RGB(130, 74, 255) :
-                                                   m_skinType == SKIN_WINAMP ? RGB(0, 255, 64) :
-                                                   m_skinType == SKIN_VLC ? RGB(255, 136, 0) :
-                                                   m_skinType == SKIN_SONY_XPERIA ? RGB(0, 210, 230) : RGB(70, 80, 100));
+        HBRUSH hBadgeBg = CreateSolidBrush(m_skinType == SKIN_WMP_CLASSIC ? RGB(8, 24, 52) :
+                                           m_skinType == SKIN_REALPLAYER ? RGB(10, 14, 22) :
+                                           m_skinType == SKIN_POTPLAYER ? RGB(16, 16, 20) :
+                                           m_skinType == SKIN_KMPLAYER ? RGB(12, 12, 18) :
+                                           m_skinType == SKIN_WINAMP ? RGB(18, 20, 24) :
+                                           m_skinType == SKIN_VLC ? RGB(26, 28, 34) : RGB(12, 15, 22));
+        HPEN hBadgeBorder = CreatePen(PS_SOLID, m_highVisibility ? 2 : 1,
+                                                   m_skinType == SKIN_WMP_CLASSIC ? RGB(60, 170, 255) :
+                                                   m_skinType == SKIN_REALPLAYER ? RGB(0, 195, 255) :
+                                                   m_skinType == SKIN_POTPLAYER ? RGB(255, 198, 26) :
+                                                   m_skinType == SKIN_KMPLAYER ? RGB(155, 105, 255) :
+                                                   m_skinType == SKIN_WINAMP ? RGB(40, 255, 100) :
+                                                   m_skinType == SKIN_VLC ? RGB(255, 155, 30) :
+                                                   m_skinType == SKIN_SONY_XPERIA ? RGB(0, 225, 245) : RGB(95, 150, 230));
         SelectObject(hdc, hBadgeBg);
         SelectObject(hdc, hBadgeBorder);
-        RoundRect(hdc, rcBadge.left, rcBadge.top, rcBadge.right, rcBadge.bottom, 12, 12);
+        RoundRect(hdc, rcBadge.left, rcBadge.top, rcBadge.right, rcBadge.bottom, 14, 14);
         DeleteObject(hBadgeBg);
         DeleteObject(hBadgeBorder);
 
-        SetTextColor(hdc, RGB(255, 255, 255));
         SetBkMode(hdc, TRANSPARENT);
+        RECT rcSh = { rcBadge.left + 1, rcBadge.top + 1, rcBadge.right + 1, rcBadge.bottom + 1 };
+        SetTextColor(hdc, RGB(0, 0, 0));
+        DrawTextW(hdc, m_osdText.c_str(), -1, &rcSh, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        SetTextColor(hdc, RGB(255, 255, 255));
         DrawTextW(hdc, m_osdText.c_str(), -1, &rcBadge, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         SelectObject(hdc, hOldFont);
     }
@@ -1964,10 +1997,10 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
 
     // Volume Slider Bar
     int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
-    int vH = 4;
+    int vH = m_highVisibility ? 6 : 4;
     int vY = (m_rcVolumeSlider.top + m_rcVolumeSlider.bottom - vH) / 2;
     RECT rcVTrack = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.right, vY + vH };
-    HBRUSH hVTrackBg = CreateSolidBrush(RGB(65, 70, 80));
+    HBRUSH hVTrackBg = CreateSolidBrush(RGB(82, 88, 104));
     FillRect(hdc, &rcVTrack, hVTrackBg);
     DeleteObject(hVTrackBg);
 
@@ -1975,30 +2008,37 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     int vFillW = (int)(vW * effectiveVol);
     if (vFillW > 0) {
         RECT rcVFill = { m_rcVolumeSlider.left, vY, m_rcVolumeSlider.left + vFillW, vY + vH };
-        HBRUSH hVFill = CreateSolidBrush(RGB(80, 180, 250));
+        HBRUSH hVFill = CreateSolidBrush(RGB(75, 195, 255));
         FillRect(hdc, &rcVFill, hVFill);
         DeleteObject(hVFill);
     }
     int vThumbX = m_rcVolumeSlider.left + vFillW;
     int vThumbY = vY + vH / 2;
-    HBRUSH hVThumb = CreateSolidBrush(RGB(240, 240, 240));
+    int vR = m_highVisibility ? 5 : 4;
+    HBRUSH hVThumb = CreateSolidBrush(RGB(255, 255, 255));
     HGDIOBJ oldB = SelectObject(hdc, hVThumb);
     HPEN hNullPen = (HPEN)GetStockObject(NULL_PEN);
     HGDIOBJ oldP = SelectObject(hdc, hNullPen);
-    Ellipse(hdc, vThumbX - 4, vThumbY - 4, vThumbX + 4, vThumbY + 4);
+    Ellipse(hdc, vThumbX - vR, vThumbY - vR, vThumbX + vR, vThumbY + vR);
     SelectObject(hdc, oldB);
     DeleteObject(hVThumb);
 
-    // Badges: Speed, Audio, Subtitle, Skin
-    HBRUSH hBadgeBg = CreateSolidBrush(RGB(35, 38, 46));
-    FillRect(hdc, &m_rcSpeedButton, hBadgeBg);
-    FillRect(hdc, &m_rcAudioButton, hBadgeBg);
-    FillRect(hdc, &m_rcSubButton, hBadgeBg);
-    FillRect(hdc, &m_rcSkinButton, hBadgeBg);
+    // Badges: Speed, Audio, Subtitle, Skin (high-contrast bordered pills)
+    HBRUSH hBadgeBg = CreateSolidBrush(RGB(40, 46, 58));
+    HPEN hBadgePen = CreatePen(PS_SOLID, 1, RGB(96, 114, 145));
+    HGDIOBJ oldBB = SelectObject(hdc, hBadgeBg);
+    HGDIOBJ oldBP = SelectObject(hdc, hBadgePen);
+    RoundRect(hdc, m_rcSpeedButton.left, m_rcSpeedButton.top, m_rcSpeedButton.right, m_rcSpeedButton.bottom, 5, 5);
+    RoundRect(hdc, m_rcAudioButton.left, m_rcAudioButton.top, m_rcAudioButton.right, m_rcAudioButton.bottom, 5, 5);
+    RoundRect(hdc, m_rcSubButton.left, m_rcSubButton.top, m_rcSubButton.right, m_rcSubButton.bottom, 5, 5);
+    RoundRect(hdc, m_rcSkinButton.left, m_rcSkinButton.top, m_rcSkinButton.right, m_rcSkinButton.bottom, 5, 5);
+    SelectObject(hdc, oldBB);
+    SelectObject(hdc, oldBP);
     DeleteObject(hBadgeBg);
+    DeleteObject(hBadgePen);
 
     HGDIOBJ hOldFont = SelectObject(hdc, m_hThumbFont);
-    SetTextColor(hdc, RGB(200, 220, 255));
+    SetTextColor(hdc, RGB(242, 248, 255));
     SetBkMode(hdc, TRANSPARENT);
 
     wchar_t speedBuf[16];
@@ -2021,15 +2061,15 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     }
 
     SelectObject(hdc, m_hFont);
-    SetTextColor(hdc, RGB(220, 220, 220));
+    SetTextColor(hdc, RGB(248, 250, 255));
     DrawTextW(hdc, timeStr.c_str(), -1, &m_rcTimeText, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
     // Seek Bar Track & Fill
     int barW = m_rcSeekBar.right - m_rcSeekBar.left;
-    int barH = 4;
+    int barH = m_highVisibility ? 6 : 4;
     int barY = (m_rcSeekBar.top + m_rcSeekBar.bottom - barH) / 2;
     RECT rcTrack = { m_rcSeekBar.left, barY, m_rcSeekBar.right, barY + barH };
-    HBRUSH hTrackBg = CreateSolidBrush(RGB(65, 70, 80));
+    HBRUSH hTrackBg = CreateSolidBrush(RGB(82, 88, 104));
     FillRect(hdc, &rcTrack, hTrackBg);
     DeleteObject(hTrackBg);
 
@@ -2163,34 +2203,100 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     SelectObject(hdc, hOldFont);
 }
 
+void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
+    if (m_isAppbarMode || m_isTaskbarMode || m_isMiniPlayer || winWidth < 260 || winHeight < 140) return;
+
+    // Idle welcome screen when no media is loaded (standalone player)
+    if (!m_showPopOut && m_durationSec <= 0.0 && m_mediaTitle.empty() && !m_isPlaying) {
+        HFONT hTitleF = CreateFontW(m_highVisibility ? -28 : -22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT hSubF = CreateFontW(m_highVisibility ? -16 : -13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        SetBkMode(hdc, TRANSPARENT);
+        int cy = (winHeight - m_overlayHeight) / 2;
+
+        HGDIOBJ oldF = SelectObject(hdc, hTitleF);
+        RECT rcT = { 24, cy - 48, winWidth - 24, cy - 6 };
+        SetTextColor(hdc, RGB(245, 250, 255));
+        DrawTextW(hdc, L"StarPlayer", -1, &rcT, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+        SelectObject(hdc, hSubF);
+        RECT rcH1 = { 24, cy + 4, winWidth - 24, cy + 32 };
+        SetTextColor(hdc, RGB(175, 220, 255));
+        DrawTextW(hdc, L"Drag & Drop Any Media File  •  Ctrl+O Open File  •  Ctrl+U Open URL",
+                  -1, &rcH1, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+
+        RECT rcH2 = { 24, cy + 34, winWidth - 24, cy + 60 };
+        SetTextColor(hdc, RGB(195, 205, 222));
+        DrawTextW(hdc, L"Right-Click for Menu  •  F1 Guide  •  Auto-Play Off by Default (Playback Menu)",
+                  -1, &rcH2, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+
+        SelectObject(hdc, oldF);
+        DeleteObject(hTitleF);
+        DeleteObject(hSubF);
+        return;
+    }
+
+    // Crisp non-intrusive "PAUSED" pill above the transport bar when media is loaded & paused
+    if (!m_isPlaying && m_durationSec > 0.0 && !m_isScrubbing) {
+        const wchar_t* msg = L"PAUSED  •  Click Play or Press Space";
+        HGDIOBJ oldF = SelectObject(hdc, m_hFont);
+        RECT rcCalc = { 0, 0, 0, 0 };
+        DrawTextW(hdc, msg, -1, &rcCalc, DT_CALCRECT);
+        int pw = (rcCalc.right - rcCalc.left) + 34;
+        int ph = (rcCalc.bottom - rcCalc.top) + 14;
+        int px = (winWidth - pw) / 2;
+        int py = winHeight - m_overlayHeight - ph - 14;
+        if (py > 48) {
+            RECT rcPill = { px, py, px + pw, py + ph };
+            HBRUSH hBg = CreateSolidBrush(RGB(12, 16, 24));
+            HPEN hPen = CreatePen(PS_SOLID, 2, RGB(60, 175, 255));
+            HGDIOBJ oldB = SelectObject(hdc, hBg);
+            HGDIOBJ oldP = SelectObject(hdc, hPen);
+            RoundRect(hdc, rcPill.left, rcPill.top, rcPill.right, rcPill.bottom, 14, 14);
+            SelectObject(hdc, oldB);
+            SelectObject(hdc, oldP);
+            DeleteObject(hBg);
+            DeleteObject(hPen);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(248, 252, 255));
+            DrawTextW(hdc, msg, -1, &rcPill, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        }
+        SelectObject(hdc, oldF);
+    }
+}
+
 void CUIOverlay::DrawStatsHUD(HDC hdc, int winWidth, int winHeight) {
     if (!m_showStatsHUD || m_statsText.empty()) return;
 
     HFONT hHudFont = CreateFontW(
-        -12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        m_highVisibility ? -15 : -12, 0, 0, 0, m_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     HGDIOBJ oldF = SelectObject(hdc, hHudFont);
 
     RECT rcCalc = { 0, 0, 0, 0 };
     DrawTextW(hdc, m_statsText.c_str(), -1, &rcCalc, DT_CALCRECT);
-    int pad = 12;
+    int pad = m_highVisibility ? 16 : 12;
     int hudW = (rcCalc.right - rcCalc.left) + pad * 2;
     int hudH = (rcCalc.bottom - rcCalc.top) + pad * 2;
     RECT rcHUD = { 16, 16, 16 + hudW, 16 + hudH };
 
-    // Glass panel
-    HBRUSH hHudBg = CreateSolidBrush(RGB(10, 14, 20));
-    HPEN hHudBorder = CreatePen(PS_SOLID, 1, RGB(40, 120, 200));
+    // High-contrast glass panel
+    HBRUSH hHudBg = CreateSolidBrush(RGB(8, 12, 18));
+    HPEN hHudBorder = CreatePen(PS_SOLID, m_highVisibility ? 2 : 1, RGB(65, 165, 255));
     SelectObject(hdc, hHudBg);
     SelectObject(hdc, hHudBorder);
-    RoundRect(hdc, rcHUD.left, rcHUD.top, rcHUD.right, rcHUD.bottom, 8, 8);
+    RoundRect(hdc, rcHUD.left, rcHUD.top, rcHUD.right, rcHUD.bottom, 10, 10);
     DeleteObject(hHudBg);
     DeleteObject(hHudBorder);
 
     RECT rcText = { rcHUD.left + pad, rcHUD.top + pad, rcHUD.right - pad, rcHUD.bottom - pad };
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(180, 230, 255));
+    SetTextColor(hdc, RGB(235, 248, 255));
     DrawTextW(hdc, m_statsText.c_str(), -1, &rcText, DT_LEFT | DT_TOP);
 
     SelectObject(hdc, oldF);
@@ -2298,7 +2404,7 @@ void CUIOverlay::DrawPlaylistDrawer(HDC hdc, int winWidth, int winHeight) {
     DrawTextW(hdc, L"✕", -1, &m_rcPlaylistClose, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
     // Track items
-    int itemH = 34;
+    int itemH = m_highVisibility ? 40 : 34;
     int listY = m_rcPlaylistHeader.bottom + 4 - m_playlistScrollY;
 
     for (size_t i = 0; i < m_playlistFiles.size(); i++) {
@@ -2310,13 +2416,13 @@ void CUIOverlay::DrawPlaylistDrawer(HDC hdc, int winWidth, int winHeight) {
         RECT rcItem = { m_rcPlaylistPanel.left + 6, itemTop, m_rcPlaylistPanel.right - 6, itemBottom };
         bool isActive = ((int)i == m_activePlaylistIndex);
 
-        HBRUSH hItemB = CreateSolidBrush(isActive ? RGB(25, 48, 75) : RGB(18, 24, 34));
+        HBRUSH hItemB = CreateSolidBrush(isActive ? RGB(28, 58, 92) : RGB(22, 28, 40));
         FillRect(hdc, &rcItem, hItemB);
         DeleteObject(hItemB);
 
         if (isActive) {
-            RECT rcActiveBar = { rcItem.left, rcItem.top, rcItem.left + 3, rcItem.bottom };
-            HBRUSH hActBarB = CreateSolidBrush(RGB(0, 220, 255));
+            RECT rcActiveBar = { rcItem.left, rcItem.top, rcItem.left + 4, rcItem.bottom };
+            HBRUSH hActBarB = CreateSolidBrush(RGB(40, 230, 255));
             FillRect(hdc, &rcActiveBar, hActBarB);
             DeleteObject(hActBarB);
         }
@@ -2329,8 +2435,8 @@ void CUIOverlay::DrawPlaylistDrawer(HDC hdc, int winWidth, int winHeight) {
         wchar_t lineStr[256];
         swprintf_s(lineStr, L"%zu. %s", i + 1, fName.c_str());
 
-        RECT rcText = { rcItem.left + 8, rcItem.top, rcItem.right - 8, rcItem.bottom };
-        SetTextColor(hdc, isActive ? RGB(0, 230, 255) : RGB(200, 215, 230));
+        RECT rcText = { rcItem.left + 10, rcItem.top, rcItem.right - 8, rcItem.bottom };
+        SetTextColor(hdc, isActive ? RGB(105, 240, 255) : RGB(242, 247, 255));
         DrawTextW(hdc, lineStr, -1, &rcText, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
 }

@@ -90,7 +90,7 @@ CPlayerEngine::~CPlayerEngine() {
     Close();
 }
 
-bool CPlayerEngine::OpenMedia(const wchar_t* filePath, HWND hwnd) {
+bool CPlayerEngine::OpenMedia(const wchar_t* filePath, HWND hwnd, bool autoPlay) {
     Close();
     m_filePath = filePath ? filePath : L"";
     m_hwnd = hwnd;
@@ -100,10 +100,10 @@ bool CPlayerEngine::OpenMedia(const wchar_t* filePath, HWND hwnd) {
         m_activeSubtitleStreamIndex = 0;
         m_subtitlesEnabled = true;
     }
-    return InitStreamsAndStart();
+    return InitStreamsAndStart(autoPlay);
 }
 
-bool CPlayerEngine::OpenMediaStream(IStream* pStream, HWND hwnd) {
+bool CPlayerEngine::OpenMediaStream(IStream* pStream, HWND hwnd, bool autoPlay) {
     Close();
     m_filePath.clear();
     m_hwnd = hwnd;
@@ -115,7 +115,7 @@ bool CPlayerEngine::OpenMediaStream(IStream* pStream, HWND hwnd) {
             git->RegisterInterfaceInGlobal(m_pStream.Get(), __uuidof(IStream), &m_dwGitCookie);
         }
     }
-    return InitStreamsAndStart();
+    return InitStreamsAndStart(autoPlay);
 }
 
 bool CPlayerEngine::LoadSubtitleFile(const std::wstring& subPath) {
@@ -278,7 +278,7 @@ void CPlayerEngine::ToggleSubtitles() {
     m_subtitlesEnabled = !m_subtitlesEnabled.load();
 }
 
-bool CPlayerEngine::InitStreamsAndStart() {
+bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
     m_fmtCtx = avformat_alloc_context();
     if (!m_fmtCtx) return false;
 
@@ -434,7 +434,10 @@ bool CPlayerEngine::InitStreamsAndStart() {
     }
 
     m_isRunning = true;
-    m_isPaused = false;
+    m_isPaused = !autoPlay;
+    // When opening paused (autoPlay == false), decode a single poster frame and stay idle
+    // so Explorer / Windows never hangs from eager audio+video decoding on file selection.
+    m_stepFrameRequest = (!autoPlay && m_videoStreamIdx >= 0) ? 1 : 0;
     m_decodeThread = std::thread(&CPlayerEngine::DecodeLoop, this);
     return true;
 }
@@ -816,7 +819,9 @@ void CPlayerEngine::DecodeLoop() {
     int64_t firstPtsUs = 0;
     bool hasFirstFrame = false;
 
-    m_audioRenderer.Play();
+    if (!m_isPaused) {
+        m_audioRenderer.Play();
+    }
 
     while (m_isRunning) {
         // Handle Audio Track Switch
@@ -853,6 +858,9 @@ void CPlayerEngine::DecodeLoop() {
             clockStart = av_gettime_relative();
             firstPtsUs = seekTime;
             hasFirstFrame = true;
+            if (m_isPaused && m_videoStreamIdx >= 0) {
+                m_stepFrameRequest = 1;
+            }
         }
 
         // Handle Frame Stepping while Paused
@@ -882,6 +890,7 @@ void CPlayerEngine::DecodeLoop() {
                             }
                             m_videoRenderer.RenderFrame(renderFrame, m_swsCtx);
                             if (swFrame) av_frame_free(&swFrame);
+                            if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
                             av_packet_unref(packet);
                             break;
                         }

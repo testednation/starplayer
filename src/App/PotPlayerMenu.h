@@ -40,8 +40,10 @@ public:
     static bool OnMeasureItem(MEASUREITEMSTRUCT* pMIS);
     static bool OnDrawItem(DRAWITEMSTRUCT* pDIS);
 
+    static void SetHighVisibility(bool enabled);
     static void EnableDarkThemeForMenus(HWND hwnd);
 
 private:
+    static bool s_highVisibility;
     static void EnsureFonts();
 };
