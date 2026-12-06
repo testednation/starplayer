@@ -50,6 +50,8 @@ struct MediaStats {
     std::wstring videoCodec;
     std::wstring audioCodec;
     std::wstring decoder;
+    std::wstring timecodeStart;
+    std::wstring reelName;
     int width;
     int height;
     double fps;
@@ -160,6 +162,12 @@ private:
     std::atomic<bool> m_abortWaveform;
     std::vector<float> m_timelineWaveform;
     mutable std::mutex m_waveformMutex;
+
+    // Pro Production Metadata (KitSlate MXF / ProRes SMPTE Timecode & Reel)
+    std::wstring m_startTimecodeStr;
+    std::wstring m_reelName;
+    double m_startTimecodeSec;
+    double m_videoFps;
 
 public:
     CPlayerEngine();
@@ -363,6 +371,18 @@ public:
     bool TrimAndExportClip(double startSec = -1.0, double endSec = -1.0, std::wstring* outPath = nullptr);
     bool ExtractAudioTrack(const std::wstring& outPath, std::wstring& err);
     std::wstring GetCurrentFilePath() const { return m_filePath; }
+
+    // KitSlate Pro Production Suite: SMPTE Timecode, EDL Export, Transcript Export, Editing Proxies
+    std::wstring FormatSmpteTimecode(double posSec) const;
+    std::wstring GetStartTimecode() const { return m_startTimecodeStr; }
+    std::wstring GetReelName() const { return m_reelName; }
+    double GetStartTimecodeSec() const { return m_startTimecodeSec; }
+    double GetVideoFps() const { return m_videoFps; }
+    void GetSubtitlesCopy(std::vector<SubtitleItem>& outSubs) const;
+    bool ExportEdl(const std::wstring& outPath, std::wstring& outErr);
+    bool ExportTranscriptAndNotes(const std::wstring& outPath, int fmtKind, std::wstring& outErr); // 0=txt, 1=srt, 2=json
+    static std::wstring FindEditingProxy(const std::wstring& masterPath);
+    static bool GenerateEditingProxy(const std::wstring& masterPath, std::wstring& outProxyPath, std::wstring& outErr);
 
 private:
     bool InitStreamsAndStart(bool autoPlay);

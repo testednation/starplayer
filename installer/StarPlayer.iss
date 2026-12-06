@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v2.2.0 (Build 20261203)
+;  StarPlayer Inno Setup installer  –  v2.3.0 (Build 20261206)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,8 +16,8 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "2.2.0"
-#define MyAppBuild "20261203"
+#define MyAppVersion "2.3.0"
+#define MyAppBuild "20261206"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitflic.ru/project/starware/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -147,6 +147,19 @@ Root: HKLM; Subkey: "SOFTWARE\Classes\.m3u\OpenWithProgids"; ValueType: none; Va
 Root: HKLM; Subkey: "SOFTWARE\Classes\.m3u8\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.pls\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.xspf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+; --- Pro Camera / Broadcast / MXF / Studio Audio formats (KitSlate parity) ---
+Root: HKLM; Subkey: "SOFTWARE\Classes\.mxf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.m4v\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.qt\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.prores\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.braw\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.r3d\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dv\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.gxf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.aif\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.aiff\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.caf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.bwf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 
 ; --- Windows AutoPlay handlers (audio CD + music files arrival) ---
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\StarPlayer.PlayCDAudioOnArrival"; ValueType: string; ValueName: "Action"; ValueData: "Play with StarPlayer"; Flags: uninsdeletekey

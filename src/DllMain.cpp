@@ -10,7 +10,8 @@ static const wchar_t* SZ_CLSID_THUMB = L"{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"
 static const wchar_t* SZ_CLSID_CONTEXTMENU = L"{7F5A2C10-6E3D-4B8A-9C21-5D4E8F0A1B33}";
 
 static const wchar_t* SUPPORTED_EXTS[] = {
-    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".ts", L".wmv", L".m4v"
+    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".ts", L".wmv", L".m4v",
+    L".mxf", L".mpg", L".mpeg", L".m2ts", L".mts", L".dv", L".gxf", L".braw", L".r3d", L".prores"
 };
 
 static const wchar_t* KNOWN_PROGIDS[] = {

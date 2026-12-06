@@ -82,6 +82,7 @@ CPlayerEngine::CPlayerEngine()
       m_isMuted(false), m_playbackSpeed(1.0f), m_isStillImage(false),
       m_isOpening(false), m_abortOpen(false), m_openGen(0),
       m_abortWaveform(false),
+      m_startTimecodeSec(0.0), m_videoFps(24.0),
       m_hwAccelType(HW_ACCEL_D3D11VA),
       m_hwDeviceCtx(nullptr), m_hwPixFmt(AV_PIX_FMT_NONE) {
     m_videoTimeBase = { 1, 1000 };
@@ -773,7 +774,44 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
         m_audioRenderer.SetMuted(m_isMuted);
     }
 
-    // Detect still image mode (single-frame WebP/AVIF/HEIC/JXL/PNG/JPG/BMP/PSD/EXR/QOI/DDS)
+    // Extract SMPTE timecode & reel metadata (MXF / MOV / ProRes / MP4)
+    m_startTimecodeStr.clear();
+    m_reelName.clear();
+    m_startTimecodeSec = 0.0;
+    m_videoFps = 24.0;
+    if (m_videoStreamIdx >= 0 && m_fmtCtx) {
+        AVStream* vs = m_fmtCtx->streams[m_videoStreamIdx];
+        AVRational r = (vs->avg_frame_rate.num > 0 && vs->avg_frame_rate.den > 0) ? vs->avg_frame_rate : vs->r_frame_rate;
+        if (r.num > 0 && r.den > 0) {
+            double f = av_q2d(r);
+            if (f >= 1.0 && f <= 240.0) m_videoFps = f;
+        }
+    }
+    if (m_fmtCtx) {
+        auto findTag = [&](const char* key) -> std::string {
+            AVDictionaryEntry* e = av_dict_get(m_fmtCtx->metadata, key, nullptr, 0);
+            if (e && e->value && e->value[0]) return e->value;
+            for (unsigned int i = 0; i < m_fmtCtx->nb_streams; ++i) {
+                e = av_dict_get(m_fmtCtx->streams[i]->metadata, key, nullptr, 0);
+                if (e && e->value && e->value[0]) return e->value;
+            }
+            return {};
+        };
+        std::string tc = findTag("timecode");
+        if (!tc.empty()) {
+            m_startTimecodeStr = Utf8ToWide(tc.c_str());
+            int hh = 0, mm = 0, ss = 0, ff = 0;
+            char sep = ':';
+            if (sscanf_s(tc.c_str(), "%d:%d:%d%c%d", &hh, &mm, &ss, &sep, 1, &ff) >= 4) {
+                m_startTimecodeSec = hh * 3600.0 + mm * 60.0 + ss + (m_videoFps > 0.0 ? (ff / m_videoFps) : 0.0);
+            }
+        }
+        std::string reel = findTag("reel_name");
+        if (reel.empty()) reel = findTag("material_package_name");
+        if (!reel.empty()) m_reelName = Utf8ToWide(reel.c_str());
+    }
+
+    // Detect still image mode (single-frame WebP/AVIF/HEIC/JXL/PNG/JPG/BMP/PSD/EXR/QOI/DDS/Camera RAW)
     m_isStillImage = false;
     if (m_videoStreamIdx >= 0 && m_audioStreamIdx < 0) {
         AVStream* vs = m_fmtCtx->streams[m_videoStreamIdx];
@@ -782,7 +820,9 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
         bool knownStillExt = (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" ||
                               ext == L".tif" || ext == L".tiff" || ext == L".heic" || ext == L".heif" ||
                               ext == L".avif" || ext == L".jxl" || ext == L".psd" || ext == L".exr" ||
-                              ext == L".qoi" || ext == L".dds" || ext == L".tga" || ext == L".hdr");
+                              ext == L".qoi" || ext == L".dds" || ext == L".tga" || ext == L".hdr" ||
+                              ext == L".dng" || ext == L".cr2" || ext == L".cr3" || ext == L".nef" ||
+                              ext == L".arw" || ext == L".raf" || ext == L".orf" || ext == L".rw2");
         if (knownStillExt || (m_durationSec.load() <= 0.05 && vs && vs->nb_frames <= 1)) {
             m_isStillImage = true;
             autoPlay = false; // Still images render their single frame and stay crisp/idle
@@ -1641,7 +1681,273 @@ MediaStats CPlayerEngine::GetStats() {
     if (m_fmtCtx) {
         stats.bitrate = m_fmtCtx->bit_rate;
     }
+    stats.timecodeStart = m_startTimecodeStr;
+    stats.reelName = m_reelName;
+    if (m_videoFps >= 1.0 && m_videoFps <= 240.0) stats.fps = m_videoFps;
     return stats;
+}
+
+std::wstring CPlayerEngine::FormatSmpteTimecode(double posSec) const {
+    double fps = (m_videoFps >= 1.0 && m_videoFps <= 240.0) ? m_videoFps : 24.0;
+    double totalSec = (std::max)(0.0, m_startTimecodeSec + posSec);
+    int64_t totalFrames = (int64_t)(totalSec * fps + 0.5);
+    int fpsInt = (std::max)(1, (int)(fps + 0.5));
+    int ff = (int)(totalFrames % fpsInt);
+    int64_t secs = totalFrames / fpsInt;
+    int ss = (int)(secs % 60);
+    int mm = (int)((secs / 60) % 60);
+    int hh = (int)(secs / 3600);
+    wchar_t buf[32];
+    swprintf_s(buf, L"%02d:%02d:%02d:%02d", hh, mm, ss, ff);
+    return buf;
+}
+
+void CPlayerEngine::GetSubtitlesCopy(std::vector<SubtitleItem>& outSubs) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_subMutex));
+    outSubs = m_subtitles;
+}
+
+static std::string WStrToUtf8Local(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 1 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+bool CPlayerEngine::ExportEdl(const std::wstring& outPath, std::wstring& outErr) {
+    std::ofstream f(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        outErr = L"Cannot create EDL file";
+        return false;
+    }
+
+    std::string clipName = WStrToUtf8Local(std::filesystem::path(m_filePath).filename().wstring());
+    std::string reel = m_reelName.empty() ? "AX" : WStrToUtf8Local(m_reelName);
+    if (reel.size() > 8) reel.resize(8);
+
+    f << "TITLE: " << clipName << "\r\n";
+    f << "FCM: NON-DROP FRAME\r\n\r\n";
+
+    struct EditSpan { double inSec; double outSec; std::string comment; };
+    std::vector<EditSpan> spans;
+
+    double dur = m_durationSec.load();
+    int64_t lA = m_loopPointA.load(), lB = m_loopPointB.load();
+    if (lA >= 0 && lB > lA) {
+        spans.push_back({ (double)lA / AV_TIME_BASE, (double)lB / AV_TIME_BASE, "Select A-B" });
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_markerMutex);
+        for (size_t i = 0; i < m_bookmarks.size(); ++i) {
+            double s = m_bookmarks[i].posSec;
+            double e = (std::min)(dur > 0.0 ? dur : (s + 5.0), s + 5.0);
+            std::string note = WStrToUtf8Local(m_bookmarks[i].name);
+            if (!m_bookmarks[i].note.empty()) {
+                if (!note.empty()) note += " - ";
+                note += WStrToUtf8Local(m_bookmarks[i].note);
+            }
+            if (note.empty()) note = "Review Marker #" + std::to_string(i + 1);
+            spans.push_back({ s, e, note });
+        }
+    }
+    if (spans.empty()) {
+        spans.push_back({ 0.0, dur > 0.0 ? dur : 10.0, "Full Clip" });
+    }
+
+    double recCursor = 3600.0; // Standard 01:00:00:00 record timeline start
+    for (size_t i = 0; i < spans.size(); ++i) {
+        double len = (std::max)(0.1, spans[i].outSec - spans[i].inSec);
+        std::string srcIn  = WStrToUtf8Local(FormatSmpteTimecode(spans[i].inSec));
+        std::string srcOut = WStrToUtf8Local(FormatSmpteTimecode(spans[i].outSec));
+        // Format record TC without source offset
+        auto fmtRec = [&](double sec) -> std::string {
+            double fps = (m_videoFps >= 1.0 && m_videoFps <= 240.0) ? m_videoFps : 24.0;
+            int64_t fr = (int64_t)(sec * fps + 0.5);
+            int fpsI = (std::max)(1, (int)(fps + 0.5));
+            int ff = (int)(fr % fpsI);
+            int64_t sc = fr / fpsI;
+            char b[32];
+            snprintf(b, sizeof(b), "%02d:%02d:%02d:%02d", (int)(sc / 3600), (int)((sc / 60) % 60), (int)(sc % 60), ff);
+            return b;
+        };
+        std::string recIn  = fmtRec(recCursor);
+        std::string recOut = fmtRec(recCursor + len);
+        recCursor += len;
+
+        char line[256];
+        snprintf(line, sizeof(line), "%03zu  %-8s V     C        %s %s %s %s\r\n",
+                 i + 1, reel.c_str(), srcIn.c_str(), srcOut.c_str(), recIn.c_str(), recOut.c_str());
+        f << line;
+        f << "* FROM CLIP NAME: " << clipName << "\r\n";
+        f << "* COMMENT: " << spans[i].comment << "\r\n\r\n";
+    }
+    f.close();
+    return true;
+}
+
+bool CPlayerEngine::ExportTranscriptAndNotes(const std::wstring& outPath, int fmtKind, std::wstring& outErr) {
+    std::ofstream f(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        outErr = L"Cannot create output file";
+        return false;
+    }
+
+    std::vector<SubtitleItem> subs;
+    GetSubtitlesCopy(subs);
+    std::vector<Bookmark> notes = GetBookmarkList();
+
+    auto fmtSrtTime = [](int64_t ms) -> std::string {
+        if (ms < 0) ms = 0;
+        int64_t s = ms / 1000;
+        char b[32];
+        snprintf(b, sizeof(b), "%02lld:%02lld:%02lld,%03lld",
+                 (long long)(s / 3600), (long long)((s / 60) % 60), (long long)(s % 60), (long long)(ms % 1000));
+        return b;
+    };
+    auto jsonEsc = [](const std::string& in) -> std::string {
+        std::string o;
+        for (char c : in) {
+            if (c == '\"') o += "\\\"";
+            else if (c == '\\') o += "\\\\";
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') {}
+            else o.push_back(c);
+        }
+        return o;
+    };
+
+    if (fmtKind == 1) { // .srt
+        int idx = 1;
+        for (const auto& s : subs) {
+            f << idx++ << "\r\n" << fmtSrtTime(s.startMs) << " --> " << fmtSrtTime(s.endMs)
+              << "\r\n" << WStrToUtf8Local(s.text) << "\r\n\r\n";
+        }
+        for (const auto& n : notes) {
+            int64_t ms = (int64_t)(n.posSec * 1000.0);
+            std::wstring body = n.name;
+            if (!n.note.empty()) body += (body.empty() ? L"" : L": ") + n.note;
+            if (body.empty()) body = L"[Review Marker]";
+            f << idx++ << "\r\n" << fmtSrtTime(ms) << " --> " << fmtSrtTime(ms + 3000)
+              << "\r\n[NOTE] " << WStrToUtf8Local(body) << "\r\n\r\n";
+        }
+    } else if (fmtKind == 2) { // .json (KitSlate transcript/review schema)
+        f << "{\r\n";
+        f << "  \"file\": \"" << jsonEsc(WStrToUtf8Local(std::filesystem::path(m_filePath).filename().wstring())) << "\",\r\n";
+        f << "  \"timecodeStart\": \"" << jsonEsc(WStrToUtf8Local(m_startTimecodeStr)) << "\",\r\n";
+        f << "  \"fps\": " << m_videoFps << ",\r\n";
+        f << "  \"segments\": [\r\n";
+        for (size_t i = 0; i < subs.size(); ++i) {
+            f << "    {\"startSec\": " << (subs[i].startMs / 1000.0)
+              << ", \"endSec\": " << (subs[i].endMs / 1000.0)
+              << ", \"text\": \"" << jsonEsc(WStrToUtf8Local(subs[i].text)) << "\"}"
+              << (i + 1 < subs.size() ? "," : "") << "\r\n";
+        }
+        f << "  ],\r\n";
+        f << "  \"notes\": [\r\n";
+        for (size_t i = 0; i < notes.size(); ++i) {
+            f << "    {\"timeSec\": " << notes[i].posSec
+              << ", \"timecode\": \"" << jsonEsc(WStrToUtf8Local(FormatSmpteTimecode(notes[i].posSec)))
+              << "\", \"title\": \"" << jsonEsc(WStrToUtf8Local(notes[i].name))
+              << "\", \"note\": \"" << jsonEsc(WStrToUtf8Local(notes[i].note)) << "\"}"
+              << (i + 1 < notes.size() ? "," : "") << "\r\n";
+        }
+        f << "  ]\r\n}\r\n";
+    } else { // .txt
+        f << "StarPlayer Transcript & Frame-Accurate Review Notes\r\n";
+        f << "File: " << WStrToUtf8Local(std::filesystem::path(m_filePath).filename().wstring()) << "\r\n";
+        if (!m_startTimecodeStr.empty()) f << "Start TC: " << WStrToUtf8Local(m_startTimecodeStr) << "\r\n";
+        f << "==================================================\r\n\r\n";
+        if (!notes.empty()) {
+            f << "[REVIEW NOTES & SELECTS]\r\n";
+            for (const auto& n : notes) {
+                f << "[" << WStrToUtf8Local(FormatSmpteTimecode(n.posSec)) << "] "
+                  << WStrToUtf8Local(n.name) << (n.note.empty() ? "" : (" - " + WStrToUtf8Local(n.note))) << "\r\n";
+            }
+            f << "\r\n";
+        }
+        if (!subs.empty()) {
+            f << "[TRANSCRIPT / SUBTITLES]\r\n";
+            for (const auto& s : subs) {
+                f << "[" << WStrToUtf8Local(FormatSmpteTimecode(s.startMs / 1000.0)) << "] "
+                  << WStrToUtf8Local(s.text) << "\r\n";
+            }
+        }
+    }
+    f.close();
+    return true;
+}
+
+std::wstring CPlayerEngine::FindEditingProxy(const std::wstring& masterPath) {
+    if (masterPath.empty()) return L"";
+    std::filesystem::path p(masterPath);
+    std::wstring stem = p.stem().wstring();
+    // Avoid matching a proxy against itself
+    if (stem.size() > 6 && _wcsicmp(stem.c_str() + stem.size() - 6, L"_Proxy") == 0) {
+        return L"";
+    }
+    std::filesystem::path dir = p.parent_path();
+    std::vector<std::filesystem::path> cands = {
+        dir / (stem + L"_Proxy.mov"),
+        dir / (stem + L"_Proxy.mp4"),
+        dir / L"Proxies" / (stem + L"_Proxy.mov"),
+        dir / L"Proxies" / (stem + L"_Proxy.mp4")
+    };
+    for (const auto& c : cands) {
+        std::error_code ec;
+        if (std::filesystem::exists(c, ec)) return c.wstring();
+    }
+    return L"";
+}
+
+bool CPlayerEngine::GenerateEditingProxy(const std::wstring& masterPath, std::wstring& outProxyPath, std::wstring& outErr) {
+    if (masterPath.empty() || !std::filesystem::exists(masterPath)) {
+        outErr = L"Source file not found";
+        return false;
+    }
+    std::filesystem::path p(masterPath);
+    outProxyPath = (p.parent_path() / (p.stem().wstring() + L"_Proxy.mov")).wstring();
+
+    // Locate ffmpeg.exe (app folder or PATH)
+    wchar_t mod[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, mod, MAX_PATH);
+    std::filesystem::path localFf = std::filesystem::path(mod).parent_path() / L"ffmpeg.exe";
+    std::wstring ffExe;
+    if (std::filesystem::exists(localFf)) {
+        ffExe = localFf.wstring();
+    } else {
+        wchar_t found[MAX_PATH] = {};
+        if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, found, nullptr) > 0) ffExe = found;
+    }
+    if (ffExe.empty()) {
+        outErr = L"ffmpeg.exe not found — use Tools -> Download FFmpeg Runtime first";
+        return false;
+    }
+
+    // Fast-scrub 720p editing proxy (_Proxy.mov) with all-intra-friendly GOP & preserved timecode
+    std::wstring cmd = L"\"" + ffExe + L"\" -y -i \"" + masterPath +
+        L"\" -vf \"scale=-2:'min(720,ih)'\" -c:v libx264 -preset veryfast -crf 22 -g 15 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \"" +
+        outProxyPath + L"\"";
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        outErr = L"Failed to launch ffmpeg.exe";
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (code != 0) {
+        outErr = L"ffmpeg proxy encode exited with code " + std::to_wstring(code);
+        return false;
+    }
+    return true;
 }
 
 

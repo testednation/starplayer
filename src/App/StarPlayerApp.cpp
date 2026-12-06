@@ -18,6 +18,7 @@
 #include "AudioCdDialog.h"
 #include "CodecManagerDialog.h"
 #include "BatchTranscoderDialog.h"
+#include "SceneSearchDialog.h"
 #include "../SystemCodecs.h"
 #include "../VisualizerPresets.h"
 #include "../Version.h"
@@ -50,6 +51,7 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_autoPlayOnOpen(false), m_previewAutoPlay(false), m_highVisibilityUI(true),
       m_pendingStartTime(0.0), m_pendingStartVol(1.0f), m_pendingAutoPlay(false),
       m_slideshowIntervalSec(0), m_lastSlideTick(0),
+      m_preventSleep(true), m_awakeActive(false),
       m_compareMode(false), m_compareEngine(nullptr),
       m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
       m_isDraggingCanvas(false),
@@ -586,6 +588,178 @@ void CStarPlayerApp::JoinWatchPartyPrompt() {
     }
 }
 
+void CStarPlayerApp::UpdateKeepAwakeState() {
+    bool needAwake = m_preventSleep && (m_playerEngine.IsPlaying() || CVideoRecorder::IsRecording() || CVideoRecorder::IsScreenCapture());
+    if (needAwake != m_awakeActive) {
+        m_awakeActive = needAwake;
+        if (needAwake) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        } else {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+void CStarPlayerApp::OpenCameraCardFolder() {
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = m_hwnd;
+    bi.lpszTitle = L"Select Camera Card / Rushes Folder (MXF, ProRes, XDROOT, CONTENTS, DCIM, BRAW, R3D)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t folder[MAX_PATH] = {};
+    bool ok = SHGetPathFromIDListW(pidl, folder) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok || !folder[0]) return;
+
+    static const std::vector<std::wstring> proExts = {
+        L".mxf", L".mov", L".m4v", L".mp4", L".mkv", L".prores", L".braw", L".r3d",
+        L".ari", L".crm", L".gxf", L".lxf", L".dv", L".mts", L".m2ts", L".ts",
+        L".avi", L".webm", L".wav", L".aiff", L".aif", L".caf", L".bwf", L".dng"
+    };
+    std::vector<std::wstring> found;
+    try {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                 folder, std::filesystem::directory_options::skip_permission_denied)) {
+            if (!entry.is_regular_file()) continue;
+            std::wstring ext = entry.path().extension().wstring();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+            if (std::find(proExts.begin(), proExts.end(), ext) != proExts.end()) {
+                found.push_back(entry.path().wstring());
+            }
+        }
+    } catch (...) {}
+    std::sort(found.begin(), found.end());
+    if (found.empty()) {
+        m_uiOverlay.ShowOSD(L"Camera Card: No media clips found in folder", 3000);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    m_playlist = found;
+    m_playlistIndex = 0;
+    m_uiOverlay.SetPlaylist(m_playlist, 0);
+    OpenFile(m_playlist[0]);
+    m_uiOverlay.ShowOSD(L"Camera Card Loaded: " + std::to_wstring(found.size()) + L" clips", 3500);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::GenerateEditingProxyAsync() {
+    if (m_currentFile.empty()) {
+        m_uiOverlay.ShowOSD(L"Open a video or MXF clip first to generate an editing proxy");
+        return;
+    }
+    std::wstring src = m_currentFile;
+    m_uiOverlay.ShowOSD(L"Generating 720p Editing Proxy (_Proxy.mov) in background...", 4000);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    HWND hTarget = m_hwnd;
+    std::thread([src, hTarget]() {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        std::wstring outProxy, err;
+        bool ok = CPlayerEngine::GenerateEditingProxy(src, outProxy, err);
+        SetThreadExecutionState(ES_CONTINUOUS);
+        if (IsWindow(hTarget)) {
+            std::wstring msg = ok
+                ? (L"Editing Proxy created:\n" + outProxy + L"\n\nUse Playback -> Switch Master / Editing Proxy anytime.")
+                : (L"Proxy generation failed:\n" + err);
+            MessageBoxW(hTarget, msg.c_str(), L"StarPlayer Editing Proxy", ok ? (MB_OK | MB_ICONINFORMATION) : (MB_OK | MB_ICONWARNING));
+        }
+    }).detach();
+}
+
+void CStarPlayerApp::ToggleMasterProxySwitch() {
+    if (m_currentFile.empty()) return;
+    double curPos = m_playerEngine.GetPosition();
+    float curVol = m_playerEngine.GetVolume();
+    if (!m_masterFileBeforeProxy.empty() && std::filesystem::exists(m_masterFileBeforeProxy)) {
+        std::wstring master = m_masterFileBeforeProxy;
+        m_masterFileBeforeProxy.clear();
+        OpenFile(master, curPos, curVol);
+        m_uiOverlay.ShowOSD(L"Switched to MASTER Original Media", 3000);
+        return;
+    }
+    std::wstring proxy = CPlayerEngine::FindEditingProxy(m_currentFile);
+    if (proxy.empty()) {
+        m_uiOverlay.ShowOSD(L"No _Proxy.mov found — use Tools -> Generate Editing Proxy first", 3500);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    m_masterFileBeforeProxy = m_currentFile;
+    OpenFile(proxy, curPos, curVol);
+    m_uiOverlay.ShowOSD(L"Switched to Editing PROXY: " + std::filesystem::path(proxy).filename().wstring(), 3000);
+}
+
+void CStarPlayerApp::ExportEdlDialog() {
+    if (m_currentFile.empty()) { m_uiOverlay.ShowOSD(L"Open a clip first to export EDL"); return; }
+    std::filesystem::path p(m_currentFile);
+    std::wstring defName = (p.parent_path() / (p.stem().wstring() + L".edl")).wstring();
+    wchar_t szOut[MAX_PATH] = {};
+    wcsncpy_s(szOut, defName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFile = szOut;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"CMX 3600 Edit Decision List (*.edl)\0*.edl\0All Files\0*.*\0";
+    ofn.lpstrDefExt = L"edl";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (GetSaveFileNameW(&ofn)) {
+        std::wstring err;
+        if (m_playerEngine.ExportEdl(szOut, err)) {
+            m_uiOverlay.ShowOSD(L"CMX 3600 EDL Exported: " + std::filesystem::path(szOut).filename().wstring(), 3500);
+        } else {
+            m_uiOverlay.ShowOSD(L"EDL Export Failed: " + err, 3500);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::ExportTranscriptDialog(int fmtKind) {
+    if (m_currentFile.empty()) { m_uiOverlay.ShowOSD(L"Open a clip first to export transcript/notes"); return; }
+    const wchar_t* ext = (fmtKind == 1) ? L".srt" : ((fmtKind == 2) ? L".json" : L".txt");
+    const wchar_t* defExt = (fmtKind == 1) ? L"srt" : ((fmtKind == 2) ? L"json" : L"txt");
+    std::filesystem::path p(m_currentFile);
+    std::wstring defName = (p.parent_path() / (p.stem().wstring() + L"_transcript" + ext)).wstring();
+    wchar_t szOut[MAX_PATH] = {};
+    wcsncpy_s(szOut, defName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFile = szOut;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = (fmtKind == 1) ? L"SubRip Transcript (*.srt)\0*.srt\0All Files\0*.*\0" :
+                      (fmtKind == 2) ? L"KitSlate JSON Transcript & Notes (*.json)\0*.json\0All Files\0*.*\0" :
+                                       L"Plain Text Transcript & Notes (*.txt)\0*.txt\0All Files\0*.*\0";
+    ofn.lpstrDefExt = defExt;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (GetSaveFileNameW(&ofn)) {
+        std::wstring err;
+        if (m_playerEngine.ExportTranscriptAndNotes(szOut, fmtKind, err)) {
+            m_uiOverlay.ShowOSD(L"Exported: " + std::filesystem::path(szOut).filename().wstring(), 3500);
+        } else {
+            m_uiOverlay.ShowOSD(L"Export Failed: " + err, 3500);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::ShowSceneSearchSpotlight() {
+    double jumpSec = 0.0;
+    if (CSceneSearchDialog::Show(m_hwnd, &m_playerEngine, m_currentFile, jumpSec)) {
+        double dur = m_playerEngine.GetDuration();
+        if (dur > 0.1) {
+            m_playerEngine.Seek(jumpSec / dur);
+            m_uiOverlay.ShowOSD(L"Jumped to " + m_playerEngine.FormatSmpteTimecode(jumpSec), 2500);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
+void CStarPlayerApp::ClaimCameraMxfAssociations() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring report;
+    SystemCodecs::ClaimCameraAndMxfDefaults(exePath, report);
+    MessageBoxW(m_hwnd, report.c_str(), L"StarPlayer MXF & Camera File Associations", MB_OK | MB_ICONINFORMATION);
+}
+
 void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
     m_playlist.clear();
     m_playlistIndex = -1;
@@ -601,8 +775,11 @@ void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
             L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
             L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr", L".shn",
             L".mka", L".ac3", L".dts", L".m3u", L".m3u8", L".pls", L".xspf",
+            L".mxf", L".qt", L".prores", L".braw", L".r3d", L".ari", L".crm", L".gxf", L".lxf",
+            L".dv", L".dif", L".aif", L".aiff", L".aifc", L".caf", L".bwf", L".rf64", L".alac",
             L".webp", L".avif", L".heic", L".heif", L".jxl", L".gif", L".apng",
-            L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff", L".psd", L".exr", L".qoi", L".dds"
+            L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff", L".psd", L".exr", L".qoi", L".dds",
+            L".dng", L".cr2", L".cr3", L".nef", L".arw", L".raf", L".orf", L".rw2"
         };
 
         for (const auto& entry : std::filesystem::directory_iterator(parent)) {
@@ -1053,6 +1230,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
     case VK_SPACE:
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt+Space: Ask StarPlayer Spotlight & Scene Search
+            ShowSceneSearchSpotlight();
+            return true;
+        }
     case 'P':
         if (isCtrlDown) {
             const wchar_t* shaderName = m_playerEngine.GetVideoRenderer()->CyclePixelShader();
@@ -1082,14 +1263,19 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             ofn.hwndOwner = m_hwnd;
             ofn.lpstrFile = szFile;
             ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Animated Formats\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media, MXF & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Studio Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
                 OpenFile(szFile);
             }
             return true;
         }
-        break;
+        // Unmodified 'O': NLE / KitSlate Mark Out Point (Select B)
+        m_playerEngine.SetLoopPointB();
+        m_uiOverlay.ShowOSD(L"Mark Out [O]: " + m_playerEngine.FormatSmpteTimecode(m_playerEngine.GetPosition()));
+        m_uiOverlay.SetVisible(true);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return true;
 
     case 'K':
         if (isCtrlDown) {
@@ -1503,7 +1689,12 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             ShowMediaInfo();
             return true;
         }
-        break;
+        // Unmodified 'I': NLE / KitSlate Mark In Point (Select A)
+        m_playerEngine.SetLoopPointA();
+        m_uiOverlay.ShowOSD(L"Mark In [I]: " + m_playerEngine.FormatSmpteTimecode(m_playerEngine.GetPosition()));
+        m_uiOverlay.SetVisible(true);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return true;
 
     case VK_F1:
         if (isCtrlDown) {
@@ -1787,7 +1978,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             wchar_t szFile[MAX_PATH] = {};
             OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
             ofn.hwndOwner = m_hwnd; ofn.lpstrFile = szFile; ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Lossless Files\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Animated Formats\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds\0Playlists & Streams\0*.m3u;*.m3u8;*.pls;*.xspf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media, MXF & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Studio Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) OpenFile(szFile);
             return 0;
@@ -2001,6 +2192,18 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7262: JoinWatchPartyPrompt(); return 0;
         case 7265: m_uiOverlay.ToggleTimelineWaveform(); m_uiOverlay.ShowOSD(m_uiOverlay.IsTimelineWaveformVisible() ? L"Timeline Audio Waveform: ON" : L"Timeline Audio Waveform: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7266: m_uiOverlay.ToggleLoudnessMeter(); m_uiOverlay.ShowOSD(m_uiOverlay.IsLoudnessMeterVisible() ? L"Broadcast Loudness Meter (LUFS): ON" : L"Broadcast Loudness Meter: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        // v2.3.0 KitSlate Pro Camera, Proxy, EDL, Transcript, Scene Search, SMPTE TC & Keep-Awake
+        case 7270: OpenCameraCardFolder(); return 0;
+        case 7271: GenerateEditingProxyAsync(); return 0;
+        case 7272: ToggleMasterProxySwitch(); return 0;
+        case 7273: ExportEdlDialog(); return 0;
+        case 7274: ExportTranscriptDialog(0); return 0;
+        case 7275: ExportTranscriptDialog(1); return 0;
+        case 7276: ExportTranscriptDialog(2); return 0;
+        case 7277: ShowSceneSearchSpotlight(); return 0;
+        case 7278: m_uiOverlay.ToggleSmpteTimecode(); m_uiOverlay.ShowOSD(m_uiOverlay.IsSmpteTimecodeEnabled() ? L"SMPTE Timecode (HH:MM:SS:FF): ON" : L"SMPTE Timecode: OFF (Standard)"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7279: m_preventSleep = !m_preventSleep; UpdateKeepAwakeState(); m_uiOverlay.ShowOSD(m_preventSleep ? L"Prevent System Sleep (Keep Awake): ON" : L"Prevent System Sleep: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 7280: ClaimCameraMxfAssociations(); return 0;
         case 7189:
             m_autoDeinterlace = !m_autoDeinterlace;
             {
@@ -2367,6 +2570,8 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 if (!wf.empty()) m_uiOverlay.SetTimelineWaveform(wf);
             }
             m_uiOverlay.SetHdrActive(m_playerEngine.GetVideoRenderer()->IsHdrContentDetected());
+            m_uiOverlay.SetSmpteInfo(m_playerEngine.GetVideoFps(), m_playerEngine.GetStartTimecodeSec());
+            UpdateKeepAwakeState();
             m_taskbar.UpdatePlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsOpening(),
                                           m_playerEngine.GetPosition(), m_playerEngine.GetDuration());
             if (m_remoteServer.IsRunning() || m_remoteServer.IsWatchPartyClientRunning()) {
@@ -2965,6 +3170,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         m_remoteServer.Stop();
         m_remoteServer.StopWatchPartyClient();
         m_taskbar.Cleanup();
+        SetThreadExecutionState(ES_CONTINUOUS);
         m_playerEngine.CancelPendingOpen();
         PostQuitMessage(0);
         return 0;
@@ -4302,6 +4508,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hOpenMenu, 6002, L"Reveal in Explorer", L"Ctrl+E");
     menu.AddItem(hOpenMenu, 6003, L"Rename File...", L"F2");
     menu.AddItem(hOpenMenu, 6004, L"Copy File to Clipboard", L"Ctrl+C");
+    menu.AddItem(hOpenMenu, 7270, L"Open Camera Card / Rushes Folder (MXF / ProRes / RAW)...");
     menu.AddItem(hOpenMenu, 7240, IsCurrentFileFavorite() ? L"Remove from Library Favorites" : L"Add to Library Favorites", L"", IsCurrentFileFavorite());
     menu.AddItem(hOpenMenu, 6005, L"Move to Recycle Bin", L"Del");
     menu.AddSubMenu(hRoot, hOpenMenu, L"&File");
@@ -4359,6 +4566,10 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddSeparator(hPlayMenu);
     menu.AddItem(hPlayMenu, 7230, L"Auto-Play Media on Open", L"", m_autoPlayOnOpen);
     menu.AddItem(hPlayMenu, 7231, L"Auto-Play in Explorer Preview Pane", L"", m_previewAutoPlay);
+    menu.AddItem(hPlayMenu, 7279, L"Prevent System Sleep While Playing (Keep Awake)", L"", m_preventSleep);
+    menu.AddItem(hPlayMenu, 7272, m_masterFileBeforeProxy.empty()
+                 ? L"Switch to Editing Proxy (_Proxy.mov)"
+                 : L"Switch Back to Master Original Media");
     HMENU hSlideMenu = menu.CreateSubMenu();
     menu.AddItem(hSlideMenu, 7241, L"Off", L"", (m_slideshowIntervalSec == 0));
     menu.AddItem(hSlideMenu, 7242, L"Every 3 Seconds", L"", (m_slideshowIntervalSec == 3));
@@ -4600,6 +4811,16 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6402, L"Export Animated GIF Clip...", L"Ctrl+Shift+G");
     menu.AddItem(hToolsMenu, 7182, L"Burst Capture Frames (A-B \x2192 PNGs)", L"Alt+E");
     menu.AddItem(hToolsMenu, 6406, L"Trim Video Clip (RealTrimmer)...", L"Ctrl+T");
+    menu.AddItem(hToolsMenu, 7277, L"Ask StarPlayer: Scene Indexer, Tags && Transcript Search...", L"Alt+Space");
+    menu.AddItem(hToolsMenu, 7271, L"Generate 720p Editing Proxy (_Proxy.mov)...");
+    HMENU hExportProMenu = menu.CreateSubMenu();
+    menu.AddItem(hExportProMenu, 7273, L"Export Selects && Notes as CMX 3600 EDL (.edl)...");
+    menu.AddSeparator(hExportProMenu);
+    menu.AddItem(hExportProMenu, 7274, L"Export Transcript && Review Notes (.txt)...");
+    menu.AddItem(hExportProMenu, 7275, L"Export Transcript && Review Notes (.srt)...");
+    menu.AddItem(hExportProMenu, 7276, L"Export Transcript && Review Notes (.json)...");
+    menu.AddSubMenu(hToolsMenu, hExportProMenu, L"Export EDL / Transcript / Review Notes");
+    menu.AddItem(hToolsMenu, 7280, L"Claim MXF && Camera Files as Default Player...");
     menu.AddItem(hToolsMenu, 7260, L"Batch Transcoder, Remuxer && Lossless Joiner...");
     menu.AddItem(hToolsMenu, 7261, m_remoteServer.IsRunning()
                  ? L"\x25CF Stop Wi-Fi Remote && Watch-Party Host"
@@ -4659,6 +4880,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
+    menu.AddItem(hViewMenu, 7278, L"Show SMPTE Timecode (HH:MM:SS:FF)", L"", m_uiOverlay.IsSmpteTimecodeEnabled());
     menu.AddItem(hViewMenu, 7265, L"Timeline Audio Waveform", L"", m_uiOverlay.IsTimelineWaveformVisible());
     menu.AddItem(hViewMenu, 7266, L"Broadcast Loudness Meter (LUFS / True-Peak)", L"", m_uiOverlay.IsLoudnessMeterVisible());
     menu.AddItem(hViewMenu, 7232, L"High-Visibility Large UI && Text", L"Alt+H", m_highVisibilityUI);

@@ -67,6 +67,9 @@ namespace SystemCodecs {
     bool RegisterOpenWithMediaPlayer(const std::wstring& exePath, std::wstring& errOut);
     bool UnregisterOpenWithMediaPlayer();
 
+    // KitSlate-style one-click camera/pro-format claim (.mxf, .mov, .m4v, .braw, .r3d, .aiff, .dng)
+    bool ClaimCameraAndMxfDefaults(const std::wstring& exePath, std::wstring& reportOut);
+
     // Apply a bitmask of desired subsystems (enables checked ones, removes unchecked ones)
     bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut);
 

@@ -18,7 +18,7 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
         {
             L"🎬 1. Quick Start Guide",
             L"=========================================================================\r\n"
-            L"STARPLAYER v2.2.0 — QUICK START GUIDE\r\n"
+            L"STARPLAYER v2.3.0 — QUICK START GUIDE\r\n"
             L"=========================================================================\r\n\r\n"
             L"Welcome to StarPlayer! StarPlayer is a lightweight, ultra-fast Windows media\r\n"
             L"player and shell preview extension engineered with native Direct3D 11 hardware\r\n"

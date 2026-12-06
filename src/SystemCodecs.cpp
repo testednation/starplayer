@@ -628,20 +628,31 @@ bool UnregisterStarPlayerAlias() {
 // 8. Register StarPlayer as a Media Player in Windows "Open With" & Default Apps
 // ============================================================================
 static const wchar_t* g_mediaExtensions[] = {
-    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".wmv", L".ts",
+    // Standard video & broadcast containers
+    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".qt", L".flv", L".wmv", L".ts",
     L".m2ts", L".mts", L".vob", L".ogv", L".3gp", L".3g2", L".f4v", L".m4v",
-    L".mpg", L".mpeg", L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
-    L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
+    L".mpg", L".mpeg", L".m2v", L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
+    // KitSlate pro cinema / camera / broadcast formats
+    L".mxf", L".prores", L".braw", L".r3d", L".ari", L".crm", L".gxf", L".lxf",
+    L".dv", L".dif", L".y4m", L".nut", L".ivf", L".h264", L".h265", L".hevc", L".av1",
+    // Standard & pro studio audio
+    L".mp3", L".wav", L".flac", L".m4a", L".m4b", L".m4r", L".aac", L".ogg", L".oga", L".opus",
     L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr",
     L".shn", L".mka", L".ac3", L".dts", L".dtshd", L".eac3",
-    L".m3u", L".m3u8", L".pls", L".xspf"
+    L".aif", L".aiff", L".aifc", L".caf", L".bwf", L".rf64", L".alac",
+    // Playlists, modern & camera RAW images
+    L".m3u", L".m3u8", L".pls", L".xspf",
+    L".webp", L".avif", L".heic", L".heif", L".jxl", L".gif", L".apng",
+    L".dng", L".cr2", L".cr3", L".nef", L".arw", L".raf", L".orf", L".rw2"
 };
 
 static const wchar_t* g_mediaMimeTypes[] = {
     L"video/mp4", L"video/x-matroska", L"video/webm", L"video/x-msvideo",
     L"video/quicktime", L"video/x-ms-wmv", L"video/mpeg", L"video/x-flv",
-    L"video/mp2t", L"video/3gpp", L"audio/mpeg", L"audio/flac", L"audio/wav",
-    L"audio/ogg", L"audio/aac", L"audio/mp4", L"audio/opus", L"audio/x-ms-wma"
+    L"video/mp2t", L"video/3gpp", L"application/mxf", L"video/x-dv",
+    L"audio/mpeg", L"audio/flac", L"audio/wav", L"audio/aiff", L"audio/x-caf",
+    L"audio/ogg", L"audio/aac", L"audio/mp4", L"audio/opus", L"audio/x-ms-wma",
+    L"image/webp", L"image/avif", L"image/heif", L"image/jxl"
 };
 
 bool RegisterOpenWithMediaPlayer(const std::wstring& exePath, std::wstring& errOut) {
@@ -718,6 +729,50 @@ bool RegisterOpenWithMediaPlayer(const std::wstring& exePath, std::wstring& errO
     }
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+bool ClaimCameraAndMxfDefaults(const std::wstring& exePath, std::wstring& reportOut) {
+    std::wstring err;
+    RegisterOpenWithMediaPlayer(exePath, err);
+
+    static const wchar_t* cameraExts[] = {
+        L".mxf", L".mov", L".m4v", L".prores", L".braw", L".r3d", L".ari",
+        L".crm", L".gxf", L".lxf", L".dv", L".aiff", L".aif", L".caf", L".bwf"
+    };
+    std::wstring iconVal = exePath + L",0";
+    std::wstring cmdVal = L"\"" + exePath + L"\" \"%1\"";
+
+    SetRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\Classes\\StarPlayer.CameraMedia", nullptr, L"StarPlayer Pro Camera / MXF Media");
+    SetRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\Classes\\StarPlayer.CameraMedia\\DefaultIcon", nullptr, iconVal);
+    SetRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\Classes\\StarPlayer.CameraMedia\\shell\\open\\command", nullptr, cmdVal);
+
+    bool mxfOwned = false;
+    for (const wchar_t* ext : cameraExts) {
+        std::wstring extKey = std::wstring(L"SOFTWARE\\Classes\\") + ext;
+        SetRegStr(HKEY_CURRENT_USER, extKey, nullptr, L"StarPlayer.CameraMedia");
+        SetRegStr(HKEY_CURRENT_USER, extKey + L"\\OpenWithProgids", L"StarPlayer.CameraMedia", L"");
+        SetRegStr(HKEY_CURRENT_USER, extKey + L"\\OpenWithProgids", L"StarPlayer.MediaFile", L"");
+        SetRegStr(HKEY_CURRENT_USER, extKey + L"\\OpenWithList\\StarPlayer.exe", nullptr, L"");
+    }
+
+    // Check Windows 10/11 UserChoice lock on .mxf (same check KitSlate performs)
+    HKEY hUc = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.mxf\\UserChoice", 0, KEY_READ, &hUc) == ERROR_SUCCESS) {
+        wchar_t prog[128] = {};
+        DWORD cb = sizeof(prog);
+        if (RegQueryValueExW(hUc, L"ProgId", nullptr, nullptr, (LPBYTE)prog, &cb) == ERROR_SUCCESS) {
+            if (_wcsnicmp(prog, L"StarPlayer.", 11) == 0) mxfOwned = true;
+        }
+        RegCloseKey(hUc);
+    } else {
+        mxfOwned = true;
+    }
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    reportOut = mxfOwned
+        ? L"StarPlayer claimed MXF, ProRes/MOV, BRAW, R3D, DV, GXF, AIFF, CAF & camera formats!"
+        : L"StarPlayer registered for MXF & camera formats. Note: Windows UserChoice holds another app for .mxf — right-click any .mxf -> Open with -> StarPlayer -> Always.";
     return true;
 }
 

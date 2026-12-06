@@ -90,6 +90,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;
+            } else if (_wcsicmp(pArgs[i], L"--claim-mxf") == 0) {
+                wchar_t exePath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                std::wstring report;
+                bool ok = SystemCodecs::ClaimCameraAndMxfDefaults(exePath, report);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--uninstall-codecs") == 0) {
                 std::wstring summary;
                 SystemCodecs::UninstallAll(summary);

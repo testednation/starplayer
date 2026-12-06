@@ -342,6 +342,7 @@ static LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"4. Extract Audio Track -> MP3 (192 kbps via FFmpeg)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"5. Smart Compress -> Under 10 MB (Discord Free Preset)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"6. Smart Compress -> Under 25 MB (Email / WhatsApp Preset)");
+        SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"7. KitSlate Editing Proxy -> 720p Fast-Scrub (_Proxy.mov)");
         SendMessageW(ctx->hPreset, CB_SETCURSEL, 0, 0);
 
         ctx->hProg = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE,
@@ -479,6 +480,11 @@ static LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                             if (preset == 3) {
                                 std::wstring outP = (inP.parent_path() / (inP.stem().wstring() + L".mp3")).wstring();
                                 std::wstring args = L"-y -i \"" + jobFiles[i] + L"\" -vn -c:a libmp3lame -b:a 192k \"" + outP + L"\"";
+                                ok = RunFfmpegCli(ffmpegExe, args, ctx->cancel, lastErr);
+                                if (ok) lastOut = outP;
+                            } else if (preset == 6) {
+                                std::wstring outP = (inP.parent_path() / (inP.stem().wstring() + L"_Proxy.mov")).wstring();
+                                std::wstring args = L"-y -i \"" + jobFiles[i] + L"\" -vf \"scale=-2:'min(720,ih)'\" -c:v libx264 -preset veryfast -crf 22 -g 15 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart \"" + outP + L"\"";
                                 ok = RunFfmpegCli(ffmpegExe, args, ctx->cancel, lastErr);
                                 if (ok) lastOut = outP;
                             } else {

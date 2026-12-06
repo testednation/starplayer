@@ -150,6 +150,19 @@ private:
     void ToggleRemoteControlServer();
     void JoinWatchPartyPrompt();
 
+    // v2.3.0 KitSlate Pro Production Suite (Camera Cards, _Proxy.mov, EDL, Transcript, Scene Search, Keep-Awake)
+    bool m_preventSleep;
+    bool m_awakeActive;
+    std::wstring m_masterFileBeforeProxy;
+    void UpdateKeepAwakeState();
+    void OpenCameraCardFolder();
+    void GenerateEditingProxyAsync();
+    void ToggleMasterProxySwitch();
+    void ExportEdlDialog();
+    void ExportTranscriptDialog(int fmtKind);
+    void ShowSceneSearchSpotlight();
+    void ClaimCameraMxfAssociations();
+
     // Dual-Video Comparison (A|B split screen)
     void StartVideoComparison();
     void StopVideoComparison();

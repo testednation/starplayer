@@ -26,6 +26,9 @@ CUIOverlay::CUIOverlay()
       m_showLoudnessMeter(false),
       m_momentaryLufs(-70.0f),
       m_truePeakDb(-70.0f),
+      m_showSmpteTimecode(false),
+      m_smpteFps(24.0),
+      m_smpteStartSec(0.0),
       m_showVisualizer(true),
       m_highVisibility(true),
       m_showPlaylist(false),
@@ -1427,11 +1430,25 @@ bool CUIOverlay::CheckIdleTimeout(DWORD currentTick) {
 }
 
 std::wstring CUIOverlay::FormatTime(double seconds) {
+    if (m_showSmpteTimecode) {
+        double fps = (m_smpteFps >= 1.0 && m_smpteFps <= 240.0) ? m_smpteFps : 24.0;
+        double t = (std::max)(0.0, m_smpteStartSec + seconds);
+        int64_t totalFr = (int64_t)(t * fps + 0.5);
+        int fpsI = (std::max)(1, (int)(fps + 0.5));
+        int ff = (int)(totalFr % fpsI);
+        int64_t secs = totalFr / fpsI;
+        wchar_t buf[32];
+        swprintf_s(buf, L"%02lld:%02lld:%02lld:%02d",
+                   (long long)(secs / 3600), (long long)((secs / 60) % 60), (long long)(secs % 60), ff);
+        return buf;
+    }
     int total = max(0, (int)seconds);
-    int m = total / 60;
+    int h = total / 3600;
+    int m = (total / 60) % 60;
     int s = total % 60;
     wchar_t buf[32];
-    swprintf_s(buf, L"%02d:%02d", m, s);
+    if (h > 0) swprintf_s(buf, L"%d:%02d:%02d", h, m, s);
+    else swprintf_s(buf, L"%02d:%02d", m, s);
     return buf;
 }
 

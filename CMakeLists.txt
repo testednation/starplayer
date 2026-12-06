@@ -118,6 +118,7 @@ add_executable(StarPlayer WIN32
     src/App/TaskbarIntegration.cpp
     src/App/BatchTranscoderDialog.cpp
     src/App/RemoteControlServer.cpp
+    src/App/SceneSearchDialog.cpp
     src/VisualizerPresets.cpp
     src/App/main_app.cpp
 )

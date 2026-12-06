@@ -129,6 +129,11 @@ private:
     float m_momentaryLufs;
     float m_truePeakDb;
 
+    // Pro SMPTE Timecode display (HH:MM:SS:FF)
+    bool m_showSmpteTimecode;
+    double m_smpteFps;
+    double m_smpteStartSec;
+
     // .lrc Synced Lyrics (Winamp heritage)
     std::wstring m_lyricsText;
     std::wstring m_lyricsNextText;
@@ -331,6 +336,9 @@ public:
     void SetLoudnessStats(float lufs, float truePeakDb) { m_momentaryLufs = lufs; m_truePeakDb = truePeakDb; }
     void ToggleLoudnessMeter() { m_showLoudnessMeter = !m_showLoudnessMeter; }
     bool IsLoudnessMeterVisible() const { return m_showLoudnessMeter; }
+    void ToggleSmpteTimecode() { m_showSmpteTimecode = !m_showSmpteTimecode; }
+    bool IsSmpteTimecodeEnabled() const { return m_showSmpteTimecode; }
+    void SetSmpteInfo(double fps, double startSec) { m_smpteFps = (fps >= 1.0 && fps <= 240.0) ? fps : 24.0; m_smpteStartSec = startSec; }
 
     void UpdateLayout(int winWidth, int winHeight);
     Action OnMouseMove(int x, int y, int winWidth, int winHeight);
