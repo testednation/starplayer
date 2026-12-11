@@ -72,6 +72,32 @@ private:
     AVIOContext* m_avioCtx;
     uint8_t* m_avioBuffer;
 
+    // JPLAY Memory Playback (full-file RAM buffer, zero disk I/O during playback)
+    struct MemoryFileBuffer {
+        uint8_t* data = nullptr;
+        size_t size = 0;
+        int64_t pos = 0;
+        bool locked = false;
+    };
+    MemoryFileBuffer m_memFile;
+    bool m_memoryPlaybackLoaded;
+
+    // Next-track RAM pre-fetch (for zero-gap Memory Playback transitions)
+    std::mutex m_prefetchMutex;
+    std::wstring m_prefetchPath;
+    MemoryFileBuffer m_prefetchBuf;
+    std::thread m_prefetchThread;
+
+    // Embedded Album Cover Art (64x64 BGRA for Floating Play Info)
+    mutable std::mutex m_coverMutex;
+    std::vector<uint8_t> m_coverBgra;
+    int m_coverW;
+    int m_coverH;
+
+    // Track EOF flag (for gapless auto-advance in playlist)
+    std::atomic<bool> m_eofSignaled;
+    std::atomic<bool> m_loopAtEof;
+
     AVCodecContext* m_videoCodecCtx;
     AVCodecContext* m_audioCodecCtx;
     int m_videoStreamIdx;
@@ -183,6 +209,35 @@ public:
     void GetLoudnessStats(float& outLufs, float& outTruePeakDb) const {
         m_audioRenderer.GetLoudnessStats(outLufs, outTruePeakDb);
     }
+    bool HasVideo() const { return m_videoStreamIdx >= 0; }
+
+    // JPLAY Audiophile Engine API
+    void SetJplayConfig(const JplayConfig& cfg, bool reinitAudioIfActive = true);
+    JplayConfig GetJplayConfig() const { return m_audioRenderer.GetJplayConfig(); }
+    JplayTelemetry GetJplayTelemetry() const;
+    bool IsMemoryPlaybackLoaded() const { return m_memoryPlaybackLoaded; }
+    size_t GetMemoryPlaybackBytes() const { return m_memFile.size; }
+    void PrefetchNextFileToRam(const std::wstring& nextPath);
+    void ClearRamPrefetch();
+
+    // v2.4.0 Audiophile Extensions & Cover Art
+    static std::vector<AudioOutputDevice> EnumerateOutputDevices() { return CAudioRenderer::EnumerateOutputDevices(); }
+    void SetOutputDeviceId(const std::wstring& devId);
+    std::wstring GetOutputDeviceId() const { return m_audioRenderer.GetOutputDeviceId(); }
+    std::wstring GetActiveDeviceName() const { return m_audioRenderer.GetActiveDeviceName(); }
+    void SetReplayGainMode(ReplayGainMode m) { m_audioRenderer.SetReplayGainMode(m); }
+    ReplayGainMode GetReplayGainMode() const { return m_audioRenderer.GetReplayGainMode(); }
+    void SetAutoEqPreset(AutoEqPreset p) { m_audioRenderer.SetAutoEqPreset(p); }
+    AutoEqPreset GetAutoEqPreset() const { return m_audioRenderer.GetAutoEqPreset(); }
+    void ToggleVocalRemover() { m_audioRenderer.ToggleVocalRemover(); }
+    bool IsVocalRemoverEnabled() const { return m_audioRenderer.IsVocalRemoverEnabled(); }
+    bool LoadConvolverIr(const std::wstring& wavPath) { return m_audioRenderer.LoadConvolverIr(wavPath); }
+    void ClearConvolverIr() { m_audioRenderer.ClearConvolverIr(); }
+    bool IsConvolverEnabled() const { return m_audioRenderer.IsConvolverEnabled(); }
+    std::wstring GetConvolverName() const { return m_audioRenderer.GetConvolverName(); }
+    bool GetCoverArtBgra(std::vector<uint8_t>& outBgra, int& outW, int& outH) const;
+    void SetLoopAtEof(bool loop) { m_loopAtEof = loop; }
+    bool ConsumeEofSignaled() { return m_eofSignaled.exchange(false); }
     void Play();
     void Pause();
     void TogglePlay();
@@ -396,4 +451,7 @@ private:
     static enum AVPixelFormat GetHwFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts);
     static int ReadStreamCallback(void* opaque, uint8_t* buf, int buf_size);
     static int64_t SeekStreamCallback(void* opaque, int64_t offset, int whence);
+    static int ReadMemoryCallback(void* opaque, uint8_t* buf, int buf_size);
+    static int64_t SeekMemoryCallback(void* opaque, int64_t offset, int whence);
+    void ReleaseMemoryFileBuffer();
 };

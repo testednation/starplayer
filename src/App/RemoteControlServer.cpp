@@ -66,6 +66,11 @@ input[type=range]{width:100%;height:28px;accent-color:#38bdf8}
   <button onclick="cmd('mute')">Mute</button>
   <button onclick="cmd('fullscreen')">Fullscreen</button>
 </div>
+<div class="row">
+  <button onclick="cmd('jplay_purist')">JPLAY Purist</button>
+  <button onclick="cmd('jplay_hibernate')">Hibernate</button>
+</div>
+<div class="meta" id="jplay" style="color:#6ee7b7;margin-top:6px"></div>
 <script>
 let durSec=0;
 function fmt(s){s=Math.max(0,Math.floor(s));let m=Math.floor(s/60),r=s%60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r;}
@@ -80,6 +85,7 @@ async function poll(){try{let r=await fetch('/api/status');let j=await r.json();
   if(j.duration>0) document.getElementById('seek').value=Math.floor((j.position/j.duration)*1000);
   document.getElementById('vol').value=Math.round(j.volume*100);
   document.getElementById('volLbl').textContent=Math.round(j.volume*100)+(j.muted?'% (Muted)':'%');
+  document.getElementById('jplay').textContent=j.jplay||'';
 }catch(e){}}
 setInterval(poll,1000);poll();
 </script></body></html>)HTML";
@@ -113,10 +119,9 @@ std::wstring CRemoteControlServer::GetLocalLanUrl() const {
         if (getaddrinfo(host, nullptr, &hints, &res) == 0 && res) {
             for (addrinfo* p = res; p; p = p->ai_next) {
                 sockaddr_in* sin = reinterpret_cast<sockaddr_in*>(p->ai_addr);
-                char buf[64] = {};
-                inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
-                if (strncmp(buf, "127.", 4) != 0 && strncmp(buf, "169.254.", 8) != 0) {
-                    ip = buf;
+                const char* ipStr = inet_ntoa(sin->sin_addr);
+                if (ipStr && strncmp(ipStr, "127.", 4) != 0 && strncmp(ipStr, "169.254.", 8) != 0) {
+                    ip = ipStr;
                     break;
                 }
             }
@@ -186,19 +191,20 @@ void CRemoteControlServer::ServerLoop() {
             std::string body;
             std::string contentType = "text/html; charset=utf-8";
 
-            if (req.find("GET /api/status") == 0 || req.find("GET /api/sync") == 0) {
+            if (req.find("GET /api/status") == 0 || req.find("GET /api/sync") == 0 || req.find("GET /api/jplay") == 0) {
                 RemotePlayerSnapshot snap;
                 {
                     std::lock_guard<std::mutex> lk(m_snapMutex);
                     snap = m_snapshot;
                 }
-                char jbuf[1024] = {};
+                char jbuf[1536] = {};
                 std::string titleU8 = JsonEscape(WtoUtf8(snap.title));
+                std::string jplayU8 = JsonEscape(WtoUtf8(snap.jplayStatus));
                 snprintf(jbuf, sizeof(jbuf),
-                    "{\"playing\":%s,\"muted\":%s,\"volume\":%.3f,\"position\":%.3f,\"duration\":%.3f,\"title\":\"%s\"}",
+                    "{\"playing\":%s,\"muted\":%s,\"volume\":%.3f,\"position\":%.3f,\"duration\":%.3f,\"title\":\"%s\",\"jplay\":\"%s\"}",
                     snap.isPlaying ? "true" : "false",
                     snap.isMuted ? "true" : "false",
-                    snap.volume, snap.positionSec, snap.durationSec, titleU8.c_str());
+                    snap.volume, snap.positionSec, snap.durationSec, titleU8.c_str(), jplayU8.c_str());
                 body = jbuf;
                 contentType = "application/json; charset=utf-8";
             } else if (req.find("GET /api/cmd") == 0) {
@@ -217,6 +223,8 @@ void CRemoteControlServer::ServerLoop() {
                 else if (req.find("action=back") != std::string::npos) sendAct(ACT_SEEK_REL_BACK);
                 else if (req.find("action=fwd") != std::string::npos) sendAct(ACT_SEEK_REL_FWD);
                 else if (req.find("action=fullscreen") != std::string::npos) sendAct(ACT_FULLSCREEN);
+                else if (req.find("action=jplay_purist") != std::string::npos) sendAct(ACT_JPLAY_PURIST);
+                else if (req.find("action=jplay_hibernate") != std::string::npos) sendAct(ACT_JPLAY_HIBERNATE);
                 else if (req.find("action=seek") != std::string::npos) {
                     size_t vp = req.find("val=");
                     if (vp != std::string::npos) sendAct(ACT_SEEK_ABS_MS, (LPARAM)_atoi64(req.c_str() + vp + 4));

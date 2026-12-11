@@ -6,12 +6,17 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.14.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261025-green.svg" alt="Build">
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/DirectX-Direct3D%2011%20%2B%20WASAPI-orange.svg" alt="DirectX">
+  <img src="https://img.shields.io/badge/Version-v2.4.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261211-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
+  <img src="https://img.shields.io/badge/DirectX-Direct3D%2011%20%2B%20WASAPI%20Exclusive%20%2B%20JPLAY-orange.svg" alt="DirectX">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
+
+> **What's New in v2.4.0 (Build 20261211):**
+> - **True In-Taskbar Player Bar (@MAX Tray Player Mode, `Ctrl+Alt+T`)**: Lives directly inside the Windows Taskbar (`Shell_TrayWnd`) beside the clock with Normal & Compact modes, 8-bar Mini-Spectrum LED meter, draggable horizontal positioning, light/dark taskbar theme matching, drag-and-drop playback, Start-menu Quick Playlist popup, System-Wide Global Media Hotkeys (`Ctrl+Alt+Space/Arrows`), and a translucent Floating "Play Info" popup with embedded Album Cover Art, clickable ★1–5 Star Ratings & ♥ Favorites.
+> - **JPLAY Audiophile Engine Suite (`Ctrl+Alt+J` / `Ctrl+Alt+H`)**: 5 playback engines (`Standard`, `Classic`, `River`, `Xtream`, `ULTRAstream`), Event-Driven WASAPI Exclusive Mode (native sample rate + 32-bit/24-bit/16-bit TPDF dither), DAC Link frequency (`10–1000 Hz`), Bit-Perfect Pure Direct Path, Full-Track Memory Playback (`VirtualAlloc` + `VirtualLock`, zero disk I/O + next-track RAM pre-fetch), Integer-Multiple Hi-Res Upsampling (`2x`/`4x`), DSD (`.dsf`/`.dff`) support, Polarity Inversion (`180°`), Safe JPLAY Hibernate Mode (`Esc`/click to wake), Output Device (DAC) picker, Smart Headphone↔DAC Auto-Switch, and Dual-PC LAN JPLAY Remote control.
+> - **Audiophile & Pro Video Toolkit**: ReplayGain (Track/Album EBU R128), 6 Headphone AutoEQ Parametric Profiles (Harman, HD 650, XM5, Tube, Studio), Real-Time Karaoke / Vocal Remover (`Alt+K`), WAV FIR Impulse Response Convolver, Adobe `.cube` 3D LUT Color Grading, Broadcast Video Scopes (Luma Waveform & RGB Parade, `Alt+W`), Auto-Skip Intro & Credits Chapters, True Gapless Playlist Transitions, and Instant Smart Media Library (`Alt+L`).
 
 ---
 

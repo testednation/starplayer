@@ -24,6 +24,73 @@ enum Dolby3DMode {
     DOLBY_3D_COUNT
 };
 
+// JPLAY Audiophile Engine Modes
+enum JplayEngineMode {
+    JPLAY_ENGINE_STANDARD = 0,   // Default smooth WASAPI shared engine
+    JPLAY_ENGINE_CLASSIC,        // Low-jitter event-driven + MMCSS Pro Audio
+    JPLAY_ENGINE_RIVER,          // Tight pacing + RAM ring + core affinity + Time-Critical
+    JPLAY_ENGINE_XTREAM,         // Extended VirtualLock RAM pre-buffer + 0.5ms timer + core affinity
+    JPLAY_ENGINE_ULTRASTREAM,    // Lowest-jitter DAC Link direct feed + Pro Audio + spin sync
+    JPLAY_ENGINE_COUNT
+};
+
+struct JplayConfig {
+    JplayEngineMode engine = JPLAY_ENGINE_STANDARD;
+    bool exclusiveMode = false;      // WASAPI Exclusive (Event-Driven, native DAC sample rate)
+    int dacLinkHz = 10;              // 10, 40, 100, 200, 350, 500, 700, 1000 Hz
+    bool bitPerfect = false;         // Pure Direct: bypass all DSP, EQ, smoother, clipper, WSOLA
+    bool memoryPlayback = false;     // Full-track RAM preload (0 disk I/O during playback)
+    int memoryCapMb = 512;           // Max file size (MB) to preload into RAM
+    bool polarityInvert = false;     // Absolute phase inversion (180 deg)
+    bool pinCpuAffinity = true;      // Pin audio thread off Core 0 (avoid DPC/IRQ jitter)
+    bool lockMemoryPages = true;     // VirtualLock audio buffers in physical RAM
+    bool ultraTimerRes = true;       // 0.5ms kernel timer resolution (NtSetTimerResolution)
+    int upsampleFactor = 1;          // 1=Off, 2=2x, 4=4x integer-multiple upsampling (<=384kHz)
+};
+
+enum ReplayGainMode {
+    RG_OFF = 0,
+    RG_TRACK,
+    RG_ALBUM
+};
+
+enum AutoEqPreset {
+    AUTOEQ_OFF = 0,
+    AUTOEQ_HARMAN_OVEREAR,
+    AUTOEQ_HARMAN_IEM,
+    AUTOEQ_STUDIO_FLAT,
+    AUTOEQ_WARM_TUBE,
+    AUTOEQ_HD650,
+    AUTOEQ_XM5,
+    AUTOEQ_COUNT
+};
+
+struct AudioOutputDevice {
+    std::wstring id;
+    std::wstring name;
+    bool isDefault = false;
+};
+
+struct JplayTelemetry {
+    JplayEngineMode engine = JPLAY_ENGINE_STANDARD;
+    bool exclusiveRequested = false;
+    bool exclusiveActive = false;
+    bool eventDrivenActive = false;
+    bool bitPerfectActive = false;
+    bool memoryPlaybackActive = false;
+    bool ramPinned = false;
+    bool mmcssActive = false;
+    bool polarityInverted = false;
+    int dacLinkHz = 10;
+    double actualBufferMs = 100.0;
+    int outputSampleRate = 48000;
+    int outputBitDepth = 32;
+    bool outputIsFloat = true;
+    int outputChannels = 2;
+    size_t ramTrackBytes = 0;
+    int pinnedCoreIndex = -1;
+};
+
 struct BiquadFilter {
     float b0, b1, b2, a1, a2;
     float x1, x2, y1, y2;
@@ -138,17 +205,65 @@ private:
     float m_waveBuf[WAVE_POINTS];
     int m_wavePos;
 
+    // JPLAY Audiophile Engine state
+    enum OutSampleFmt {
+        OUT_FMT_FLOAT32 = 0,
+        OUT_FMT_INT32,
+        OUT_FMT_INT24_IN_32,
+        OUT_FMT_INT16
+    };
+    JplayConfig m_jplayConfig;
+    std::mutex m_jplayConfigLock;
+    HANDLE m_audioEvent;
+    OutSampleFmt m_outFmtKind;
+    int m_outValidBits;
+    bool m_exclusiveActive;
+    bool m_eventDrivenActive;
+    bool m_ringLocked;
+    std::atomic<bool> m_mmcssActive;
+    std::atomic<int> m_pinnedCore;
+    double m_actualBufferMs;
+    int m_preferredSampleRate;
+    int m_preferredChannels;
+    int m_swrOutRate;
+    int m_swrOutCh;
+    std::vector<float> m_outStage;
+    uint32_t m_ditherRng;
+
+    // v2.4.0 Audiophile Extensions: Output Device Picker, ReplayGain, AutoEQ, Karaoke, Convolver
+    std::wstring m_selectedDeviceId;
+    std::wstring m_activeDeviceName;
+    std::atomic<int> m_replayGainMode;
+    std::atomic<float> m_rgTrackDb;
+    std::atomic<float> m_rgAlbumDb;
+    std::atomic<int> m_autoEqPreset;
+    std::vector<std::vector<BiquadFilter>> m_autoEqFilters; // [ch][5]
+    std::atomic<bool> m_vocalRemoverEnabled;
+    float m_vocalBassLpL;
+    float m_vocalBassLpR;
+    std::mutex m_convLock;
+    std::vector<float> m_convIrL;
+    std::vector<float> m_convIrR;
+    std::vector<float> m_convHistL;
+    std::vector<float> m_convHistR;
+    int m_convPos;
+    std::wstring m_convName;
+    std::atomic<bool> m_convEnabled;
+
     void UpdateEqualizerCoeffs(int sampleRate);
+    void UpdateAutoEqCoeffs(int sampleRate);
     void UpdateDolby3DCoeffs(int sampleRate);
     void ResetDSPStates();
     void AudioThreadProc();
     void UpdateVisualizerData(const float* pSamples, int writeFrames, int outChannels);
+    void ConvertAndWriteToBuffer(BYTE* pDst, const float* pSrc, size_t totalSamples, bool dither);
 
 public:
     CAudioRenderer();
     ~CAudioRenderer();
 
-    bool Initialize();
+    bool Initialize(int preferredSampleRate = 0, int preferredChannels = 0);
+    bool Reinitialize(int preferredSampleRate = 0, int preferredChannels = 0);
     void Play();
     void Pause();
     void Stop();
@@ -221,4 +336,36 @@ public:
         outLufs = m_momentaryLufs.load();
         outTruePeakDb = m_truePeakDb.load();
     }
+
+    // JPLAY Audiophile Engine API
+    void SetJplayConfig(const JplayConfig& cfg);
+    JplayConfig GetJplayConfig() const;
+    JplayTelemetry GetJplayTelemetry() const;
+    static const wchar_t* GetJplayEngineName(JplayEngineMode mode);
+
+    // Output Device Selector (USB DAC / Headphone Switcher)
+    static std::vector<AudioOutputDevice> EnumerateOutputDevices();
+    void SetOutputDeviceId(const std::wstring& devId);
+    std::wstring GetOutputDeviceId() const;
+    std::wstring GetActiveDeviceName() const;
+
+    // ReplayGain (Track / Album)
+    void SetReplayGainMode(ReplayGainMode mode) { m_replayGainMode = (int)mode; }
+    ReplayGainMode GetReplayGainMode() const { return (ReplayGainMode)m_replayGainMode.load(); }
+    void SetTrackReplayGainDb(float trackDb, float albumDb) { m_rgTrackDb = trackDb; m_rgAlbumDb = albumDb; }
+
+    // Headphone AutoEQ Parametric Presets
+    void SetAutoEqPreset(AutoEqPreset preset);
+    AutoEqPreset GetAutoEqPreset() const { return (AutoEqPreset)m_autoEqPreset.load(); }
+    static const wchar_t* GetAutoEqPresetName(AutoEqPreset preset);
+
+    // Real-Time Karaoke / Vocal Remover (Center-Channel Phase Cancel w/ Bass Keep)
+    void ToggleVocalRemover() { m_vocalRemoverEnabled = !m_vocalRemoverEnabled.load(); }
+    bool IsVocalRemoverEnabled() const { return m_vocalRemoverEnabled.load(); }
+
+    // WAV Impulse Response Convolver (Room / Headphone FIR)
+    bool LoadConvolverIr(const std::wstring& wavPath);
+    void ClearConvolverIr();
+    bool IsConvolverEnabled() const { return m_convEnabled.load(); }
+    std::wstring GetConvolverName() const;
 };

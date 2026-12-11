@@ -17,6 +17,7 @@ struct RemotePlayerSnapshot {
     double positionSec = 0.0;
     double durationSec = 0.0;
     std::wstring title;
+    std::wstring jplayStatus;
 };
 
 class CRemoteControlServer {
@@ -36,7 +37,9 @@ public:
         ACT_SEEK_REL_FWD = 11,
         ACT_FULLSCREEN = 12,
         ACT_SEEK_ABS_MS = 13,  // lParam = milliseconds
-        ACT_SET_VOL_PCT = 14   // lParam = 0..100
+        ACT_SET_VOL_PCT = 14,  // lParam = 0..100
+        ACT_JPLAY_PURIST = 15,
+        ACT_JPLAY_HIBERNATE = 16
     };
 
 private:

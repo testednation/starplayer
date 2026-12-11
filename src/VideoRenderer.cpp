@@ -1,6 +1,9 @@
 #include "VideoRenderer.h"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
 
 CVideoRenderer::CVideoRenderer()
     : m_hwnd(NULL), m_windowWidth(0), m_windowHeight(0),
@@ -17,7 +20,8 @@ CVideoRenderer::CVideoRenderer()
       m_hdrToneMapMode(HDR_TM_AUTO_ACES), m_hdrPeakNits(400.0f),
       m_hdrContentDetected(false), m_lastHdrTrc(0),
       m_lutMode(HDR_TM_OFF), m_lutNits(0.0f), m_lutTrc(-1),
-      m_motionInterpEnabled(false), m_interpPrevW(0), m_interpPrevH(0) {
+      m_motionInterpEnabled(false), m_interpPrevW(0), m_interpPrevH(0),
+      m_cubeLutSize(0), m_cubeLutEnabled(false), m_scopesVisible(false) {
     for (int i = 0; i < 256; ++i) m_hdrLut[i] = (uint8_t)i;
     ZeroMemory(&m_bmi, sizeof(m_bmi));
     m_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1454,6 +1458,7 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
         ApplyDeinterlacing(m_frameData.data(), srcW, srcH);
         UpdateStabilization(m_frameData.data(), srcW, srcH);
         ApplyColorAdjustments(m_frameData.data(), srcW, srcH);
+        ApplyCubeLut(m_frameData.data(), srcW, srcH);
         ApplyPixelShader(m_frameData.data(), srcW, srcH);
         ApplyMotionInterpolation(m_frameData.data(), srcW, srcH);
     }
@@ -1625,6 +1630,10 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
     if (savedDC) {
         RestoreDC(hdc, savedDC);
     }
+
+    if (m_scopesVisible.load()) {
+        DrawVideoScopes(hdc, destWidth, destHeight);
+    }
 }
 
 void CVideoRenderer::Clear(COLORREF bgColor) {
@@ -1684,4 +1693,195 @@ bool CVideoRenderer::GetCurrentFrameCopy(std::vector<uint8_t>& outBgra, int& out
     outH = m_videoHeight;
     outBgra = m_frameData;
     return true;
+}
+
+// ---------------- v2.4.0: Adobe .cube 3D LUT & Broadcast Video Scopes ----------------
+
+bool CVideoRenderer::LoadCubeLut(const std::wstring& cubePath) {
+    std::ifstream f{ std::filesystem::path(cubePath) };
+    if (!f.is_open()) return false;
+
+    int lutSize = 0;
+    std::vector<float> vals;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("LUT_3D_SIZE", 0) == 0) {
+            std::istringstream iss(line.substr(11));
+            iss >> lutSize;
+            if (lutSize >= 2 && lutSize <= 65) {
+                vals.reserve((size_t)lutSize * lutSize * lutSize * 3);
+            }
+            continue;
+        }
+        if (line.rfind("TITLE", 0) == 0 || line.rfind("DOMAIN_", 0) == 0 || line.rfind("LUT_1D", 0) == 0)
+            continue;
+        float r = 0, g = 0, b = 0;
+        std::istringstream iss(line);
+        if (iss >> r >> g >> b) {
+            vals.push_back((std::max)(0.0f, (std::min)(1.0f, r)));
+            vals.push_back((std::max)(0.0f, (std::min)(1.0f, g)));
+            vals.push_back((std::max)(0.0f, (std::min)(1.0f, b)));
+        }
+    }
+
+    if (lutSize < 2 || lutSize > 65) return false;
+    size_t expected = (size_t)lutSize * lutSize * lutSize * 3;
+    if (vals.size() < expected) return false;
+    vals.resize(expected);
+
+    {
+        std::lock_guard<std::mutex> lk(m_lutLock);
+        m_cubeLutSize = lutSize;
+        m_cubeLutData = std::move(vals);
+        m_cubeLutName = std::filesystem::path(cubePath).filename().wstring();
+    }
+    m_cubeLutEnabled = true;
+    return true;
+}
+
+void CVideoRenderer::ClearCubeLut() {
+    m_cubeLutEnabled = false;
+    std::lock_guard<std::mutex> lk(m_lutLock);
+    m_cubeLutSize = 0;
+    m_cubeLutData.clear();
+    m_cubeLutName.clear();
+}
+
+std::wstring CVideoRenderer::GetCubeLutName() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_lutLock));
+    return m_cubeLutName;
+}
+
+void CVideoRenderer::ApplyCubeLut(uint8_t* pData, int width, int height) {
+    if (!m_cubeLutEnabled.load() || !pData || width <= 0 || height <= 0) return;
+    std::lock_guard<std::mutex> lk(m_lutLock);
+    int N = m_cubeLutSize;
+    if (N < 2 || m_cubeLutData.size() < (size_t)N * N * N * 3) return;
+
+    const float* lut = m_cubeLutData.data();
+    const float scale = (float)(N - 1) / 255.0f;
+    const int N2 = N * N;
+    const size_t totalPx = (size_t)width * (size_t)height;
+
+    auto sampleAt = [&](int ri, int gi, int bi, float& oR, float& oG, float& oB) {
+        size_t idx = ((size_t)bi * N2 + (size_t)gi * N + (size_t)ri) * 3;
+        oR = lut[idx + 0]; oG = lut[idx + 1]; oB = lut[idx + 2];
+    };
+
+    for (size_t i = 0; i < totalPx; ++i) {
+        uint8_t* px = pData + i * 4;
+        float bf = px[0] * scale;
+        float gf = px[1] * scale;
+        float rf = px[2] * scale;
+
+        int r0 = (int)rf, g0 = (int)gf, b0 = (int)bf;
+        int r1 = (std::min)(N - 1, r0 + 1);
+        int g1 = (std::min)(N - 1, g0 + 1);
+        int b1 = (std::min)(N - 1, b0 + 1);
+        float dr = rf - r0, dg = gf - g0, db = bf - b0;
+
+        float c000R, c000G, c000B, c100R, c100G, c100B;
+        float c010R, c010G, c010B, c110R, c110G, c110B;
+        float c001R, c001G, c001B, c101R, c101G, c101B;
+        float c011R, c011G, c011B, c111R, c111G, c111B;
+        sampleAt(r0, g0, b0, c000R, c000G, c000B);
+        sampleAt(r1, g0, b0, c100R, c100G, c100B);
+        sampleAt(r0, g1, b0, c010R, c010G, c010B);
+        sampleAt(r1, g1, b0, c110R, c110G, c110B);
+        sampleAt(r0, g0, b1, c001R, c001G, c001B);
+        sampleAt(r1, g0, b1, c101R, c101G, c101B);
+        sampleAt(r0, g1, b1, c011R, c011G, c011B);
+        sampleAt(r1, g1, b1, c111R, c111G, c111B);
+
+        auto trilerp = [&](float c000, float c100, float c010, float c110,
+                           float c001, float c101, float c011, float c111) {
+            float c00 = c000 + (c100 - c000) * dr;
+            float c10 = c010 + (c110 - c010) * dr;
+            float c01 = c001 + (c101 - c001) * dr;
+            float c11 = c011 + (c111 - c011) * dr;
+            float c0 = c00 + (c10 - c00) * dg;
+            float c1 = c01 + (c11 - c01) * dg;
+            return c0 + (c1 - c0) * db;
+        };
+
+        float outR = trilerp(c000R, c100R, c010R, c110R, c001R, c101R, c011R, c111R);
+        float outG = trilerp(c000G, c100G, c010G, c110G, c001G, c101G, c011G, c111G);
+        float outB = trilerp(c000B, c100B, c010B, c110B, c001B, c101B, c011B, c111B);
+
+        px[2] = (uint8_t)(std::max)(0, (std::min)(255, (int)(outR * 255.0f + 0.5f)));
+        px[1] = (uint8_t)(std::max)(0, (std::min)(255, (int)(outG * 255.0f + 0.5f)));
+        px[0] = (uint8_t)(std::max)(0, (std::min)(255, (int)(outB * 255.0f + 0.5f)));
+    }
+}
+
+void CVideoRenderer::DrawVideoScopes(HDC hdc, int destWidth, int destHeight) {
+    if (m_frameData.empty() || m_videoWidth <= 0 || m_videoHeight <= 0) return;
+    if (destWidth < 340 || destHeight < 200) return;
+
+    const int sw = 288;
+    const int sh = 112;
+    const int ox = destWidth - sw - 14;
+    const int oy = 14;
+
+    RECT rcBox = { ox, oy, ox + sw, oy + sh };
+    HBRUSH hBg = CreateSolidBrush(RGB(10, 12, 16));
+    FillRect(hdc, &rcBox, hBg);
+    DeleteObject(hBg);
+
+    HPEN hGrid = CreatePen(PS_SOLID, 1, RGB(34, 42, 54));
+    HGDIOBJ oldP = SelectObject(hdc, hGrid);
+    HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, ox, oy, ox + sw, oy + sh);
+    for (int g = 1; g <= 3; ++g) {
+        int gy = oy + 16 + ((sh - 20) * g) / 4;
+        MoveToEx(hdc, ox + 2, gy, nullptr);
+        LineTo(hdc, ox + sw - 2, gy);
+    }
+    // Split divider: left half = Luma Waveform, right half = RGB Parade
+    int midX = ox + sw / 2;
+    MoveToEx(hdc, midX, oy + 16, nullptr);
+    LineTo(hdc, midX, oy + sh - 2);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(hGrid);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HFONT hF = CreateFontW(-10, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HGDIOBJ oldF = SelectObject(hdc, hF);
+    SetTextColor(hdc, RGB(155, 195, 235));
+    RECT rLbl1 = { ox + 6, oy + 2, midX - 2, oy + 15 };
+    RECT rLbl2 = { midX + 6, oy + 2, ox + sw - 4, oy + 15 };
+    DrawTextW(hdc, L"LUMA WAVEFORM", -1, &rLbl1, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(hdc, L"RGB PARADE", -1, &rLbl2, DT_LEFT | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+    DeleteObject(hF);
+
+    const int plotTop = oy + 17;
+    const int plotH = sh - 21;
+    const int halfW = (sw / 2) - 4;
+    const int thirdW = (halfW - 4) / 3;
+    const int stepY = (std::max)(1, m_videoHeight / 48);
+
+    // Sample video pixels into Luma Waveform & RGB Parade
+    for (int col = 0; col < halfW; col += 2) {
+        int sx = (col * m_videoWidth) / halfW;
+        for (int y = 0; y < m_videoHeight; y += stepY) {
+            const uint8_t* px = m_frameData.data() + ((size_t)y * m_videoWidth + sx) * 4;
+            int b = px[0], g = px[1], r = px[2];
+            int luma = (77 * r + 150 * g + 29 * b) >> 8;
+            int ly = plotTop + plotH - 1 - (luma * (plotH - 1)) / 255;
+            SetPixelV(hdc, ox + 2 + col, ly, RGB(95, 225, 175));
+
+            int pc = (col * thirdW) / halfW;
+            int ry = plotTop + plotH - 1 - (r * (plotH - 1)) / 255;
+            int gy = plotTop + plotH - 1 - (g * (plotH - 1)) / 255;
+            int by = plotTop + plotH - 1 - (b * (plotH - 1)) / 255;
+            SetPixelV(hdc, midX + 2 + pc, ry, RGB(235, 70, 70));
+            SetPixelV(hdc, midX + 3 + thirdW + pc, gy, RGB(70, 225, 95));
+            SetPixelV(hdc, midX + 4 + thirdW * 2 + pc, by, RGB(75, 145, 245));
+        }
+    }
 }

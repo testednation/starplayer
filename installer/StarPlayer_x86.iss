@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.3.0 (Build 20261206)
+;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.4.0 (Build 20261211)
 ; ============================================================================
 ;  Runs on both 32-bit (x86) and 64-bit Windows.
 ;  Bundles the 32-bit LAV FFmpeg runtime so no download prompt appears on
@@ -10,10 +10,10 @@
 
 #define MyAppName "StarPlayer (32-bit)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "2.3.0"
-#define MyAppBuild "20261206"
+#define MyAppVersion "2.4.0"
+#define MyAppBuild "20261211"
 #define MyAppPublisher "StarPlayer Project"
-#define MyAppURL "https://gitflic.ru/project/starware/starplayer"
+#define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"
 
 [Setup]
@@ -51,9 +51,9 @@ Name: "ffmpegpath"; Description: "Expose StarPlayer FFmpeg shared libraries to S
 
 [Files]
 ; --- 32-bit x86 Application ---
-Source: "..\build32\Release\StarPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
-Source: "..\build32\Release\StarPlayerShellExt.dll"; DestDir: "{app}"; DestName: "StarPlayerShellExt.dll"; Flags: regserver 32bit restartreplace uninsrestartdelete ignoreversion uninsremovereadonly
-Source: "..\build32\Release\StarPlayerSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build32_ninja\StarPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
+Source: "..\build32_ninja\StarPlayerShellExt.dll"; DestDir: "{app}"; DestName: "StarPlayerShellExt.dll"; Flags: regserver 32bit restartreplace uninsrestartdelete ignoreversion uninsremovereadonly
+Source: "..\build32_ninja\StarPlayerSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\src\starplayer.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; --- Bundled 32-bit FFmpeg runtime (LAVFilters x86 shared DLLs) ---
 Source: "..\deps\ffmpeg_x86\bin\avcodec-lav-63.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -114,6 +114,8 @@ Root: HKLM; Subkey: "SOFTWARE\Classes\.rpm\OpenWithProgids"; ValueType: none; Va
 Root: HKLM; Subkey: "SOFTWARE\Classes\.mp3\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.wav\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.flac\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dsf\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dff\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.m4a\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.aac\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Classes\.ogg\OpenWithProgids"; ValueType: none; ValueName: "StarPlayer.MediaFile"; Flags: uninsdeletevalue

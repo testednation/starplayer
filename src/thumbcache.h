@@ -28,5 +28,8 @@ public:
         WTS_ALPHATYPE *pdwAlpha) = 0;
 };
 
+#ifdef __MINGW32__
+__CRT_UUID_DECL(IThumbnailProvider, 0xe357fccd, 0xa995, 0x4576, 0xb0, 0x1f, 0x23, 0x46, 0x30, 0x15, 0x4e, 0x96)
+#endif
 #endif // __IThumbnailProvider_INTERFACE_DEFINED__
 #endif // _THUMBCACHE_H_

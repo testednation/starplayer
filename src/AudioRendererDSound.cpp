@@ -23,7 +23,7 @@ CAudioRendererDSound::~CAudioRendererDSound() {
     Cleanup();
 }
 
-bool CAudioRendererDSound::Initialize() {
+bool CAudioRendererDSound::Initialize(int, int) {
     std::lock_guard<std::mutex> lock(m_audioLock);
     if (m_isInitialized) return true;
 

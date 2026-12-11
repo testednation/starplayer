@@ -54,6 +54,11 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_preventSleep(true), m_awakeActive(false),
       m_compareMode(false), m_compareEngine(nullptr),
       m_appbarDocked(false), m_taskbarDocked(false), m_appbarEdge(ABE_BOTTOM),
+      m_jplayHibernateActive(false), m_hwndHibernateCurtain(nullptr),
+      m_preHibernatePriority(NORMAL_PRIORITY_CLASS),
+      m_preHibernateMainVisible(true), m_preHibernateTaskbarBarVisible(false),
+      m_globalHotkeysEnabled(false), m_autoSkipIntroCredits(false),
+      m_smartDeviceAutoSwitch(false), m_lastDevCheckTick(0),
       m_isDraggingCanvas(false),
       m_isBossHidden(false), m_bossPrePaused(false), m_bossPreVolume(1.0f) {
     ZeroMemory(&m_dragLastMouse, sizeof(m_dragLastMouse));
@@ -143,6 +148,19 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
     ShowWindow(m_hwnd, nCmdShow);
     UpdateWindow(m_hwnd);
     m_taskbar.Init(m_hwnd);
+
+    // Load persisted JPLAY Audiophile Engine settings
+    {
+        JplayConfig jCfg = CJplaySettingsDialog::LoadFromRegistry();
+        m_playerEngine.SetJplayConfig(jCfg, false);
+    }
+
+    // Initialize true In-Taskbar Player Bar (@MAX Tray Player style)
+    InitTaskbarPlayerBar();
+    if (m_taskbarPlayerBar.IsStartInTaskbar()) {
+        m_taskbarPlayerBar.SetVisible(true);
+    }
+
     SetTimer(m_hwnd, APP_TIMER_UI, 40, nullptr);
     return true;
 }
@@ -772,7 +790,7 @@ void CStarPlayerApp::BuildPlaylistFromFolder(const std::wstring& filePath) {
         std::vector<std::wstring> validExts = {
             L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".wmv", L".ts",
             L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
-            L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
+            L".mp3", L".wav", L".flac", L".dsf", L".dff", L".m4a", L".aac", L".ogg", L".oga", L".opus",
             L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr", L".shn",
             L".mka", L".ac3", L".dts", L".m3u", L".m3u8", L".pls", L".xspf",
             L".mxf", L".qt", L".prores", L".braw", L".r3d", L".ari", L".crm", L".gxf", L".lxf",
@@ -961,6 +979,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'W':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + W: Broadcast Video Scopes
+            PostMessageW(m_hwnd, WM_COMMAND, 7352, 0);
+            return true;
+        }
         m_playerEngine.AdjustBrightness(+5);
         { wchar_t b[32]; swprintf_s(b, L"Brightness: %d", m_playerEngine.GetBrightness()); m_uiOverlay.ShowOSD(b); }
         InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -998,8 +1020,8 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'T':
-        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+T: Taskbar Player (TrayPlayer)
-            ToggleTaskbarDock();
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+T: In-Taskbar Player Bar (TrayPlayer)
+            ToggleTaskbarPlayerBar(false);
             return true;
         }
         if (isCtrlDown && isShiftDown) { // Ctrl+Shift+T: Sleep Timer
@@ -1029,6 +1051,11 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'H':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+H: JPLAY Hibernate Mode
+            if (m_jplayHibernateActive) ExitJplayHibernateMode();
+            else EnterJplayHibernateMode();
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + H: High-Visibility Large UI
             PostMessageW(m_hwnd, WM_COMMAND, 7232, 0);
             return true;
@@ -1263,7 +1290,7 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             ofn.hwndOwner = m_hwnd;
             ofn.lpstrFile = szFile;
             ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media, MXF & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Studio Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media, MXF, DSD & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.dsf;*.dff;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio, Lossless & DSD Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.dsf;*.dff;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
                 OpenFile(szFile);
@@ -1278,6 +1305,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'K':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + K: Karaoke / Vocal Remover
+            PostMessageW(m_hwnd, WM_COMMAND, 7347, 0);
+            return true;
+        }
         if (isCtrlDown) {
             ToggleQuickControlBox(); // QuickTime Pro A/V Controls (Ctrl+K)
             return true;
@@ -1610,6 +1641,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'J':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+J: JPLAY Audiophile Panel
+            ShowJplaySettingsDialog();
+            return true;
+        }
         if (isCtrlDown) {
             ShowMediaInfo(); // QuickTime Pro Movie Properties (Ctrl+J)
             return true;
@@ -1620,6 +1655,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'L':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + L: Smart Media Library
+            ShowSmartLibraryDialog();
+            return true;
+        }
         if (isCtrlDown) {
             if (isShiftDown) {
                 m_playerEngine.TogglePalindromeLoop();
@@ -1826,6 +1865,12 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case CRemoteControlServer::ACT_SET_VOL_PCT:
             m_playerEngine.SetVolume((float)lParam / 100.0f);
             break;
+        case CRemoteControlServer::ACT_JPLAY_PURIST:
+            PostMessageW(m_hwnd, WM_COMMAND, 7318, 0);
+            break;
+        case CRemoteControlServer::ACT_JPLAY_HIBERNATE:
+            PostMessageW(m_hwnd, WM_COMMAND, 7319, 0);
+            break;
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return 0;
@@ -1875,7 +1920,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             AppendMenuW(hMenu, MF_STRING, 8002, L"Next Track");
             AppendMenuW(hMenu, MF_STRING, 8003, L"Previous Track");
             AppendMenuW(hMenu, m_playerEngine.IsMuted() ? (MF_STRING | MF_CHECKED) : MF_STRING, 8004, L"Mute");
-            AppendMenuW(hMenu, m_taskbarDocked ? (MF_STRING | MF_CHECKED) : MF_STRING, 8015, L"Include in Taskbar (TrayPlayer)");
+            AppendMenuW(hMenu, m_taskbarPlayerBar.IsVisible() ? (MF_STRING | MF_CHECKED) : MF_STRING, 8015, L"Show Player in Taskbar (TrayPlayer)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, MF_STRING, 8007, L"Audio Ripper (Rip to MP3)...");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
@@ -1978,7 +2023,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             wchar_t szFile[MAX_PATH] = {};
             OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
             ofn.hwndOwner = m_hwnd; ofn.lpstrFile = szFile; ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"All Supported Media, MXF & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio & Studio Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"All Supported Media, MXF, DSD & Images\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.qt;*.mxf;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.m4v;*.mpg;*.mpeg;*.rm;*.rmvb;*.ra;*.ram;*.rv;*.rpm;*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.dsf;*.dff;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.m3u;*.m3u8;*.pls;*.xspf;*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0Cinema, Camera & MXF Files\0*.mxf;*.mov;*.qt;*.m4v;*.prores;*.braw;*.r3d;*.ari;*.crm;*.gxf;*.lxf;*.dv;*.mts;*.m2ts;*.dng;*.aiff;*.aif;*.caf;*.bwf\0Video Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.3g2;*.f4v;*.rm;*.rmvb;*.rv\0Audio, Lossless & DSD Files\0*.mp3;*.wav;*.aif;*.aiff;*.caf;*.bwf;*.flac;*.dsf;*.dff;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.ape;*.wv;*.mpc;*.mpp;*.tta;*.ofr;*.shn;*.wvc;*.mka;*.ac3;*.dts;*.dtshd;*.eac3;*.ra;*.ram\0Images & Camera RAW\0*.webp;*.avif;*.heic;*.heif;*.jxl;*.gif;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd;*.exr;*.qoi;*.dds;*.dng;*.cr2;*.cr3;*.nef;*.arw\0All Files (*.*)\0*.*\0";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) OpenFile(szFile);
             return 0;
@@ -2116,7 +2161,170 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7201: m_uiOverlay.SetSubtitleOutline(3); SaveSubtitleStyle(); m_uiOverlay.ShowOSD(L"Subtitle Outline: Thick"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7202: ShowEqEditor(); return 0;
         case 7223: ToggleAppbarDock(); return 0;
-        case 7226: ToggleTaskbarDock(); return 0;
+        case 7226: ToggleTaskbarPlayerBar(false); return 0;
+        case 7285: ToggleTaskbarPlayerBar(true); return 0;
+        case 7286:
+            m_taskbarPlayerBar.SetCompactMode(!m_taskbarPlayerBar.IsCompactMode());
+            m_uiOverlay.ShowOSD(m_taskbarPlayerBar.IsCompactMode()
+                ? L"Taskbar Bar: Compact Mode (Icons Only)"
+                : L"Taskbar Bar: Normal Mode (Full Controls)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7287:
+            m_taskbarPlayerBar.SetShowPlayInfo(!m_taskbarPlayerBar.IsShowPlayInfo());
+            m_uiOverlay.ShowOSD(m_taskbarPlayerBar.IsShowPlayInfo()
+                ? L"Taskbar Floating Play Info: ON"
+                : L"Taskbar Floating Play Info: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7288:
+            m_taskbarPlayerBar.SetStartInTaskbar(!m_taskbarPlayerBar.IsStartInTaskbar());
+            m_uiOverlay.ShowOSD(m_taskbarPlayerBar.IsStartInTaskbar()
+                ? L"Start in Taskbar on Launch: ON"
+                : L"Start in Taskbar on Launch: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7289:
+            m_taskbarPlayerBar.ResetHorizontalOffset();
+            m_uiOverlay.ShowOSD(L"Taskbar Bar Position Reset (Beside Clock)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7290: ToggleTaskbarDock(); return 0; // Legacy bottom edge AppBar option
+        // JPLAY Audiophile Engine Commands (7300..7319)
+        case 7300: ShowJplaySettingsDialog(); return 0;
+        case 7301: case 7302: case 7303: case 7304: case 7305: {
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.engine = (JplayEngineMode)(cmdId - 7301);
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7306: {
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.exclusiveMode = !cfg.exclusiveMode;
+            if (cfg.exclusiveMode && cfg.engine == JPLAY_ENGINE_STANDARD) cfg.engine = JPLAY_ENGINE_CLASSIC;
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7307: {
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.bitPerfect = !cfg.bitPerfect;
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7308: {
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.memoryPlayback = !cfg.memoryPlayback;
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7309: {
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.polarityInvert = !cfg.polarityInvert;
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7310: case 7311: case 7312: case 7313: case 7314: case 7315: case 7316: case 7317: {
+            static const int kDacHz[] = { 10, 40, 100, 200, 350, 500, 700, 1000 };
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.dacLinkHz = kDacHz[cmdId - 7310];
+            if (cfg.dacLinkHz > 10 && cfg.engine == JPLAY_ENGINE_STANDARD) cfg.engine = JPLAY_ENGINE_CLASSIC;
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7318: {
+            JplayConfig pro;
+            pro.engine = JPLAY_ENGINE_ULTRASTREAM;
+            pro.exclusiveMode = true;
+            pro.dacLinkHz = 700;
+            pro.bitPerfect = true;
+            pro.memoryPlayback = true;
+            pro.memoryCapMb = 1024;
+            pro.polarityInvert = false;
+            pro.pinCpuAffinity = true;
+            pro.lockMemoryPages = true;
+            pro.ultraTimerRes = true;
+            ApplyJplayConfig(pro, true);
+            return 0;
+        }
+        case 7319:
+            if (m_jplayHibernateActive) ExitJplayHibernateMode();
+            else EnterJplayHibernateMode();
+            return 0;
+        // v2.4.0 Smart Library, Intro Skipper, Smart DAC Auto-Switch, Upsampling, ReplayGain, AutoEQ, Karaoke, Convolver, 3D LUT, Video Scopes, Global Hotkeys
+        case 7330: ShowSmartLibraryDialog(); return 0;
+        case 7331:
+            m_autoSkipIntroCredits = !m_autoSkipIntroCredits;
+            m_uiOverlay.ShowOSD(m_autoSkipIntroCredits ? L"Auto-Skip Intro & Credits Chapters: ON" : L"Auto-Skip Intro & Credits: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7332:
+            m_smartDeviceAutoSwitch = !m_smartDeviceAutoSwitch;
+            m_lastActiveAudioDev.clear();
+            if (m_smartDeviceAutoSwitch) CheckSmartAudioDeviceProfile();
+            m_uiOverlay.ShowOSD(m_smartDeviceAutoSwitch ? L"Smart Audio-Device Auto-Switch: ON" : L"Smart Audio-Device Auto-Switch: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7333: case 7334: case 7335: {
+            static const int kUp[] = { 1, 2, 4 };
+            JplayConfig cfg = m_playerEngine.GetJplayConfig();
+            cfg.upsampleFactor = kUp[cmdId - 7333];
+            ApplyJplayConfig(cfg, true);
+            return 0;
+        }
+        case 7336: case 7337: case 7338: {
+            ReplayGainMode rm = (ReplayGainMode)(cmdId - 7336);
+            m_playerEngine.SetReplayGainMode(rm);
+            m_uiOverlay.ShowOSD(rm == RG_ALBUM ? L"ReplayGain: Album Mode" : (rm == RG_TRACK ? L"ReplayGain: Track Mode" : L"ReplayGain: OFF"));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7340: case 7341: case 7342: case 7343: case 7344: case 7345: case 7346: {
+            AutoEqPreset p = (AutoEqPreset)(cmdId - 7340);
+            m_playerEngine.SetAutoEqPreset(p);
+            m_uiOverlay.ShowOSD(std::wstring(L"Headphone AutoEQ: ") + CAudioRenderer::GetAutoEqPresetName(p));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7347:
+            m_playerEngine.ToggleVocalRemover();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsVocalRemoverEnabled() ? L"Karaoke / Vocal Remover: ON" : L"Karaoke / Vocal Remover: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7348: LoadConvolverIrDialog(); return 0;
+        case 7349:
+            m_playerEngine.ClearConvolverIr();
+            m_uiOverlay.ShowOSD(L"FIR Convolver IR Cleared");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7350: LoadCubeLutDialog(); return 0;
+        case 7351:
+            m_playerEngine.GetVideoRenderer()->ClearCubeLut();
+            m_uiOverlay.ShowOSD(L"3D LUT (.cube) Cleared");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7352:
+            m_playerEngine.GetVideoRenderer()->ToggleVideoScopes();
+            m_uiOverlay.ShowOSD(m_playerEngine.GetVideoRenderer()->IsVideoScopesVisible()
+                ? L"Broadcast Video Scopes (Waveform & RGB Parade): ON" : L"Broadcast Video Scopes: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7353:
+            m_taskbarPlayerBar.SetShowMiniSpectrum(!m_taskbarPlayerBar.IsShowMiniSpectrum());
+            m_uiOverlay.ShowOSD(m_taskbarPlayerBar.IsShowMiniSpectrum()
+                ? L"Taskbar Mini-Spectrum LED Meter: ON" : L"Taskbar Mini-Spectrum LED Meter: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7354:
+            SetGlobalHotkeys(!m_globalHotkeysEnabled);
+            m_uiOverlay.ShowOSD(m_globalHotkeysEnabled
+                ? L"System-Wide Global Hotkeys: ON (Ctrl+Alt+Space/Arrows)" : L"System-Wide Global Hotkeys: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7360:
+            m_playerEngine.SetOutputDeviceId(L"");
+            m_uiOverlay.ShowOSD(L"Audio Output: System Default Device");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
         case 7224: ShowAudioCDDialog(); return 0;
         case 7225: CheckForUpdates(true); return 0;
         case 7230: {
@@ -2427,13 +2635,23 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 8010: RestoreFromTray(); return 0;
         case 8011: PostMessageW(m_hwnd, WM_CLOSE, 0, 0); return 0;
         case 8015:
-            if (m_inTray) RestoreFromTray();
-            ToggleTaskbarDock();
+            ToggleTaskbarPlayerBar(false);
             return 0;
 
         case 6601: RegisterFileAssociations(); MessageBoxW(m_hwnd, L"File associations registered successfully in Windows!", L"StarPlayer", MB_OK | MB_ICONINFORMATION); return 0;
         case 6602: UnregisterFileAssociations(); MessageBoxW(m_hwnd, L"File associations removed.", L"StarPlayer", MB_OK | MB_ICONINFORMATION); return 0;
         case 6999: PostMessageW(m_hwnd, WM_CLOSE, 0, 0); return 0;
+        }
+
+        // Check audio output device selection range (7361..7376)
+        if (cmdId >= 7361 && cmdId <= 7376) {
+            size_t di = (size_t)(cmdId - 7361);
+            if (di < m_cachedAudioDevs.size()) {
+                m_playerEngine.SetOutputDeviceId(m_cachedAudioDevs[di].id);
+                m_uiOverlay.ShowOSD(L"Audio Output: " + m_cachedAudioDevs[di].name, 3000);
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return 0;
         }
 
         // Check recent files range (6100..6120)
@@ -2546,6 +2764,10 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
     }
     case WM_TIMER: {
         if (wParam == APP_TIMER_UI) {
+            if (m_jplayHibernateActive) {
+                UpdateKeepAwakeState();
+                return 0;
+            }
             m_uiOverlay.SetPlaybackState(
                 m_playerEngine.IsPlaying(),
                 m_playerEngine.IsMuted(),
@@ -2574,6 +2796,9 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             UpdateKeepAwakeState();
             m_taskbar.UpdatePlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsOpening(),
                                           m_playerEngine.GetPosition(), m_playerEngine.GetDuration());
+            if (m_taskbarPlayerBar.IsVisible()) {
+                SyncTaskbarPlayerBarState();
+            }
             if (m_remoteServer.IsRunning() || m_remoteServer.IsWatchPartyClientRunning()) {
                 RemotePlayerSnapshot snap;
                 snap.isPlaying = m_playerEngine.IsPlaying();
@@ -2582,7 +2807,31 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 snap.positionSec = m_playerEngine.GetPosition();
                 snap.durationSec = m_playerEngine.GetDuration();
                 snap.title = m_uiOverlay.GetMediaTitle();
+                snap.jplayStatus = BuildJplayShortBadge();
                 m_remoteServer.UpdateSnapshot(snap);
+            }
+            // Gapless track auto-advance + next-track RAM pre-fetch
+            {
+                bool shouldLoopSingle = (m_playlist.size() <= 1 || m_uiOverlay.GetRepeatMode() == CUIOverlay::REPEAT_ONE);
+                m_playerEngine.SetLoopAtEof(shouldLoopSingle);
+                if (!shouldLoopSingle && m_playerEngine.ConsumeEofSignaled()) {
+                    NextTrack();
+                } else if (m_playlist.size() > 1 && m_playerEngine.GetJplayConfig().memoryPlayback) {
+                    double dur = m_playerEngine.GetDuration();
+                    double pos = m_playerEngine.GetPosition();
+                    if (dur > 15.0 && pos > 1.0 && (dur - pos) < 12.0 && m_playlistIndex >= 0) {
+                        int nextIdx = (m_playlistIndex + 1) % (int)m_playlist.size();
+                        m_playerEngine.PrefetchNextFileToRam(m_playlist[nextIdx]);
+                    }
+                }
+            }
+            // Smart Audio-Device Auto-Switch (Headphone <-> USB DAC profile)
+            if (m_smartDeviceAutoSwitch) {
+                DWORD nowTick = GetTickCount();
+                if (nowTick - m_lastDevCheckTick >= 2500) {
+                    m_lastDevCheckTick = nowTick;
+                    CheckSmartAudioDeviceProfile();
+                }
             }
             if (m_slideshowIntervalSec > 0 && m_playerEngine.IsStillImage() && m_playlist.size() > 1) {
                 DWORD nowT = GetTickCount();
@@ -2592,7 +2841,16 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 }
             }
             MediaStats st = m_playerEngine.GetStats();
-            wchar_t hudBuf[512] = {};
+            JplayTelemetry jTel = m_playerEngine.GetJplayTelemetry();
+            wchar_t jplayLine[192] = {};
+            swprintf_s(jplayLine, L"%s | %s | %dHz/%dbit | DAC %dHz (%.1fms)%s%s",
+                CAudioRenderer::GetJplayEngineName(jTel.engine),
+                jTel.exclusiveActive ? L"WASAPI Excl" : (jTel.eventDrivenActive ? L"WASAPI Event" : L"WASAPI Shared"),
+                jTel.outputSampleRate, jTel.outputBitDepth,
+                jTel.dacLinkHz, jTel.actualBufferMs,
+                jTel.bitPerfectActive ? L" | Bit-Perfect" : L"",
+                jTel.memoryPlaybackActive ? L" | RAM" : L"");
+            wchar_t hudBuf[768] = {};
             swprintf_s(hudBuf,
 #if defined(_WIN64)
                 L"[" STARPLAYER_FULL_NAME_W L" x64]\n"
@@ -2605,6 +2863,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 L"Decoder     : %s\n"
                 L"Frame Rate  : %.2f fps\n"
                 L"Audio Codec : %s (%d Ch, %d Hz)\n"
+                L"JPLAY Audio : %s\n"
                 L"Audio DSP   : %s\n"
                 L"Sub Sync    : %+.2f sec (Size %dpt, Pos %+dpx)\n"
                 L"Bitrate     : %lld kbps\n"
@@ -2614,6 +2873,8 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 m_playerEngine.GetRotationDegrees(), m_playerEngine.IsFlippedHorizontal() ? L"Mirrored" : L"Normal",
                 st.decoder.c_str(), st.fps,
                 st.audioCodec.c_str(), st.channels, st.sampleRate,
+                jplayLine,
+                jTel.bitPerfectActive ? L"BYPASSED (JPLAY Bit-Perfect Direct)" :
                 (m_playerEngine.IsNormalizerEnabled() && m_playerEngine.IsNoiseReductionEnabled()) ? L"Normalizer + Noise Reducer" :
                 m_playerEngine.IsNormalizerEnabled() ? L"Normalizer (Night Mode)" :
                 m_playerEngine.IsNoiseReductionEnabled() ? L"Noise Reducer (Hiss/Hum)" :
@@ -2648,11 +2909,34 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     if (chIdx >= 0) {
                         auto chapters = m_playerEngine.GetChapters();
                         if (chIdx < (int)chapters.size()) {
-                            wchar_t cb[320];
                             const std::wstring& t = chapters[chIdx].title;
-                            if (t.empty()) swprintf_s(cb, L"Chapter %d", chIdx + 1);
-                            else swprintf_s(cb, L"Chapter %d: %s", chIdx + 1, t.c_str());
-                            m_uiOverlay.ShowOSD(cb, 2500);
+                            // Auto-Skip Intro / Opening / Credits chapters when enabled
+                            bool skippedChapter = false;
+                            if (m_autoSkipIntroCredits && !t.empty()) {
+                                std::wstring tl = t;
+                                std::transform(tl.begin(), tl.end(), tl.begin(), ::towlower);
+                                bool isIntro = (tl.find(L"intro") != std::wstring::npos ||
+                                                tl.find(L"opening") != std::wstring::npos ||
+                                                tl == L"op" || tl.find(L"recap") != std::wstring::npos);
+                                bool isCredits = (tl.find(L"credit") != std::wstring::npos ||
+                                                  tl.find(L"ending") != std::wstring::npos ||
+                                                  tl == L"ed" || tl.find(L"outro") != std::wstring::npos);
+                                if (isIntro && chIdx + 1 < (int)chapters.size()) {
+                                    m_playerEngine.SeekToChapter(chIdx + 1);
+                                    m_uiOverlay.ShowOSD(L"Auto-Skipped: " + t, 2800);
+                                    skippedChapter = true;
+                                } else if (isCredits && m_playlist.size() > 1) {
+                                    m_uiOverlay.ShowOSD(L"Auto-Skipped Credits \x2192 Next Track", 2800);
+                                    NextTrack();
+                                    skippedChapter = true;
+                                }
+                            }
+                            if (!skippedChapter) {
+                                wchar_t cb[320];
+                                if (t.empty()) swprintf_s(cb, L"Chapter %d", chIdx + 1);
+                                else swprintf_s(cb, L"Chapter %d: %s", chIdx + 1, t.c_str());
+                                m_uiOverlay.ShowOSD(cb, 2500);
+                            }
                         }
                     }
                 }
@@ -2907,7 +3191,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         } else if (act == CUIOverlay::ACTION_MINI_PLAYER_TOGGLE) {
-            if (m_appbarDocked || m_taskbarDocked) ToggleAppbarDock();
+            if (m_appbarDocked || m_taskbarDocked) ToggleAppbarDock(m_taskbarDocked);
             else ToggleMiniPlayer();
             return 0;
         }
@@ -3148,11 +3432,37 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         if (wParam == 9001) {
             ToggleBossKey();
             return 0;
+        } else if (wParam == 9010) {
+            m_playerEngine.TogglePlay();
+            if (m_taskbarPlayerBar.IsVisible()) { SyncTaskbarPlayerBarState(); m_taskbarPlayerBar.FlashPlayInfo(1800); }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        } else if (wParam == 9011) {
+            NextTrack();
+            return 0;
+        } else if (wParam == 9012) {
+            PrevTrack();
+            return 0;
+        } else if (wParam == 9013) {
+            m_playerEngine.VolumeChange(+0.05f);
+            if (m_taskbarPlayerBar.IsVisible()) { SyncTaskbarPlayerBarState(); m_taskbarPlayerBar.FlashPlayInfo(1800); }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        } else if (wParam == 9014) {
+            m_playerEngine.VolumeChange(-0.05f);
+            if (m_taskbarPlayerBar.IsVisible()) { SyncTaskbarPlayerBarState(); m_taskbarPlayerBar.FlashPlayInfo(1800); }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
         }
         break;
     case WM_ERASEBKGND:
         return 1;
     case WM_DESTROY:
+        SetGlobalHotkeys(false);
+        if (m_jplayHibernateActive) {
+            ExitJplayHibernateMode();
+        }
+        m_taskbarPlayerBar.Destroy();
         if (m_isBossHidden) {
             UnregisterHotKey(m_hwnd, 9001);
             m_isBossHidden = false;
@@ -4103,9 +4413,497 @@ void CStarPlayerApp::ToggleAppbarDock(bool toTaskbar) {
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         m_isMiniPlayer = false;
         m_uiOverlay.SetMiniPlayerMode(false);
-        m_uiOverlay.ShowOSD(L"Restored from Taskbar/AppBar");
+    m_uiOverlay.ShowOSD(L"Restored from Taskbar/AppBar");
     }
     InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+// ---------------- True In-Taskbar Player Bar (@MAX Tray Player) & JPLAY Suite ----------------
+
+void CStarPlayerApp::OpenMediaFileDialog() {
+    PostMessageW(m_hwnd, WM_COMMAND, 6001, 0);
+}
+
+std::wstring CStarPlayerApp::BuildJplayShortBadge() const {
+    JplayTelemetry t = m_playerEngine.GetJplayTelemetry();
+    if (t.engine == JPLAY_ENGINE_STANDARD && !t.exclusiveActive && !t.bitPerfectActive &&
+        !t.memoryPlaybackActive && !t.polarityInverted) {
+        return L"";
+    }
+    wchar_t buf[200];
+    swprintf_s(buf, L"JPLAY %s \x2022 %s \x2022 %dHz/%dbit%s%s%s",
+        CAudioRenderer::GetJplayEngineName(t.engine),
+        t.exclusiveActive ? L"Exclusive" : (t.eventDrivenActive ? L"Event" : L"Shared"),
+        t.outputSampleRate, t.outputBitDepth,
+        t.bitPerfectActive ? L" \x2022 Bit-Perfect" : L"",
+        t.memoryPlaybackActive ? L" \x2022 RAM" : L"",
+        t.polarityInverted ? L" \x2022 180\x00B0" : L"");
+    return buf;
+}
+
+void CStarPlayerApp::InitTaskbarPlayerBar() {
+    TaskbarBarCallbacks cb = {};
+    cb.user = this;
+    cb.onTogglePlay = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_playerEngine.TogglePlay();
+        app->SyncTaskbarPlayerBarState();
+        InvalidateRect(app->m_hwnd, nullptr, FALSE);
+    };
+    cb.onStop = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_playerEngine.Stop();
+        app->SyncTaskbarPlayerBarState();
+        InvalidateRect(app->m_hwnd, nullptr, FALSE);
+    };
+    cb.onPrev = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->PrevTrack();
+        app->SyncTaskbarPlayerBarState();
+    };
+    cb.onNext = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->NextTrack();
+        app->SyncTaskbarPlayerBarState();
+    };
+    cb.onToggleMute = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_playerEngine.ToggleMute();
+        app->SyncTaskbarPlayerBarState();
+        InvalidateRect(app->m_hwnd, nullptr, FALSE);
+    };
+    cb.onVolumeDelta = [](void* u, float delta) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_playerEngine.VolumeChange(delta);
+        app->SyncTaskbarPlayerBarState();
+        InvalidateRect(app->m_hwnd, nullptr, FALSE);
+    };
+    cb.onSeekRatio = [](void* u, double ratio) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_playerEngine.Seek(ratio);
+        app->SyncTaskbarPlayerBarState();
+        InvalidateRect(app->m_hwnd, nullptr, FALSE);
+    };
+    cb.onToggleMainWindow = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        if (app->m_inTray) {
+            app->RestoreFromTray();
+        } else if (IsWindowVisible(app->m_hwnd) && !IsIconic(app->m_hwnd)) {
+            ShowWindow(app->m_hwnd, SW_HIDE);
+        } else {
+            ShowWindow(app->m_hwnd, SW_SHOW);
+            if (IsIconic(app->m_hwnd)) ShowWindow(app->m_hwnd, SW_RESTORE);
+            SetForegroundWindow(app->m_hwnd);
+        }
+    };
+    cb.onOpenFile = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->OpenMediaFileDialog();
+    };
+    cb.onOpenLibrary = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->ShowSmartLibraryDialog();
+    };
+    cb.onSetRating = [](void* u, int stars) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        if (!app->m_currentFile.empty()) {
+            CSmartLibraryDialog::SetFileRating(app->m_currentFile, stars);
+            app->SyncTaskbarPlayerBarState();
+        }
+    };
+    cb.onToggleFavorite = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->ToggleFavoriteCurrentFile();
+        app->SyncTaskbarPlayerBarState();
+    };
+    cb.onPlayIndex = [](void* u, int idx) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->PlayIndex(idx);
+        app->SyncTaskbarPlayerBarState();
+    };
+    cb.onDropFile = [](void* u, const std::wstring& path) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->OpenFile(path, 0.0, app->m_playerEngine.GetVolume(), true);
+        app->SyncTaskbarPlayerBarState();
+    };
+    cb.onOpenJplay = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->ShowJplaySettingsDialog();
+    };
+    cb.onHideBar = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        app->m_taskbarPlayerBar.SetVisible(false);
+        if (!IsWindowVisible(app->m_hwnd)) {
+            ShowWindow(app->m_hwnd, SW_SHOW);
+            SetForegroundWindow(app->m_hwnd);
+        }
+    };
+    cb.onExitApp = [](void* u) {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        PostMessageW(app->m_hwnd, WM_CLOSE, 0, 0);
+    };
+    cb.getPlaylist = [](void* u) -> std::vector<std::wstring> {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        return app->m_playlist;
+    };
+    cb.isMainWindowVisible = [](void* u) -> bool {
+        auto* app = static_cast<CStarPlayerApp*>(u);
+        return IsWindowVisible(app->m_hwnd) && !IsIconic(app->m_hwnd);
+    };
+    m_taskbarPlayerBar.Create(m_hInst, m_hwnd, cb);
+}
+
+void CStarPlayerApp::ToggleTaskbarPlayerBar(bool hideMainWindow) {
+    bool nowVis = m_taskbarPlayerBar.IsVisible();
+    if (!nowVis || hideMainWindow) {
+        m_taskbarPlayerBar.SetVisible(true);
+        SyncTaskbarPlayerBarState();
+        if (hideMainWindow) {
+            ShowWindow(m_hwnd, SW_HIDE);
+            m_taskbarPlayerBar.FlashPlayInfo(3000);
+        } else {
+            m_uiOverlay.ShowOSD(L"Taskbar Player Bar ON (Drag left grip to reposition)", 3000);
+        }
+    } else {
+        m_taskbarPlayerBar.SetVisible(false);
+        if (!IsWindowVisible(m_hwnd)) {
+            ShowWindow(m_hwnd, SW_SHOW);
+            SetForegroundWindow(m_hwnd);
+        }
+        m_uiOverlay.ShowOSD(L"Taskbar Player Bar OFF");
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::SyncTaskbarPlayerBarState() {
+    TaskbarBarState st;
+    st.isPlaying = m_playerEngine.IsPlaying();
+    st.isMuted = m_playerEngine.IsMuted();
+    st.volume = m_playerEngine.GetVolume();
+    st.currentSec = m_playerEngine.GetPosition();
+    st.durationSec = m_playerEngine.GetDuration();
+    st.title = m_uiOverlay.GetMediaTitle();
+    if (st.title.empty() && !m_currentFile.empty()) {
+        st.title = std::filesystem::path(m_currentFile).filename().wstring();
+    }
+    st.audioBadge = BuildJplayShortBadge();
+    st.playlistIndex = m_playlistIndex;
+    st.playlistCount = (int)m_playlist.size();
+    float spec16[16] = {};
+    m_playerEngine.GetSpectrum(spec16, 16);
+    for (int i = 0; i < 8; ++i) st.spectrum8[i] = 0.5f * (spec16[i * 2] + spec16[i * 2 + 1]);
+    st.rating = CSmartLibraryDialog::GetFileRating(m_currentFile);
+    st.isFavorite = IsCurrentFileFavorite();
+    std::vector<uint8_t> coverBgra;
+    int cw = 0, ch = 0;
+    if (m_playerEngine.GetCoverArtBgra(coverBgra, cw, ch)) {
+        st.coverBgra = &coverBgra;
+        st.coverW = cw;
+        st.coverH = ch;
+    }
+    m_taskbarPlayerBar.UpdateState(st);
+}
+
+void CStarPlayerApp::SetGlobalHotkeys(bool enable) {
+    if (m_globalHotkeysEnabled == enable) return;
+    if (enable) {
+        RegisterHotKey(m_hwnd, 9010, MOD_CONTROL | MOD_ALT, VK_SPACE);
+        RegisterHotKey(m_hwnd, 9011, MOD_CONTROL | MOD_ALT, VK_RIGHT);
+        RegisterHotKey(m_hwnd, 9012, MOD_CONTROL | MOD_ALT, VK_LEFT);
+        RegisterHotKey(m_hwnd, 9013, MOD_CONTROL | MOD_ALT, VK_UP);
+        RegisterHotKey(m_hwnd, 9014, MOD_CONTROL | MOD_ALT, VK_DOWN);
+        m_globalHotkeysEnabled = true;
+    } else {
+        for (int id = 9010; id <= 9014; ++id) UnregisterHotKey(m_hwnd, id);
+        m_globalHotkeysEnabled = false;
+    }
+}
+
+void CStarPlayerApp::ShowSmartLibraryDialog() {
+    SmartLibraryAction act = CSmartLibraryDialog::Show(m_hwnd);
+    if (act.playSelected && !act.selectedPaths.empty()) {
+        OpenFile(act.selectedPaths[0], 0.0, m_playerEngine.GetVolume(), true);
+        if (act.selectedPaths.size() > 1) {
+            std::vector<std::wstring> rest(act.selectedPaths.begin() + 1, act.selectedPaths.end());
+            EnqueueFiles(rest);
+        }
+    } else if (act.enqueueSelected && !act.selectedPaths.empty()) {
+        EnqueueFiles(act.selectedPaths);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::LoadCubeLutDialog() {
+    wchar_t szFile[MAX_PATH] = {};
+    OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"Adobe 3D LUT (*.cube)\0*.cube\0All Files (*.*)\0*.*\0";
+    ofn.lpstrTitle = L"Load 3D LUT (.cube) Color Grade";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        if (m_playerEngine.GetVideoRenderer()->LoadCubeLut(szFile)) {
+            m_uiOverlay.ShowOSD(L"3D LUT Loaded: " + m_playerEngine.GetVideoRenderer()->GetCubeLutName(), 3000);
+        } else {
+            m_uiOverlay.ShowOSD(L"Failed to parse .cube 3D LUT file", 3000);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::LoadConvolverIrDialog() {
+    wchar_t szFile[MAX_PATH] = {};
+    OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"WAV Impulse Response (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
+    ofn.lpstrTitle = L"Load FIR Convolver Impulse Response (.wav)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        if (m_playerEngine.LoadConvolverIr(szFile)) {
+            m_uiOverlay.ShowOSD(L"Convolver IR Loaded: " + m_playerEngine.GetConvolverName(), 3000);
+        } else {
+            m_uiOverlay.ShowOSD(L"Failed to load WAV Impulse Response", 3000);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::CheckSmartAudioDeviceProfile() {
+    auto devs = CPlayerEngine::EnumerateOutputDevices();
+    std::wstring curName;
+    for (const auto& d : devs) {
+        if (d.isDefault) { curName = d.name; break; }
+    }
+    if (curName.empty() || curName == m_lastActiveAudioDev) return;
+    m_lastActiveAudioDev = curName;
+
+    std::wstring low = curName;
+    std::transform(low.begin(), low.end(), low.begin(), ::towlower);
+    bool isDac = (low.find(L"dac") != std::wstring::npos || low.find(L"s/pdif") != std::wstring::npos ||
+                  low.find(L"spdif") != std::wstring::npos || low.find(L"topping") != std::wstring::npos ||
+                  low.find(L"schiit") != std::wstring::npos || low.find(L"fiio") != std::wstring::npos ||
+                  low.find(L"ifi") != std::wstring::npos || low.find(L"chord") != std::wstring::npos);
+    bool isHeadphone = (low.find(L"headphone") != std::wstring::npos || low.find(L"headset") != std::wstring::npos ||
+                        low.find(L"earbud") != std::wstring::npos || low.find(L"airpods") != std::wstring::npos ||
+                        low.find(L"xm5") != std::wstring::npos || low.find(L"xm4") != std::wstring::npos);
+
+    if (isDac) {
+        JplayConfig cfg = m_playerEngine.GetJplayConfig();
+        cfg.engine = JPLAY_ENGINE_ULTRASTREAM;
+        cfg.exclusiveMode = true;
+        cfg.bitPerfect = true;
+        cfg.dacLinkHz = 700;
+        ApplyJplayConfig(cfg, false);
+        m_uiOverlay.ShowOSD(L"USB DAC Detected (" + curName + L") \x2192 JPLAY Purist Profile", 3500);
+    } else if (isHeadphone) {
+        JplayConfig cfg = m_playerEngine.GetJplayConfig();
+        cfg.bitPerfect = false;
+        ApplyJplayConfig(cfg, false);
+        m_playerEngine.SetDolby3DMode(DOLBY_3D_HEADPHONE);
+        if (m_playerEngine.GetAutoEqPreset() == AUTOEQ_OFF) {
+            m_playerEngine.SetAutoEqPreset(low.find(L"xm5") != std::wstring::npos ? AUTOEQ_XM5 : AUTOEQ_HARMAN_OVEREAR);
+        }
+        m_uiOverlay.ShowOSD(L"Headphones Detected (" + curName + L") \x2192 AutoEQ + Dolby Headphone", 3500);
+    }
+}
+
+void CStarPlayerApp::ShowJplaySettingsDialog() {
+    JplayConfig cur = m_playerEngine.GetJplayConfig();
+    JplayTelemetry tel = m_playerEngine.GetJplayTelemetry();
+    JplayDialogResult res = CJplaySettingsDialog::Show(m_hwnd, cur, tel);
+    if (res.applied) {
+        ApplyJplayConfig(res.config, true);
+        if (res.enterHibernate) {
+            EnterJplayHibernateMode();
+        }
+    }
+}
+
+void CStarPlayerApp::ApplyJplayConfig(const JplayConfig& cfg, bool showOsd) {
+    JplayConfig prev = m_playerEngine.GetJplayConfig();
+    CJplaySettingsDialog::SaveToRegistry(cfg);
+    m_playerEngine.SetJplayConfig(cfg, true);
+
+    if (showOsd) {
+        JplayTelemetry t = m_playerEngine.GetJplayTelemetry();
+        wchar_t osd[256];
+        if (cfg.exclusiveMode && !t.exclusiveActive && m_playerEngine.IsPlaying()) {
+            swprintf_s(osd, L"JPLAY %s | Exclusive unavailable (Shared fallback) | DAC %dHz",
+                CAudioRenderer::GetJplayEngineName(cfg.engine), cfg.dacLinkHz);
+        } else {
+            swprintf_s(osd, L"JPLAY %s | %s | DAC %dHz%s%s%s",
+                CAudioRenderer::GetJplayEngineName(cfg.engine),
+                t.exclusiveActive ? L"WASAPI Exclusive" : (cfg.exclusiveMode ? L"Exclusive (on play)" : L"WASAPI"),
+                cfg.dacLinkHz,
+                cfg.bitPerfect ? L" | Bit-Perfect" : L"",
+                cfg.memoryPlayback ? (prev.memoryPlayback ? L" | RAM" : L" | RAM (next open)") : L"",
+                cfg.polarityInvert ? L" | 180\x00B0" : L"");
+        }
+        m_uiOverlay.ShowOSD(osd, 3600);
+    }
+    if (m_taskbarPlayerBar.IsVisible()) {
+        SyncTaskbarPlayerBarState();
+        m_taskbarPlayerBar.FlashPlayInfo(3000);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK CStarPlayerApp::HibernateCurtainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    CStarPlayerApp* app = reinterpret_cast<CStarPlayerApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTW* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return TRUE;
+    }
+    if (!app) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+
+        SetBkMode(hdc, TRANSPARENT);
+        HFONT hTitle = CreateFontW(-22, 0, 0, 0, FW_LIGHT, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT hSub = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(hdc, hTitle);
+
+        int cy = (rc.bottom - rc.top) / 2;
+        RECT r1 = { 0, cy - 42, rc.right, cy - 8 };
+        SetTextColor(hdc, RGB(70, 145, 195));
+        DrawTextW(hdc, L"JPLAY HIBERNATE MODE  \x2014  ZERO-NOISE AUDIO TRANSPORT", -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, hSub);
+        std::wstring info = app->BuildJplayShortBadge();
+        if (info.empty()) info = L"Pure Audiophile Listening Active";
+        RECT r2 = { 0, cy - 2, rc.right, cy + 22 };
+        SetTextColor(hdc, RGB(95, 110, 125));
+        DrawTextW(hdc, info.c_str(), -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        RECT r3 = { 0, cy + 28, rc.right, cy + 52 };
+        SetTextColor(hdc, RGB(65, 72, 82));
+        DrawTextW(hdc, L"Display will sleep in 2 seconds. Press ESC, SPACE, or click anywhere to wake.", -1, &r3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, oldF);
+        DeleteObject(hTitle);
+        DeleteObject(hSub);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wParam == 77) {
+            KillTimer(hwnd, 77);
+            // Power down display safely while keeping audio transport running at peak priority
+            PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE || wParam == VK_SPACE || wParam == VK_RETURN) {
+            app->ExitJplayHibernateMode();
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        app->ExitJplayHibernateMode();
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(nullptr);
+        return TRUE;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CStarPlayerApp::EnterJplayHibernateMode() {
+    if (m_jplayHibernateActive) return;
+    m_jplayHibernateActive = true;
+
+    // Elevate process priority so Windows scheduler prioritizes audio transport over background noise
+    m_preHibernatePriority = GetPriorityClass(GetCurrentProcess());
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+    // Keep system awake (audio continues) while allowing display power-off
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+
+    // Pause UI visualizers & taskbar bar to eliminate GDI/GPU draw interrupts
+    m_preHibernateTaskbarBarVisible = m_taskbarPlayerBar.IsVisible();
+    if (m_preHibernateTaskbarBarVisible) m_taskbarPlayerBar.SetVisible(false);
+    m_preHibernateMainVisible = (IsWindowVisible(m_hwnd) != FALSE);
+
+    // Ensure audio playback is running
+    if (!m_playerEngine.IsPlaying() && !m_currentFile.empty()) {
+        m_playerEngine.Play();
+    }
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    if (!GetClassInfoExW(m_hInst, L"StarPlayerJplayHibernate", &wc)) {
+        wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = HibernateCurtainProc;
+        wc.hInstance = m_hInst;
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = L"StarPlayerJplayHibernate";
+        RegisterClassExW(&wc);
+    }
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    m_hwndHibernateCurtain = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"StarPlayerJplayHibernate",
+        L"StarPlayer JPLAY Hibernate",
+        WS_POPUP | WS_VISIBLE,
+        vx, vy, vw, vh,
+        nullptr, nullptr, m_hInst, this);
+
+    if (m_hwndHibernateCurtain) {
+        SetForegroundWindow(m_hwndHibernateCurtain);
+        SetFocus(m_hwndHibernateCurtain);
+        SetTimer(m_hwndHibernateCurtain, 77, 2200, nullptr);
+    }
+}
+
+void CStarPlayerApp::ExitJplayHibernateMode() {
+    if (!m_jplayHibernateActive) return;
+    m_jplayHibernateActive = false;
+
+    // Wake monitor immediately
+    PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
+
+    if (m_hwndHibernateCurtain && IsWindow(m_hwndHibernateCurtain)) {
+        KillTimer(m_hwndHibernateCurtain, 77);
+        DestroyWindow(m_hwndHibernateCurtain);
+    }
+    m_hwndHibernateCurtain = nullptr;
+
+    // Restore original process priority and UI state
+    if (m_preHibernatePriority != 0) {
+        SetPriorityClass(GetCurrentProcess(), m_preHibernatePriority);
+    }
+    UpdateKeepAwakeState();
+
+    if (m_preHibernateTaskbarBarVisible) {
+        m_taskbarPlayerBar.SetVisible(true);
+    }
+    if (m_preHibernateMainVisible && IsWindow(m_hwnd)) {
+        ShowWindow(m_hwnd, SW_SHOW);
+        SetForegroundWindow(m_hwnd);
+    }
+    if (IsWindow(m_hwnd)) {
+        m_uiOverlay.ShowOSD(L"Exited JPLAY Hibernate Mode", 2500);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void CStarPlayerApp::ShowAudioCDDialog() {
@@ -4488,6 +5286,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     // 1. File Submenu
     HMENU hOpenMenu = menu.CreateSubMenu();
     menu.AddItem(hOpenMenu, 6001, L"Open File...", L"Ctrl+O");
+    menu.AddItem(hOpenMenu, 7330, L"Smart Media Library (Search, Ratings && Favorites)...", L"Alt+L");
     menu.AddItem(hOpenMenu, 6006, L"Open URL / Stream...", L"Ctrl+U");
     menu.AddItem(hOpenMenu, 7140, L"Radio Browser (SHOUTcast / Icecast)...", L"Ctrl+Shift+U");
     menu.AddItem(hOpenMenu, 7224, L"Audio CD (List && Play Tracks)...");
@@ -4567,6 +5366,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hPlayMenu, 7230, L"Auto-Play Media on Open", L"", m_autoPlayOnOpen);
     menu.AddItem(hPlayMenu, 7231, L"Auto-Play in Explorer Preview Pane", L"", m_previewAutoPlay);
     menu.AddItem(hPlayMenu, 7279, L"Prevent System Sleep While Playing (Keep Awake)", L"", m_preventSleep);
+    menu.AddItem(hPlayMenu, 7331, L"Auto-Skip Intro && Credits Chapters", L"", m_autoSkipIntroCredits);
     menu.AddItem(hPlayMenu, 7272, m_masterFileBeforeProxy.empty()
                  ? L"Switch to Editing Proxy (_Proxy.mov)"
                  : L"Switch Back to Master Original Media");
@@ -4610,6 +5410,88 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddSubMenu(hAudioMenu, hDolbyMenu, L"Dolby 3D Spatial Sound", L"Alt+D");
 
     menu.AddItem(hAudioMenu, 6294, L"Audio Artifact Smoother (De-Click && Anti-Jitter)", L"Alt+U", m_playerEngine.IsAudioSmootherEnabled());
+
+    // JPLAY Audiophile Engine Submenu
+    {
+        JplayConfig jCfg = m_playerEngine.GetJplayConfig();
+        HMENU hJplayMenu = menu.CreateSubMenu();
+        menu.AddItem(hJplayMenu, 7300, L"JPLAY Audiophile Control Panel...", L"Ctrl+Alt+J");
+        menu.AddItem(hJplayMenu, 7318, L"Purist Audiophile Preset (ULTRAstream + Exclusive + RAM)");
+        menu.AddSeparator(hJplayMenu);
+
+        HMENU hJpEng = menu.CreateSubMenu();
+        menu.AddItem(hJpEng, 7301, L"Standard (Default Smooth Engine)", L"", jCfg.engine == JPLAY_ENGINE_STANDARD);
+        menu.AddItem(hJpEng, 7302, L"Classic (Event-Driven + MMCSS Pro Audio)", L"", jCfg.engine == JPLAY_ENGINE_CLASSIC);
+        menu.AddItem(hJpEng, 7303, L"River (Low-Latency + Core Affinity + Time-Critical)", L"", jCfg.engine == JPLAY_ENGINE_RIVER);
+        menu.AddItem(hJpEng, 7304, L"Xtream (20s VirtualLock RAM Pre-Buffer + 0.5ms Clock)", L"", jCfg.engine == JPLAY_ENGINE_XTREAM);
+        menu.AddItem(hJpEng, 7305, L"ULTRAstream (Lowest-Jitter DAC Link Direct Feed)", L"", jCfg.engine == JPLAY_ENGINE_ULTRASTREAM);
+        menu.AddSubMenu(hJplayMenu, hJpEng, L"Playback Engine");
+
+        HMENU hJpDac = menu.CreateSubMenu();
+        menu.AddItem(hJpDac, 7310, L"10 Hz  (100 ms - Standard)", L"", jCfg.dacLinkHz == 10);
+        menu.AddItem(hJpDac, 7311, L"40 Hz  (25 ms)", L"", jCfg.dacLinkHz == 40);
+        menu.AddItem(hJpDac, 7312, L"100 Hz (10 ms)", L"", jCfg.dacLinkHz == 100);
+        menu.AddItem(hJpDac, 7313, L"200 Hz (5.0 ms)", L"", jCfg.dacLinkHz == 200);
+        menu.AddItem(hJpDac, 7314, L"350 Hz (2.86 ms)", L"", jCfg.dacLinkHz == 350);
+        menu.AddItem(hJpDac, 7315, L"500 Hz (2.0 ms)", L"", jCfg.dacLinkHz == 500);
+        menu.AddItem(hJpDac, 7316, L"700 Hz (1.43 ms - Audiophile Sweet Spot)", L"", jCfg.dacLinkHz == 700);
+        menu.AddItem(hJpDac, 7317, L"1000 Hz (1.0 ms - Ultra)", L"", jCfg.dacLinkHz == 1000);
+        menu.AddSubMenu(hJplayMenu, hJpDac, L"DAC Link Frequency");
+
+        HMENU hJpUp = menu.CreateSubMenu();
+        menu.AddItem(hJpUp, 7333, L"Off (Native Sample Rate)", L"", jCfg.upsampleFactor <= 1);
+        menu.AddItem(hJpUp, 7334, L"2x Integer-Multiple High-Precision Upsampling", L"", jCfg.upsampleFactor == 2);
+        menu.AddItem(hJpUp, 7335, L"4x Integer-Multiple Ultra Upsampling (<=384kHz)", L"", jCfg.upsampleFactor == 4);
+        menu.AddSubMenu(hJplayMenu, hJpUp, L"Hi-Res Upsampling");
+
+        menu.AddSeparator(hJplayMenu);
+        menu.AddItem(hJplayMenu, 7306, L"WASAPI Exclusive Mode (Native Sample Rate)", L"", jCfg.exclusiveMode);
+        menu.AddItem(hJplayMenu, 7307, L"Bit-Perfect Pure Direct Path (Bypass All DSP)", L"", jCfg.bitPerfect);
+        menu.AddItem(hJplayMenu, 7308, L"Memory Playback (Full-Track RAM Cache, 0 Disk I/O)", L"", jCfg.memoryPlayback);
+        menu.AddItem(hJplayMenu, 7309, L"Invert Absolute Polarity (180\x00B0)", L"", jCfg.polarityInvert);
+        menu.AddSeparator(hJplayMenu);
+        menu.AddItem(hJplayMenu, 7319, m_jplayHibernateActive
+                     ? L"\x25CF Exit JPLAY Hibernate Mode"
+                     : L"Enter JPLAY Hibernate Mode (Zero-Noise Listening)", L"Ctrl+Alt+H", m_jplayHibernateActive);
+        menu.AddSubMenu(hAudioMenu, hJplayMenu, L"JPLAY Audiophile Engine");
+
+        // Audio Output Device Selector (USB DAC / Headphone Switcher)
+        m_cachedAudioDevs = CPlayerEngine::EnumerateOutputDevices();
+        if (!m_cachedAudioDevs.empty()) {
+            HMENU hDevMenu = menu.CreateSubMenu();
+            std::wstring curDevId = m_playerEngine.GetOutputDeviceId();
+            menu.AddItem(hDevMenu, 7360, L"System Default Audio Device", L"", curDevId.empty());
+            menu.AddSeparator(hDevMenu);
+            for (size_t di = 0; di < m_cachedAudioDevs.size() && di < 16; ++di) {
+                std::wstring lbl = m_cachedAudioDevs[di].name;
+                if (m_cachedAudioDevs[di].isDefault) lbl += L" [Default]";
+                menu.AddItem(hDevMenu, 7361 + (UINT)di, lbl, L"", (!curDevId.empty() && curDevId == m_cachedAudioDevs[di].id));
+            }
+            menu.AddSubMenu(hAudioMenu, hDevMenu, L"Output Device (DAC / Speakers)");
+        }
+        menu.AddItem(hAudioMenu, 7332, L"Smart Audio-Device Auto-Switch (Headphone \x2194 USB DAC)", L"", m_smartDeviceAutoSwitch);
+
+        // ReplayGain & Headphone AutoEQ & Karaoke & FIR Convolver
+        HMENU hRgMenu = menu.CreateSubMenu();
+        ReplayGainMode curRg = m_playerEngine.GetReplayGainMode();
+        menu.AddItem(hRgMenu, 7336, L"Off", L"", curRg == RG_OFF);
+        menu.AddItem(hRgMenu, 7337, L"Track Gain (Consistent Singles/Shuffle)", L"", curRg == RG_TRACK);
+        menu.AddItem(hRgMenu, 7338, L"Album Gain (Preserve Album Dynamics)", L"", curRg == RG_ALBUM);
+        menu.AddSubMenu(hAudioMenu, hRgMenu, L"ReplayGain (EBU R128 Tag Loudness)");
+
+        HMENU hAeqMenu = menu.CreateSubMenu();
+        AutoEqPreset curAeq = m_playerEngine.GetAutoEqPreset();
+        for (int p = 0; p < AUTOEQ_COUNT; ++p) {
+            menu.AddItem(hAeqMenu, 7340 + (UINT)p, CAudioRenderer::GetAutoEqPresetName((AutoEqPreset)p), L"", (int)curAeq == p);
+        }
+        menu.AddSubMenu(hAudioMenu, hAeqMenu, L"Headphone AutoEQ Profiles");
+
+        menu.AddItem(hAudioMenu, 7347, L"Karaoke / Vocal Remover (Center Cancel)", L"Alt+K", m_playerEngine.IsVocalRemoverEnabled());
+        menu.AddItem(hAudioMenu, 7348, L"Load FIR Convolver Impulse (.wav)...");
+        if (m_playerEngine.IsConvolverEnabled()) {
+            menu.AddItem(hAudioMenu, 7349, L"Clear Convolver IR (" + m_playerEngine.GetConvolverName() + L")");
+        }
+    }
     menu.AddSeparator(hAudioMenu);
 
     HMENU hEqMenu = menu.CreateSubMenu();
@@ -4761,6 +5643,11 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hHdrMenu, 7256, L"Decrease Peak Nits (-100 nits)");
     menu.AddSubMenu(hVideoMenu, hHdrMenu, L"HDR10 / HLG / Dolby Vision Tone-Mapping");
     menu.AddItem(hVideoMenu, 7257, L"Motion Interpolation (Smooth 60Hz Motion)", L"", m_playerEngine.GetVideoRenderer()->IsMotionInterpEnabled());
+    menu.AddItem(hVideoMenu, 7350, L"Load 3D LUT Color Grade (.cube)...");
+    if (m_playerEngine.GetVideoRenderer()->IsCubeLutEnabled()) {
+        menu.AddItem(hVideoMenu, 7351, L"Clear 3D LUT (" + m_playerEngine.GetVideoRenderer()->GetCubeLutName() + L")");
+    }
+    menu.AddItem(hVideoMenu, 7352, L"Broadcast Video Scopes (Luma Waveform && RGB Parade)", L"Alt+W", m_playerEngine.GetVideoRenderer()->IsVideoScopesVisible());
     menu.AddSeparator(hVideoMenu);
 
     // KMPlayer Deinterlacing Submenu
@@ -4875,8 +5762,22 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     }
     menu.AddItem(hViewMenu, 6501, L"Always On Top", L"T", m_isAlwaysOnTop);
     menu.AddItem(hViewMenu, 6503, L"Mini-Player (PiP) Mode", L"Ctrl+M", m_isMiniPlayer);
-    menu.AddItem(hViewMenu, 7223, L"Dock to Top Screen Edge (AppBar)", L"", m_appbarDocked);
-    menu.AddItem(hViewMenu, 7226, L"Include in Taskbar (TrayPlayer)", L"Ctrl+Alt+T", m_taskbarDocked);
+    {
+        HMENU hTbMenu = menu.CreateSubMenu();
+        menu.AddItem(hTbMenu, 7226, L"Show Player in Taskbar (TrayPlayer Bar)", L"Ctrl+Alt+T", m_taskbarPlayerBar.IsVisible());
+        menu.AddItem(hTbMenu, 7285, L"Taskbar Bar && Hide Main Window (Pure TrayPlayer)");
+        menu.AddSeparator(hTbMenu);
+        menu.AddItem(hTbMenu, 7286, L"Compact Taskbar Bar (Icons Only)", L"", m_taskbarPlayerBar.IsCompactMode());
+        menu.AddItem(hTbMenu, 7353, L"Mini-Spectrum LED Meter in Taskbar", L"", m_taskbarPlayerBar.IsShowMiniSpectrum());
+        menu.AddItem(hTbMenu, 7287, L"Floating \"Play Info\" Popup (Cover Art && Ratings)", L"", m_taskbarPlayerBar.IsShowPlayInfo());
+        menu.AddItem(hTbMenu, 7288, L"Start in Taskbar on Launch", L"", m_taskbarPlayerBar.IsStartInTaskbar());
+        menu.AddItem(hTbMenu, 7354, L"System-Wide Global Media Hotkeys (Ctrl+Alt+Space/Arrows)", L"", m_globalHotkeysEnabled);
+        menu.AddItem(hTbMenu, 7289, L"Reset Taskbar Bar Position (Beside Clock)");
+        menu.AddSeparator(hTbMenu);
+        menu.AddItem(hTbMenu, 7223, L"Dock to Top Screen Edge (AppBar)", L"", m_appbarDocked);
+        menu.AddItem(hTbMenu, 7290, L"Dock Above Taskbar (Full-Width AppBar)", L"", m_taskbarDocked);
+        menu.AddSubMenu(hViewMenu, hTbMenu, L"Taskbar Player (TrayPlayer)", L"Ctrl+Alt+T");
+    }
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
@@ -5006,7 +5907,7 @@ void CStarPlayerApp::RegisterFileAssociations() {
         L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".wmv", L".ts",
         L".m2ts", L".mts", L".vob", L".ogv", L".3gp", L".3g2", L".f4v",
         L".rm", L".rmvb", L".ra", L".ram", L".rv", L".rpm",
-        L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
+        L".mp3", L".wav", L".flac", L".dsf", L".dff", L".m4a", L".aac", L".ogg", L".oga", L".opus",
         L".wma", L".ape", L".wv", L".wvc", L".mpc", L".mpp", L".tta", L".ofr", L".shn",
         L".mka", L".ac3", L".dts", L".dtshd", L".eac3",
         L".m3u", L".m3u8", L".pls", L".xspf"

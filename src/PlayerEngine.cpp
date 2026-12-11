@@ -66,8 +66,156 @@ int64_t CPlayerEngine::SeekStreamCallback(void* opaque, int64_t offset, int when
     return (int64_t)uliNewPos.QuadPart;
 }
 
+int CPlayerEngine::ReadMemoryCallback(void* opaque, uint8_t* buf, int buf_size) {
+    MemoryFileBuffer* mem = reinterpret_cast<MemoryFileBuffer*>(opaque);
+    if (!mem || !mem->data || mem->pos >= (int64_t)mem->size) return AVERROR_EOF;
+    int64_t avail = (int64_t)mem->size - mem->pos;
+    int toRead = (int)(std::min)((int64_t)buf_size, avail);
+    if (toRead <= 0) return AVERROR_EOF;
+    memcpy(buf, mem->data + mem->pos, (size_t)toRead);
+    mem->pos += toRead;
+    return toRead;
+}
+
+int64_t CPlayerEngine::SeekMemoryCallback(void* opaque, int64_t offset, int whence) {
+    MemoryFileBuffer* mem = reinterpret_cast<MemoryFileBuffer*>(opaque);
+    if (!mem || !mem->data) return -1;
+    if (whence & AVSEEK_SIZE) {
+        return (int64_t)mem->size;
+    }
+    int type = whence & ~(AVSEEK_SIZE | AVSEEK_FORCE);
+    int64_t newPos = mem->pos;
+    if (type == SEEK_SET) newPos = offset;
+    else if (type == SEEK_CUR) newPos = mem->pos + offset;
+    else if (type == SEEK_END) newPos = (int64_t)mem->size + offset;
+    else return -1;
+    if (newPos < 0) newPos = 0;
+    if (newPos > (int64_t)mem->size) newPos = (int64_t)mem->size;
+    mem->pos = newPos;
+    return newPos;
+}
+
+void CPlayerEngine::ReleaseMemoryFileBuffer() {
+    if (m_memFile.data) {
+        if (m_memFile.locked) {
+            VirtualUnlock(m_memFile.data, m_memFile.size);
+        }
+        VirtualFree(m_memFile.data, 0, MEM_RELEASE);
+        m_memFile.data = nullptr;
+    }
+    m_memFile.size = 0;
+    m_memFile.pos = 0;
+    m_memFile.locked = false;
+    m_memoryPlaybackLoaded = false;
+}
+
+void CPlayerEngine::SetJplayConfig(const JplayConfig& cfg, bool reinitAudioIfActive) {
+    JplayConfig prev = m_audioRenderer.GetJplayConfig();
+    m_audioRenderer.SetJplayConfig(cfg);
+    if (reinitAudioIfActive && m_isRunning.load() && m_audioCodecCtx) {
+        bool needReinit = (prev.engine != cfg.engine) ||
+                          (prev.exclusiveMode != cfg.exclusiveMode) ||
+                          (prev.dacLinkHz != cfg.dacLinkHz) ||
+                          (prev.upsampleFactor != cfg.upsampleFactor) ||
+                          (prev.pinCpuAffinity != cfg.pinCpuAffinity) ||
+                          (prev.lockMemoryPages != cfg.lockMemoryPages) ||
+                          (prev.ultraTimerRes != cfg.ultraTimerRes);
+        if (needReinit) {
+            m_audioRenderer.Reinitialize(m_audioCodecCtx->sample_rate,
+                                         m_audioCodecCtx->ch_layout.nb_channels);
+        }
+    }
+}
+
+void CPlayerEngine::SetOutputDeviceId(const std::wstring& devId) {
+    m_audioRenderer.SetOutputDeviceId(devId);
+    if (m_isRunning.load() && m_audioCodecCtx) {
+        m_audioRenderer.Reinitialize(m_audioCodecCtx->sample_rate,
+                                     m_audioCodecCtx->ch_layout.nb_channels);
+    }
+}
+
+void CPlayerEngine::ClearRamPrefetch() {
+    if (m_prefetchThread.joinable()) m_prefetchThread.join();
+    std::lock_guard<std::mutex> lk(m_prefetchMutex);
+    if (m_prefetchBuf.data) {
+        if (m_prefetchBuf.locked) VirtualUnlock(m_prefetchBuf.data, m_prefetchBuf.size);
+        VirtualFree(m_prefetchBuf.data, 0, MEM_RELEASE);
+        m_prefetchBuf.data = nullptr;
+    }
+    m_prefetchBuf.size = 0;
+    m_prefetchBuf.pos = 0;
+    m_prefetchBuf.locked = false;
+    m_prefetchPath.clear();
+}
+
+void CPlayerEngine::PrefetchNextFileToRam(const std::wstring& nextPath) {
+    JplayConfig cfg = m_audioRenderer.GetJplayConfig();
+    if (!cfg.memoryPlayback || nextPath.empty() || nextPath.find(L"://") != std::wstring::npos) return;
+    {
+        std::lock_guard<std::mutex> lk(m_prefetchMutex);
+        if (m_prefetchPath == nextPath && m_prefetchBuf.data) return;
+    }
+    ClearRamPrefetch();
+    int capMb = (std::max)(64, (std::min)(2048, cfg.memoryCapMb));
+    bool lockPages = cfg.lockMemoryPages;
+    m_prefetchThread = std::thread([this, nextPath, capMb, lockPages]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        HANDLE hFile = CreateFileW(nextPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER fsz = {};
+        int64_t capBytes = (int64_t)capMb * 1024LL * 1024LL;
+        if (GetFileSizeEx(hFile, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= capBytes) {
+            size_t sz = (size_t)fsz.QuadPart;
+            uint8_t* ram = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (ram) {
+                size_t gotTotal = 0;
+                bool ok = true;
+                while (gotTotal < sz) {
+                    DWORD chunk = (DWORD)(std::min)((size_t)(2 * 1024 * 1024), sz - gotTotal);
+                    DWORD got = 0;
+                    if (!ReadFile(hFile, ram + gotTotal, chunk, &got, nullptr) || got == 0) { ok = false; break; }
+                    gotTotal += got;
+                }
+                if (ok && gotTotal == sz) {
+                    std::lock_guard<std::mutex> lk(m_prefetchMutex);
+                    m_prefetchPath = nextPath;
+                    m_prefetchBuf.data = ram;
+                    m_prefetchBuf.size = sz;
+                    m_prefetchBuf.pos = 0;
+                    m_prefetchBuf.locked = lockPages ? (VirtualLock(ram, sz) != 0) : false;
+                } else {
+                    VirtualFree(ram, 0, MEM_RELEASE);
+                }
+            }
+        }
+        CloseHandle(hFile);
+    });
+}
+
+bool CPlayerEngine::GetCoverArtBgra(std::vector<uint8_t>& outBgra, int& outW, int& outH) const {
+    std::lock_guard<std::mutex> lk(m_coverMutex);
+    if (m_coverBgra.empty() || m_coverW <= 0 || m_coverH <= 0) return false;
+    outBgra = m_coverBgra;
+    outW = m_coverW;
+    outH = m_coverH;
+    return true;
+}
+
+JplayTelemetry CPlayerEngine::GetJplayTelemetry() const {
+    JplayTelemetry t = m_audioRenderer.GetJplayTelemetry();
+    t.memoryPlaybackActive = m_memoryPlaybackLoaded;
+    t.ramTrackBytes = m_memFile.size;
+    if (m_memFile.locked) t.ramPinned = true;
+    return t;
+}
+
 CPlayerEngine::CPlayerEngine()
     : m_hwnd(NULL), m_dwGitCookie(0), m_fmtCtx(nullptr), m_avioCtx(nullptr), m_avioBuffer(nullptr),
+      m_memoryPlaybackLoaded(false),
+      m_coverW(0), m_coverH(0),
+      m_eofSignaled(false), m_loopAtEof(true),
       m_videoCodecCtx(nullptr), m_audioCodecCtx(nullptr),
       m_videoStreamIdx(-1), m_audioStreamIdx(-1),
       m_swsCtx(nullptr), m_swrCtx(nullptr),
@@ -91,6 +239,7 @@ CPlayerEngine::CPlayerEngine()
 
 CPlayerEngine::~CPlayerEngine() {
     CancelPendingOpen();
+    ClearRamPrefetch();
     Close();
 }
 
@@ -642,11 +791,81 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
             return false;
         }
     } else {
-        char utf8Path[MAX_PATH * 4] = {};
-        WideCharToMultiByte(CP_UTF8, 0, m_filePath.c_str(), -1, utf8Path, sizeof(utf8Path), nullptr, nullptr);
-        if (avformat_open_input(&m_fmtCtx, utf8Path, nullptr, nullptr) < 0) {
-            CleanupFFmpeg();
-            return false;
+        JplayConfig jCfg = m_audioRenderer.GetJplayConfig();
+        bool loadedToRam = false;
+        if (jCfg.memoryPlayback && !m_filePath.empty() && m_filePath.find(L"://") == std::wstring::npos) {
+            // Check if already pre-fetched into RAM for zero-gap playback!
+            {
+                std::lock_guard<std::mutex> lk(m_prefetchMutex);
+                if (m_prefetchBuf.data && m_prefetchPath == m_filePath) {
+                    m_memFile = m_prefetchBuf;
+                    m_memFile.pos = 0;
+                    m_prefetchBuf = {};
+                    m_prefetchPath.clear();
+                    m_memoryPlaybackLoaded = true;
+                    loadedToRam = true;
+                }
+            }
+            HANDLE hFile = loadedToRam ? INVALID_HANDLE_VALUE :
+                           CreateFileW(m_filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz = {};
+                int64_t capBytes = (int64_t)(std::max)(64, (std::min)(2048, jCfg.memoryCapMb)) * 1024LL * 1024LL;
+                if (GetFileSizeEx(hFile, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= capBytes) {
+                    size_t sz = (size_t)fsz.QuadPart;
+                    uint8_t* ramBuf = reinterpret_cast<uint8_t*>(
+                        VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                    if (ramBuf) {
+                        size_t totalRead = 0;
+                        bool readOk = true;
+                        while (totalRead < sz) {
+                            DWORD chunk = (DWORD)(std::min)((size_t)(4 * 1024 * 1024), sz - totalRead);
+                            DWORD got = 0;
+                            if (!ReadFile(hFile, ramBuf + totalRead, chunk, &got, nullptr) || got == 0) {
+                                readOk = false;
+                                break;
+                            }
+                            totalRead += got;
+                        }
+                        if (readOk && totalRead == sz) {
+                            m_memFile.data = ramBuf;
+                            m_memFile.size = sz;
+                            m_memFile.pos = 0;
+                            m_memFile.locked = jCfg.lockMemoryPages ? (VirtualLock(ramBuf, sz) != 0) : false;
+                            m_memoryPlaybackLoaded = true;
+                            loadedToRam = true;
+                        } else {
+                            VirtualFree(ramBuf, 0, MEM_RELEASE);
+                        }
+                    }
+                }
+                CloseHandle(hFile);
+            }
+        }
+
+        if (loadedToRam) {
+            size_t bufferSize = 64 * 1024;
+            m_avioBuffer = (uint8_t*)av_malloc(bufferSize);
+            m_avioCtx = avio_alloc_context(
+                m_avioBuffer, (int)bufferSize, 0,
+                &m_memFile,
+                &CPlayerEngine::ReadMemoryCallback,
+                nullptr,
+                &CPlayerEngine::SeekMemoryCallback);
+            m_fmtCtx->pb = m_avioCtx;
+            m_fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
+            if (avformat_open_input(&m_fmtCtx, nullptr, nullptr, nullptr) < 0) {
+                CleanupFFmpeg();
+                return false;
+            }
+        } else {
+            char utf8Path[MAX_PATH * 4] = {};
+            WideCharToMultiByte(CP_UTF8, 0, m_filePath.c_str(), -1, utf8Path, sizeof(utf8Path), nullptr, nullptr);
+            if (avformat_open_input(&m_fmtCtx, utf8Path, nullptr, nullptr) < 0) {
+                CleanupFFmpeg();
+                return false;
+            }
         }
     }
 
@@ -770,9 +989,74 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
     }
 
     if (m_audioCodecCtx) {
-        m_audioRenderer.Initialize();
+        m_audioRenderer.Initialize(m_audioCodecCtx->sample_rate, m_audioCodecCtx->ch_layout.nb_channels);
         m_audioRenderer.SetMuted(m_isMuted);
     }
+
+    // Parse ReplayGain / EBU R128 tags for automatic consistent loudness
+    {
+        float trackDb = 0.0f, albumDb = 0.0f;
+        auto parseRgTag = [&](const char* key, float& outDb) {
+            auto scanDict = [&](AVDictionary* d) -> bool {
+                if (!d) return false;
+                AVDictionaryEntry* e = av_dict_get(d, key, nullptr, 0);
+                if (e && e->value && e->value[0]) {
+                    float v = (float)atof(e->value);
+                    if (strncmp(key, "R128_", 5) == 0) v = v / 256.0f; // Q7.8 fixed-point dB
+                    outDb = v;
+                    return true;
+                }
+                return false;
+            };
+            if (m_fmtCtx && scanDict(m_fmtCtx->metadata)) return;
+            if (m_fmtCtx && m_audioStreamIdx >= 0 && scanDict(m_fmtCtx->streams[m_audioStreamIdx]->metadata)) return;
+        };
+        parseRgTag("REPLAYGAIN_TRACK_GAIN", trackDb);
+        parseRgTag("REPLAYGAIN_ALBUM_GAIN", albumDb);
+        if (trackDb == 0.0f) parseRgTag("R128_TRACK_GAIN", trackDb);
+        if (albumDb == 0.0f) parseRgTag("R128_ALBUM_GAIN", albumDb);
+        m_audioRenderer.SetTrackReplayGainDb(trackDb, albumDb);
+    }
+
+    // Extract embedded album cover art (AV_DISPOSITION_ATTACHED_PIC -> 64x64 BGRA)
+    {
+        std::lock_guard<std::mutex> lk(m_coverMutex);
+        m_coverBgra.clear();
+        m_coverW = 0;
+        m_coverH = 0;
+        if (m_fmtCtx) {
+            for (unsigned int i = 0; i < m_fmtCtx->nb_streams; ++i) {
+                AVStream* st = m_fmtCtx->streams[i];
+                if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) && st->attached_pic.data && st->attached_pic.size > 0) {
+                    const AVCodec* picDec = avcodec_find_decoder(st->codecpar->codec_id);
+                    AVCodecContext* pCtx = picDec ? avcodec_alloc_context3(picDec) : nullptr;
+                    if (pCtx && avcodec_parameters_to_context(pCtx, st->codecpar) >= 0 && avcodec_open2(pCtx, picDec, nullptr) == 0) {
+                        if (avcodec_send_packet(pCtx, &st->attached_pic) == 0) {
+                            AVFrame* pFrm = av_frame_alloc();
+                            if (pFrm && avcodec_receive_frame(pCtx, pFrm) == 0 && pFrm->width > 0 && pFrm->height > 0) {
+                                const int cw = 64, ch = 64;
+                                SwsContext* cSws = sws_getContext(pFrm->width, pFrm->height, (AVPixelFormat)pFrm->format,
+                                                                  cw, ch, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                                if (cSws) {
+                                    m_coverBgra.resize((size_t)cw * ch * 4);
+                                    uint8_t* dst[4] = { m_coverBgra.data(), nullptr, nullptr, nullptr };
+                                    int dstStride[4] = { cw * 4, 0, 0, 0 };
+                                    sws_scale(cSws, pFrm->data, pFrm->linesize, 0, pFrm->height, dst, dstStride);
+                                    m_coverW = cw;
+                                    m_coverH = ch;
+                                    sws_freeContext(cSws);
+                                }
+                            }
+                            if (pFrm) av_frame_free(&pFrm);
+                        }
+                    }
+                    if (pCtx) avcodec_free_context(&pCtx);
+                    break;
+                }
+            }
+        }
+    }
+    m_eofSignaled = false;
 
     // Extract SMPTE timecode & reel metadata (MXF / MOV / ProRes / MP4)
     m_startTimecodeStr.clear();
@@ -835,7 +1119,7 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
     // so Explorer / Windows never hangs from eager audio+video decoding on file selection.
     m_stepFrameRequest = (!autoPlay && m_videoStreamIdx >= 0) ? 1 : 0;
     m_decodeThread = std::thread(&CPlayerEngine::DecodeLoop, this);
-    if (!m_isStillImage && m_audioStreamIdx >= 0 && !m_filePath.empty()) {
+    if (!m_isStillImage && m_audioStreamIdx >= 0 && !m_filePath.empty() && !m_memoryPlaybackLoaded) {
         StartWaveformExtraction(m_filePath);
     }
     return true;
@@ -1182,6 +1466,7 @@ void CPlayerEngine::CleanupFFmpeg() {
         avio_context_free(&m_avioCtx);
         m_avioBuffer = nullptr;
     }
+    ReleaseMemoryFileBuffer();
     m_videoStreamIdx = -1;
     m_audioStreamIdx = -1;
     m_audioStreams.clear();
@@ -1315,6 +1600,15 @@ void CPlayerEngine::DecodeLoop() {
 
         int ret = av_read_frame(m_fmtCtx, packet);
         if (ret < 0) {
+            if (!m_loopAtEof.load()) {
+                m_eofSignaled = true;
+                // Wait briefly for app to advance gaplessly to next track
+                std::unique_lock<std::mutex> lock(m_engineLock);
+                m_cvWake.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+                    return !m_isRunning || m_seekRequested || m_loopAtEof.load();
+                });
+                continue;
+            }
             if (m_fmtCtx->pb) {
                 m_fmtCtx->pb->eof_reached = 0;
                 m_fmtCtx->pb->error = 0;
@@ -1441,6 +1735,14 @@ void CPlayerEngine::DecodeLoop() {
                         m_audioRenderer.ResetClock(audioPtsSec);
                     }
                     m_audioRenderer.WriteAudioFrame(frame, m_swrCtx);
+                    if (m_videoStreamIdx < 0) {
+                        double ac = m_audioRenderer.GetAudioClock();
+                        if (ac >= 0.0) {
+                            m_currentPositionSec = ac;
+                        } else if (frame->pts != AV_NOPTS_VALUE) {
+                            m_currentPositionSec = (double)av_rescale_q(frame->pts, m_audioTimeBase, { 1, 1000000 }) / 1000000.0;
+                        }
+                    }
                 }
             }
         }

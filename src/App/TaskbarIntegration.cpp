@@ -1,6 +1,7 @@
 #include "TaskbarIntegration.h"
 #include <commctrl.h>
 #include <algorithm>
+#include <cstdint>
 
 CTaskbarIntegration::CTaskbarIntegration() {}
 
@@ -11,8 +12,14 @@ CTaskbarIntegration::~CTaskbarIntegration() {
 void CTaskbarIntegration::Init(HWND hwnd) {
     m_hwnd = hwnd;
     m_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarButtonCreated");
-    // Allow TaskbarButtonCreated even if elevated
-    ChangeWindowMessageFilterEx(hwnd, m_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+    // Allow TaskbarButtonCreated even if elevated (loaded dynamically for Windows XP SP3 compatibility)
+    typedef BOOL (WINAPI *PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PCHANGEFILTERSTRUCT);
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        auto pfn = reinterpret_cast<PFN_ChangeWindowMessageFilterEx>(
+            GetProcAddress(hUser, "ChangeWindowMessageFilterEx"));
+        if (pfn) pfn(hwnd, m_wmTaskbarCreated, 1 /* MSGFLT_ALLOW */, nullptr);
+    }
     OnTaskbarCreated();
 }
 

@@ -116,6 +116,9 @@ add_executable(StarPlayer WIN32
     src/App/EqEditorDialog.cpp
     src/App/CodecManagerDialog.cpp
     src/App/TaskbarIntegration.cpp
+    src/App/TaskbarPlayerBar.cpp
+    src/App/JplaySettingsDialog.cpp
+    src/App/SmartLibraryDialog.cpp
     src/App/BatchTranscoderDialog.cpp
     src/App/RemoteControlServer.cpp
     src/App/SceneSearchDialog.cpp

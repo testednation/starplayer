@@ -1,6 +1,9 @@
 # Build output
 build/
 build32/
+build64/
+build64_ninja/
+build32_ninja/
 build_xp/
 dist/
 *.obj

@@ -25,6 +25,72 @@ enum Dolby3DMode {
     DOLBY_3D_COUNT
 };
 
+enum JplayEngineMode {
+    JPLAY_ENGINE_STANDARD = 0,
+    JPLAY_ENGINE_CLASSIC,
+    JPLAY_ENGINE_RIVER,
+    JPLAY_ENGINE_XTREAM,
+    JPLAY_ENGINE_ULTRASTREAM,
+    JPLAY_ENGINE_COUNT
+};
+
+struct JplayConfig {
+    JplayEngineMode engine = JPLAY_ENGINE_STANDARD;
+    bool exclusiveMode = false;
+    int dacLinkHz = 10;
+    bool bitPerfect = false;
+    bool memoryPlayback = false;
+    int memoryCapMb = 512;
+    bool polarityInvert = false;
+    bool pinCpuAffinity = true;
+    bool lockMemoryPages = true;
+    bool ultraTimerRes = true;
+    int upsampleFactor = 1;
+};
+
+enum ReplayGainMode {
+    RG_OFF = 0,
+    RG_TRACK,
+    RG_ALBUM
+};
+
+enum AutoEqPreset {
+    AUTOEQ_OFF = 0,
+    AUTOEQ_HARMAN_OVEREAR,
+    AUTOEQ_HARMAN_IEM,
+    AUTOEQ_STUDIO_FLAT,
+    AUTOEQ_WARM_TUBE,
+    AUTOEQ_HD650,
+    AUTOEQ_XM5,
+    AUTOEQ_COUNT
+};
+
+struct AudioOutputDevice {
+    std::wstring id;
+    std::wstring name;
+    bool isDefault = false;
+};
+
+struct JplayTelemetry {
+    JplayEngineMode engine = JPLAY_ENGINE_STANDARD;
+    bool exclusiveRequested = false;
+    bool exclusiveActive = false;
+    bool eventDrivenActive = false;
+    bool bitPerfectActive = false;
+    bool memoryPlaybackActive = false;
+    bool ramPinned = false;
+    bool mmcssActive = false;
+    bool polarityInverted = false;
+    int dacLinkHz = 10;
+    double actualBufferMs = 100.0;
+    int outputSampleRate = 48000;
+    int outputBitDepth = 16;
+    bool outputIsFloat = false;
+    int outputChannels = 2;
+    size_t ramTrackBytes = 0;
+    int pinnedCoreIndex = -1;
+};
+
 struct BiquadFilter {
     float b0, b1, b2, a1, a2;
     float x1, x2, y1, y2;
@@ -95,7 +161,8 @@ public:
     CAudioRendererDSound();
     ~CAudioRendererDSound();
 
-    bool Initialize();
+    bool Initialize(int = 0, int = 0);
+    bool Reinitialize(int = 0, int = 0) { return true; }
     void Play();
     void Pause();
     void Stop();
@@ -152,4 +219,60 @@ public:
 
     void GetSpectrum(float* outBands, int count);
     void GetWaveform(float* out, int count);
+    void GetLoudnessStats(float& outLufs, float& outTruePeakDb) const { outLufs = -70.0f; outTruePeakDb = -70.0f; }
+
+    // JPLAY Audiophile Engine API (XP DirectSound compatibility stubs)
+    void SetJplayConfig(const JplayConfig& cfg) { m_jplayConfig = cfg; }
+    JplayConfig GetJplayConfig() const { return m_jplayConfig; }
+    JplayTelemetry GetJplayTelemetry() const {
+        JplayTelemetry t;
+        t.engine = m_jplayConfig.engine;
+        t.bitPerfectActive = m_jplayConfig.bitPerfect;
+        t.polarityInverted = m_jplayConfig.polarityInvert;
+        t.dacLinkHz = m_jplayConfig.dacLinkHz;
+        t.outputSampleRate = (int)m_format.nSamplesPerSec;
+        t.outputChannels = (int)m_format.nChannels;
+        return t;
+    }
+    static const wchar_t* GetJplayEngineName(JplayEngineMode mode) {
+        switch (mode) {
+        case JPLAY_ENGINE_CLASSIC:     return L"Classic";
+        case JPLAY_ENGINE_RIVER:       return L"River";
+        case JPLAY_ENGINE_XTREAM:      return L"Xtream";
+        case JPLAY_ENGINE_ULTRASTREAM: return L"ULTRAstream";
+        default:                       return L"Standard";
+        }
+    }
+
+    static std::vector<AudioOutputDevice> EnumerateOutputDevices() { return {}; }
+    void SetOutputDeviceId(const std::wstring&) {}
+    std::wstring GetOutputDeviceId() const { return L""; }
+    std::wstring GetActiveDeviceName() const { return L"DirectSound Primary (XP)"; }
+    void SetReplayGainMode(ReplayGainMode mode) { m_rgMode = (int)mode; }
+    ReplayGainMode GetReplayGainMode() const { return (ReplayGainMode)m_rgMode; }
+    void SetTrackReplayGainDb(float, float) {}
+    void SetAutoEqPreset(AutoEqPreset p) { m_autoEq = (int)p; }
+    AutoEqPreset GetAutoEqPreset() const { return (AutoEqPreset)m_autoEq; }
+    static const wchar_t* GetAutoEqPresetName(AutoEqPreset p) {
+        switch (p) {
+        case AUTOEQ_HARMAN_OVEREAR: return L"Harman Over-Ear 2018";
+        case AUTOEQ_HARMAN_IEM:     return L"Harman In-Ear (IEM)";
+        case AUTOEQ_STUDIO_FLAT:    return L"Studio Reference Flat";
+        case AUTOEQ_WARM_TUBE:      return L"Warm Analog Tube";
+        case AUTOEQ_HD650:          return L"Sennheiser HD 650 AutoEQ";
+        case AUTOEQ_XM5:            return L"Sony WH-1000XM5 AutoEQ";
+        default:                    return L"Off";
+        }
+    }
+    void ToggleVocalRemover() { m_vocalRem = !m_vocalRem; }
+    bool IsVocalRemoverEnabled() const { return m_vocalRem; }
+    bool LoadConvolverIr(const std::wstring&) { return false; }
+    void ClearConvolverIr() {}
+    bool IsConvolverEnabled() const { return false; }
+    std::wstring GetConvolverName() const { return L""; }
+private:
+    JplayConfig m_jplayConfig;
+    int m_rgMode = 0;
+    int m_autoEq = 0;
+    bool m_vocalRem = false;
 };

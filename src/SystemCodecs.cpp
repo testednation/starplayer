@@ -255,6 +255,10 @@ bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     SetRegStr(HKEY_LOCAL_MACHINE, audKey + L"\\InProcServer32", L"ThreadingModel", L"Both");
 
     // 2. Register into Media Foundation Transform categories via MFTRegister
+#ifdef STARPLAYER_XP
+    errOut = L"Media Foundation MFT codecs require Windows Vista or newer.";
+    return false;
+#else
     std::vector<MFT_REGISTER_TYPE_INFO> vidIn, vidOut;
     CStarMftVideoDecoder::GetRegistrationTypes(vidIn, vidOut);
     wchar_t vidName[] = L"StarPlayer FFmpeg Video Decoder (HEVC/AV1/VP9/VP8/MPEG)";
@@ -285,12 +289,15 @@ bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
         errOut = buf;
         return false;
     }
+#endif
     return true;
 }
 
 bool UnregisterMftCodecs() {
+#ifndef STARPLAYER_XP
     MFTUnregister(CLSID_StarPlayerMftVideoDecoder);
     MFTUnregister(CLSID_StarPlayerMftAudioDecoder);
+#endif
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_VIDEO_DECODER).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_AUDIO_DECODER).c_str());
     return true;

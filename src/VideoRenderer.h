@@ -138,6 +138,14 @@ private:
     int m_interpPrevW;
     int m_interpPrevH;
 
+    // v2.4.0: Adobe .cube 3D LUT Color Grading & Broadcast Video Scopes (Luma Waveform + RGB Parade)
+    std::mutex m_lutLock;
+    int m_cubeLutSize;
+    std::vector<float> m_cubeLutData; // N*N*N*3 (R,G,B)
+    std::wstring m_cubeLutName;
+    std::atomic<bool> m_cubeLutEnabled;
+    std::atomic<bool> m_scopesVisible;
+
 public:
     CVideoRenderer();
     ~CVideoRenderer();
@@ -227,9 +235,19 @@ public:
     bool IsMotionInterpEnabled() const { return m_motionInterpEnabled.load(); }
     bool ToggleMotionInterp() { bool n = !m_motionInterpEnabled.load(); m_motionInterpEnabled = n; return n; }
 
+    // 3D LUT (.cube) Color Grading & Broadcast Video Scopes
+    bool LoadCubeLut(const std::wstring& cubePath);
+    void ClearCubeLut();
+    bool IsCubeLutEnabled() const { return m_cubeLutEnabled.load(); }
+    std::wstring GetCubeLutName() const;
+    void ToggleVideoScopes() { m_scopesVisible = !m_scopesVisible.load(); }
+    bool IsVideoScopesVisible() const { return m_scopesVisible.load(); }
+
 private:
     void RebuildHdrLut(HdrToneMapMode mode, float peakNits, int trc);
     void ApplyHdrToneMapping(uint8_t* pData, int width, int height, int trc);
+    void ApplyCubeLut(uint8_t* pData, int width, int height);
+    void DrawVideoScopes(HDC hdc, int destWidth, int destHeight);
     void ApplyMotionInterpolation(uint8_t* pData, int width, int height);
     void ApplyDeinterlacing(uint8_t* pData, int width, int height);
     void ApplyColorAdjustments(uint8_t* pData, int width, int height);

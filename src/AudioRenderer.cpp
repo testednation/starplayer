@@ -1,6 +1,16 @@
 #include "AudioRenderer.h"
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <filesystem>
+#include <ksmedia.h>
+#include <propvarutil.h>
+#include <functiondiscoverykeys_devpkey.h>
+
+typedef HANDLE (WINAPI *PFN_AvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
+typedef BOOL   (WINAPI *PFN_AvRevertMmThreadCharacteristics)(HANDLE);
+typedef BOOL   (WINAPI *PFN_AvSetMmThreadPriority)(HANDLE, int);
+typedef LONG   (NTAPI  *PFN_NtSetTimerResolution)(ULONG, BOOLEAN, PULONG);
 
 static inline float SoftClipTanh(float x) {
     // Transparent linear pass-through up to +/-0.88, smooth soft-knee saturation above
@@ -39,7 +49,30 @@ CAudioRenderer::CAudioRenderer()
       m_smoothedVol(1.0f),
       m_audioClockSec(-1.0), m_totalFramesPushed(0), m_basePtsSec(-1.0),
       m_momentaryLufs(-70.0f), m_truePeakDb(-70.0f),
-      m_wavePos(0) {
+      m_wavePos(0),
+      m_audioEvent(nullptr),
+      m_outFmtKind(OUT_FMT_FLOAT32),
+      m_outValidBits(32),
+      m_exclusiveActive(false),
+      m_eventDrivenActive(false),
+      m_ringLocked(false),
+      m_mmcssActive(false),
+      m_pinnedCore(-1),
+      m_actualBufferMs(100.0),
+      m_preferredSampleRate(0),
+      m_preferredChannels(0),
+      m_swrOutRate(0),
+      m_swrOutCh(0),
+      m_ditherRng(0x13579BDFu),
+      m_replayGainMode(RG_OFF),
+      m_rgTrackDb(0.0f),
+      m_rgAlbumDb(0.0f),
+      m_autoEqPreset(AUTOEQ_OFF),
+      m_vocalRemoverEnabled(false),
+      m_vocalBassLpL(0.0f),
+      m_vocalBassLpR(0.0f),
+      m_convPos(0),
+      m_convEnabled(false) {
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     for (int i = 0; i < WAVE_POINTS; i++) m_waveBuf[i] = 0.0f;
     for (int b = 0; b < 10; b++) m_customEqGains[b] = 0.0f;
@@ -68,6 +101,17 @@ void CAudioRenderer::ResetDSPStates() {
     for (auto& chVec : m_eqFilters) {
         for (auto& f : chVec) f.Reset();
     }
+    for (auto& chVec : m_autoEqFilters) {
+        for (auto& f : chVec) f.Reset();
+    }
+    m_vocalBassLpL = 0.0f;
+    m_vocalBassLpR = 0.0f;
+    {
+        std::lock_guard<std::mutex> cLock(m_convLock);
+        std::fill(m_convHistL.begin(), m_convHistL.end(), 0.0f);
+        std::fill(m_convHistR.begin(), m_convHistR.end(), 0.0f);
+        m_convPos = 0;
+    }
     std::fill(m_surroundDelayRingL.begin(), m_surroundDelayRingL.end(), 0.0f);
     std::fill(m_surroundDelayRingR.begin(), m_surroundDelayRingR.end(), 0.0f);
     m_surroundDelayPos = 0;
@@ -91,9 +135,25 @@ void CAudioRenderer::ResetDSPStates() {
     }
 }
 
-bool CAudioRenderer::Initialize() {
+static DWORD DefaultChannelMask(int ch) {
+    switch (ch) {
+    case 1: return SPEAKER_FRONT_CENTER;
+    case 2: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    case 4: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+    case 6: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+    case 8: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT | SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+    default: return (ch >= 2) ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT) : SPEAKER_FRONT_CENTER;
+    }
+}
+
+bool CAudioRenderer::Initialize(int preferredSampleRate, int preferredChannels) {
     std::lock_guard<std::mutex> lock(m_audioLock);
     if (m_isInitialized) return true;
+
+    if (preferredSampleRate > 0) m_preferredSampleRate = preferredSampleRate;
+    if (preferredChannels > 0)   m_preferredChannels = preferredChannels;
+
+    JplayConfig cfg = GetJplayConfig();
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT hr = CoCreateInstance(
@@ -102,8 +162,32 @@ bool CAudioRenderer::Initialize() {
     if (FAILED(hr)) return false;
 
     ComPtr<IMMDevice> device;
-    hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
-    if (FAILED(hr)) return false;
+    {
+        std::wstring devId = GetOutputDeviceId();
+        if (!devId.empty()) {
+            hr = enumerator->GetDevice(devId.c_str(), &device);
+        }
+        if (!device) {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+        }
+    }
+    if (FAILED(hr) || !device) return false;
+
+    // Cache friendly device name for telemetry & Smart Device Auto-Switch
+    {
+        std::wstring friendly;
+        ComPtr<IPropertyStore> props;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &props)) && props) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                friendly = pv.pwszVal;
+            }
+            PropVariantClear(&pv);
+        }
+        std::lock_guard<std::mutex> lk(m_jplayConfigLock);
+        m_activeDeviceName = friendly;
+    }
 
     hr = device->Activate(
         __uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -113,16 +197,178 @@ bool CAudioRenderer::Initialize() {
     hr = m_audioClient->GetMixFormat(&m_mixFormat);
     if (FAILED(hr)) return false;
 
-    // 100ms shared-mode WASAPI endpoint buffer: responsive yet resistant to OS jitter
-    REFERENCE_TIME bufferDuration = 1000000;
-    hr = m_audioClient->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        0,
-        bufferDuration,
-        0,
-        m_mixFormat,
-        nullptr);
-    if (FAILED(hr)) return false;
+    REFERENCE_TIME defPeriod = 100000; // 10ms fallback
+    REFERENCE_TIME minPeriod = 30000;  // 3ms fallback
+    m_audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
+    if (defPeriod <= 0) defPeriod = 100000;
+    if (minPeriod <= 0) minPeriod = 10000;
+
+    int dacHz = (std::max)(10, (std::min)(1000, cfg.dacLinkHz));
+    REFERENCE_TIME targetPeriod = (REFERENCE_TIME)(10000000.0 / (double)dacHz);
+    if (targetPeriod < minPeriod) targetPeriod = minPeriod;
+
+    m_exclusiveActive = false;
+    m_eventDrivenActive = false;
+    m_outFmtKind = OUT_FMT_FLOAT32;
+    m_outValidBits = 32;
+
+    bool clientReady = false;
+
+    // 1. JPLAY WASAPI Exclusive Event-Driven path (native sample rate + highest DAC bit depth)
+    if (cfg.exclusiveMode) {
+        int mixSr = (m_mixFormat && m_mixFormat->nSamplesPerSec > 0) ? (int)m_mixFormat->nSamplesPerSec : 48000;
+        int mixCh = (m_mixFormat && m_mixFormat->nChannels > 0) ? (int)m_mixFormat->nChannels : 2;
+        int baseSr = (m_preferredSampleRate > 0) ? m_preferredSampleRate : mixSr;
+        int upFactor = (cfg.upsampleFactor == 4) ? 4 : ((cfg.upsampleFactor == 2) ? 2 : 1);
+        int upSr = baseSr * upFactor;
+        while (upSr > 384000 && upFactor > 1) { upFactor /= 2; upSr = baseSr * upFactor; }
+        int tryRates[3] = { upSr, baseSr, mixSr };
+        int numRates = 3;
+        int tryCh = (m_preferredChannels > 0 && m_preferredChannels <= 8) ? m_preferredChannels : mixCh;
+
+        struct FmtCand { OutSampleFmt kind; WORD bits; WORD validBits; bool isFloat; };
+        const FmtCand cands[] = {
+            { OUT_FMT_FLOAT32,     32, 32, true  },
+            { OUT_FMT_INT32,       32, 32, false },
+            { OUT_FMT_INT24_IN_32, 32, 24, false },
+            { OUT_FMT_INT16,       16, 16, false }
+        };
+
+        WAVEFORMATEXTENSIBLE chosenWfx = {};
+        OutSampleFmt chosenKind = OUT_FMT_FLOAT32;
+        bool foundFmt = false;
+
+        for (int ri = 0; ri < numRates && !foundFmt; ++ri) {
+            int sr = tryRates[ri];
+            int chList[2] = { tryCh, mixCh };
+            int numCh = (chList[0] != chList[1]) ? 2 : 1;
+            for (int ci = 0; ci < numCh && !foundFmt; ++ci) {
+                int ch = chList[ci];
+                for (const auto& c : cands) {
+                    WAVEFORMATEXTENSIBLE wfx = {};
+                    wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                    wfx.Format.nChannels = (WORD)ch;
+                    wfx.Format.nSamplesPerSec = (DWORD)sr;
+                    wfx.Format.wBitsPerSample = c.bits;
+                    wfx.Format.nBlockAlign = (WORD)(ch * (c.bits / 8));
+                    wfx.Format.nAvgBytesPerSec = (DWORD)sr * wfx.Format.nBlockAlign;
+                    wfx.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+                    wfx.Samples.wValidBitsPerSample = c.validBits;
+                    wfx.dwChannelMask = DefaultChannelMask(ch);
+                    wfx.SubFormat = c.isFloat ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
+
+                    if (m_audioClient->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, nullptr) == S_OK) {
+                        chosenWfx = wfx;
+                        chosenKind = c.kind;
+                        foundFmt = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (foundFmt) {
+            REFERENCE_TIME exclPeriod = (dacHz <= 10) ? defPeriod : targetPeriod;
+            if (exclPeriod < minPeriod) exclPeriod = minPeriod;
+
+            hr = m_audioClient->Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                exclPeriod,
+                exclPeriod,
+                &chosenWfx.Format,
+                nullptr);
+
+            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                UINT32 alignedFrames = 0;
+                if (SUCCEEDED(m_audioClient->GetBufferSize(&alignedFrames)) && alignedFrames > 0) {
+                    exclPeriod = (REFERENCE_TIME)((10000.0 * 1000.0 / (double)chosenWfx.Format.nSamplesPerSec * (double)alignedFrames) + 0.5);
+                    m_audioClient.Reset();
+                    if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &m_audioClient))) {
+                        hr = m_audioClient->Initialize(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            exclPeriod,
+                            exclPeriod,
+                            &chosenWfx.Format,
+                            nullptr);
+                    }
+                }
+            }
+
+            if (SUCCEEDED(hr)) {
+                if (m_audioEvent) { CloseHandle(m_audioEvent); m_audioEvent = nullptr; }
+                m_audioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (m_audioEvent && SUCCEEDED(m_audioClient->SetEventHandle(m_audioEvent))) {
+                    WAVEFORMATEXTENSIBLE* pCopy = (WAVEFORMATEXTENSIBLE*)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
+                    if (pCopy) {
+                        *pCopy = chosenWfx;
+                        if (m_mixFormat) CoTaskMemFree(m_mixFormat);
+                        m_mixFormat = &pCopy->Format;
+                    }
+                    m_outFmtKind = chosenKind;
+                    m_outValidBits = chosenWfx.Samples.wValidBitsPerSample;
+                    m_exclusiveActive = true;
+                    m_eventDrivenActive = true;
+                    clientReady = true;
+                }
+            }
+            if (!clientReady) {
+                // Reset IAudioClient cleanly before falling back to shared mode
+                if (m_audioEvent) { CloseHandle(m_audioEvent); m_audioEvent = nullptr; }
+                m_audioClient.Reset();
+                if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &m_audioClient))) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Shared Mode (JPLAY Event-Driven Shared or Standard 100ms Shared)
+    if (!clientReady) {
+        if (cfg.engine != JPLAY_ENGINE_STANDARD) {
+            REFERENCE_TIME sharedDur = (dacHz <= 10) ? (std::max)(defPeriod * 2, (REFERENCE_TIME)200000) : (std::max)(targetPeriod, defPeriod);
+            hr = m_audioClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                sharedDur,
+                0,
+                m_mixFormat,
+                nullptr);
+            if (SUCCEEDED(hr)) {
+                if (m_audioEvent) { CloseHandle(m_audioEvent); m_audioEvent = nullptr; }
+                m_audioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (m_audioEvent && SUCCEEDED(m_audioClient->SetEventHandle(m_audioEvent))) {
+                    m_eventDrivenActive = true;
+                    clientReady = true;
+                }
+            }
+            if (!clientReady) {
+                if (m_audioEvent) { CloseHandle(m_audioEvent); m_audioEvent = nullptr; }
+                m_audioClient.Reset();
+                if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &m_audioClient))) {
+                    return false;
+                }
+            }
+        }
+
+        if (!clientReady) {
+            // 100ms shared-mode WASAPI endpoint buffer: responsive yet resistant to OS jitter
+            REFERENCE_TIME bufferDuration = 1000000;
+            hr = m_audioClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                bufferDuration,
+                0,
+                m_mixFormat,
+                nullptr);
+            if (FAILED(hr)) return false;
+            m_eventDrivenActive = false;
+            clientReady = true;
+        }
+        m_outFmtKind = OUT_FMT_FLOAT32;
+        m_outValidBits = (m_mixFormat && m_mixFormat->wBitsPerSample > 0) ? m_mixFormat->wBitsPerSample : 32;
+    }
 
     hr = m_audioClient->GetBufferSize(&m_bufferFrameCount);
     if (FAILED(hr)) return false;
@@ -130,13 +376,26 @@ bool CAudioRenderer::Initialize() {
     hr = m_audioClient->GetService(IID_PPV_ARGS(&m_renderClient));
     if (FAILED(hr)) return false;
 
-    // Allocate 4-second zero-allocation circular sample ring buffer
+    // Allocate zero-allocation circular sample ring buffer (larger RAM buffer for JPLAY River/Xtream)
     int sr = (m_mixFormat && m_mixFormat->nSamplesPerSec > 0) ? (int)m_mixFormat->nSamplesPerSec : 48000;
     int ch = (m_mixFormat && m_mixFormat->nChannels > 0) ? (int)m_mixFormat->nChannels : 2;
+    m_actualBufferMs = (sr > 0) ? ((double)m_bufferFrameCount * 1000.0 / (double)sr) : 100.0;
+
+    size_t ringSec = 4;
+    if (cfg.engine == JPLAY_ENGINE_RIVER || cfg.engine == JPLAY_ENGINE_ULTRASTREAM) ringSec = 8;
+    else if (cfg.engine == JPLAY_ENGINE_XTREAM) ringSec = 20;
+
     {
         std::lock_guard<std::mutex> fLock(m_fifoLock);
-        m_ringCap = (size_t)sr * (size_t)ch * 4;
+        if (m_ringLocked && !m_ringBuf.empty()) {
+            VirtualUnlock(m_ringBuf.data(), m_ringBuf.size() * sizeof(float));
+            m_ringLocked = false;
+        }
+        m_ringCap = (size_t)sr * (size_t)ch * ringSec;
         m_ringBuf.assign(m_ringCap, 0.0f);
+        if (cfg.lockMemoryPages && cfg.engine >= JPLAY_ENGINE_RIVER && !m_ringBuf.empty()) {
+            m_ringLocked = (VirtualLock(m_ringBuf.data(), m_ringBuf.size() * sizeof(float)) != 0);
+        }
         m_ringRead = 0;
         m_ringWrite = 0;
         m_ringCount = 0;
@@ -144,6 +403,7 @@ bool CAudioRenderer::Initialize() {
 
     m_lastSampleRate = sr;
     UpdateEqualizerCoeffs(sr);
+    UpdateAutoEqCoeffs(sr);
     UpdateDolby3DCoeffs(sr);
     m_smoothedVol = m_isMuted.load() ? 0.0f : m_volume.load();
     m_prebufferReady = false;
@@ -151,6 +411,116 @@ bool CAudioRenderer::Initialize() {
     m_wasUnderrun = false;
     m_isInitialized = true;
     return true;
+}
+
+bool CAudioRenderer::Reinitialize(int preferredSampleRate, int preferredChannels) {
+    bool wasPlaying = m_isPlaying.load();
+    double savedClock = m_audioClockSec.load();
+    int useSr = (preferredSampleRate > 0) ? preferredSampleRate : m_preferredSampleRate;
+    int useCh = (preferredChannels > 0) ? preferredChannels : m_preferredChannels;
+
+    Cleanup();
+    bool ok = Initialize(useSr, useCh);
+    if (ok) {
+        if (savedClock >= 0.0) {
+            ResetClock(savedClock);
+        }
+        if (wasPlaying) {
+            Play();
+        }
+    }
+    return ok;
+}
+
+void CAudioRenderer::SetJplayConfig(const JplayConfig& cfg) {
+    std::lock_guard<std::mutex> lk(m_jplayConfigLock);
+    m_jplayConfig = cfg;
+}
+
+JplayConfig CAudioRenderer::GetJplayConfig() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_jplayConfigLock));
+    return m_jplayConfig;
+}
+
+JplayTelemetry CAudioRenderer::GetJplayTelemetry() const {
+    JplayTelemetry t;
+    JplayConfig cfg = GetJplayConfig();
+    t.engine = cfg.engine;
+    t.exclusiveRequested = cfg.exclusiveMode;
+    t.exclusiveActive = m_exclusiveActive;
+    t.eventDrivenActive = m_eventDrivenActive;
+    t.bitPerfectActive = cfg.bitPerfect;
+    t.memoryPlaybackActive = cfg.memoryPlayback;
+    t.ramPinned = m_ringLocked;
+    t.mmcssActive = m_mmcssActive.load();
+    t.polarityInverted = cfg.polarityInvert;
+    t.dacLinkHz = cfg.dacLinkHz;
+    t.actualBufferMs = m_actualBufferMs;
+    t.outputSampleRate = m_mixFormat ? (int)m_mixFormat->nSamplesPerSec : m_lastSampleRate;
+    t.outputBitDepth = m_outValidBits;
+    t.outputIsFloat = (m_outFmtKind == OUT_FMT_FLOAT32);
+    t.outputChannels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
+    t.pinnedCoreIndex = m_pinnedCore.load();
+    return t;
+}
+
+const wchar_t* CAudioRenderer::GetJplayEngineName(JplayEngineMode mode) {
+    switch (mode) {
+    case JPLAY_ENGINE_CLASSIC:     return L"Classic";
+    case JPLAY_ENGINE_RIVER:       return L"River";
+    case JPLAY_ENGINE_XTREAM:      return L"Xtream";
+    case JPLAY_ENGINE_ULTRASTREAM: return L"ULTRAstream";
+    default:                       return L"Standard";
+    }
+}
+
+void CAudioRenderer::ConvertAndWriteToBuffer(BYTE* pDst, const float* pSrc, size_t totalSamples, bool dither) {
+    if (!pDst || !pSrc || totalSamples == 0) return;
+    if (m_outFmtKind == OUT_FMT_FLOAT32) {
+        memcpy(pDst, pSrc, totalSamples * sizeof(float));
+        return;
+    }
+
+    auto nextTpdf = [&]() -> double {
+        m_ditherRng = m_ditherRng * 1664525u + 1013904223u;
+        double r1 = (double)(m_ditherRng >> 8) / 16777216.0;
+        m_ditherRng = m_ditherRng * 1664525u + 1013904223u;
+        double r2 = (double)(m_ditherRng >> 8) / 16777216.0;
+        return (r1 - r2); // triangular [-1, +1]
+    };
+
+    if (m_outFmtKind == OUT_FMT_INT32) {
+        int32_t* out = reinterpret_cast<int32_t*>(pDst);
+        for (size_t i = 0; i < totalSamples; ++i) {
+            double v = (double)pSrc[i];
+            if (v > 1.0) v = 1.0; else if (v < -1.0) v = -1.0;
+            double scaled = v * 2147483647.0;
+            if (scaled > 2147483647.0) scaled = 2147483647.0;
+            else if (scaled < -2147483648.0) scaled = -2147483648.0;
+            out[i] = (int32_t)llround(scaled);
+        }
+    } else if (m_outFmtKind == OUT_FMT_INT24_IN_32) {
+        int32_t* out = reinterpret_cast<int32_t*>(pDst);
+        for (size_t i = 0; i < totalSamples; ++i) {
+            double v = (double)pSrc[i];
+            if (v > 1.0) v = 1.0; else if (v < -1.0) v = -1.0;
+            double scaled = v * 8388607.0 + (dither ? nextTpdf() * 0.5 : 0.0);
+            if (scaled > 8388607.0) scaled = 8388607.0;
+            else if (scaled < -8388608.0) scaled = -8388608.0;
+            int32_t s24 = (int32_t)llround(scaled);
+            out[i] = (s24 << 8); // MSB-aligned 24-in-32
+        }
+    } else { // OUT_FMT_INT16
+        int16_t* out = reinterpret_cast<int16_t*>(pDst);
+        for (size_t i = 0; i < totalSamples; ++i) {
+            double v = (double)pSrc[i];
+            if (v > 1.0) v = 1.0; else if (v < -1.0) v = -1.0;
+            double scaled = v * 32767.0 + (dither ? nextTpdf() * 0.5 : 0.0);
+            if (scaled > 32767.0) scaled = 32767.0;
+            else if (scaled < -32768.0) scaled = -32768.0;
+            out[i] = (int16_t)llround(scaled);
+        }
+    }
 }
 
 void CAudioRenderer::Play() {
@@ -266,8 +636,75 @@ void CAudioRenderer::UpdateVisualizerData(const float* pSamples, int writeFrames
 }
 
 void CAudioRenderer::AudioThreadProc() {
+    JplayConfig startCfg = GetJplayConfig();
     timeBeginPeriod(1);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    // Optional 0.5ms kernel timer resolution for JPLAY River / Xtream / ULTRAstream
+    HMODULE hNtDll = nullptr;
+    PFN_NtSetTimerResolution pfnNtSetTimerRes = nullptr;
+    bool ultraTimerSet = false;
+    if (startCfg.engine >= JPLAY_ENGINE_RIVER && startCfg.ultraTimerRes) {
+        hNtDll = GetModuleHandleW(L"ntdll.dll");
+        if (hNtDll) {
+            pfnNtSetTimerRes = reinterpret_cast<PFN_NtSetTimerResolution>(
+                GetProcAddress(hNtDll, "NtSetTimerResolution"));
+            if (pfnNtSetTimerRes) {
+                ULONG curRes = 0;
+                if (pfnNtSetTimerRes(5000, TRUE, &curRes) == 0) {
+                    ultraTimerSet = true;
+                }
+            }
+        }
+    }
+
+    // MMCSS "Pro Audio" registration for JPLAY Classic / River / Xtream / ULTRAstream
+    HMODULE hAvrt = nullptr;
+    HANDLE hMmcssTask = nullptr;
+    PFN_AvRevertMmThreadCharacteristics pfnAvRevert = nullptr;
+    m_mmcssActive = false;
+    if (startCfg.engine >= JPLAY_ENGINE_CLASSIC || m_exclusiveActive) {
+        hAvrt = LoadLibraryW(L"avrt.dll");
+        if (hAvrt) {
+            auto pfnAvSet = reinterpret_cast<PFN_AvSetMmThreadCharacteristicsW>(
+                GetProcAddress(hAvrt, "AvSetMmThreadCharacteristicsW"));
+            auto pfnAvPrio = reinterpret_cast<PFN_AvSetMmThreadPriority>(
+                GetProcAddress(hAvrt, "AvSetMmThreadPriority"));
+            pfnAvRevert = reinterpret_cast<PFN_AvRevertMmThreadCharacteristics>(
+                GetProcAddress(hAvrt, "AvRevertMmThreadCharacteristics"));
+            if (pfnAvSet) {
+                DWORD taskIndex = 0;
+                hMmcssTask = pfnAvSet(L"Pro Audio", &taskIndex);
+                if (hMmcssTask) {
+                    m_mmcssActive = true;
+                    if (pfnAvPrio && startCfg.engine >= JPLAY_ENGINE_RIVER) {
+                        pfnAvPrio(hMmcssTask, 2 /* AVRT_PRIORITY_CRITICAL */);
+                    }
+                }
+            }
+        }
+    }
+
+    // Thread priority & CPU core affinity pinning (pin off Core 0 where OS IRQs/DPCs run)
+    int threadPrio = THREAD_PRIORITY_ABOVE_NORMAL;
+    if (startCfg.engine >= JPLAY_ENGINE_RIVER || m_exclusiveActive) {
+        threadPrio = THREAD_PRIORITY_TIME_CRITICAL;
+    } else if (startCfg.engine == JPLAY_ENGINE_CLASSIC) {
+        threadPrio = THREAD_PRIORITY_HIGHEST;
+    }
+    SetThreadPriority(GetCurrentThread(), threadPrio);
+
+    m_pinnedCore = -1;
+    if (startCfg.engine >= JPLAY_ENGINE_RIVER && startCfg.pinCpuAffinity) {
+        SYSTEM_INFO si = {};
+        GetSystemInfo(&si);
+        if (si.dwNumberOfProcessors >= 2) {
+            DWORD coreIdx = (std::min)((DWORD)(sizeof(DWORD_PTR) * 8 - 1), si.dwNumberOfProcessors - 1);
+            DWORD_PTR mask = ((DWORD_PTR)1) << coreIdx;
+            if (SetThreadAffinityMask(GetCurrentThread(), mask) != 0) {
+                m_pinnedCore = (int)coreIdx;
+            }
+        }
+    }
 
     int prebufferWaitCount = 0;
 
@@ -278,10 +715,14 @@ void CAudioRenderer::AudioThreadProc() {
             continue;
         }
 
-        // Wait briefly for a 35ms pre-buffer after Flush/start so we never pump initial silence bursts
+        JplayConfig liveCfg = GetJplayConfig();
+
+        // Wait briefly for a pre-buffer after Flush/start so we never pump initial silence bursts
         if (!m_prebufferReady.load()) {
+            size_t minPreMs = (liveCfg.engine == JPLAY_ENGINE_XTREAM) ? 80 :
+                              (liveCfg.engine == JPLAY_ENGINE_ULTRASTREAM) ? 15 : 35;
             size_t queuedMs = GetQueuedAudioDurationMs();
-            if (queuedMs < 35 && prebufferWaitCount < 18) {
+            if (queuedMs < minPreMs && prebufferWaitCount < 25) {
                 prebufferWaitCount++;
                 Sleep(2);
                 continue;
@@ -290,43 +731,71 @@ void CAudioRenderer::AudioThreadProc() {
             prebufferWaitCount = 0;
         }
 
+        // Event-driven wait when using WASAPI Exclusive or JPLAY Event-Driven Shared
+        if (m_eventDrivenActive && m_audioEvent) {
+            DWORD waitRes = WaitForSingleObject(m_audioEvent, 40);
+            if (!m_audioThreadRunning.load() || !m_isPlaying.load()) continue;
+            if (waitRes == WAIT_TIMEOUT && m_exclusiveActive) {
+                continue;
+            }
+        }
+
         bool didWork = false;
         {
             std::lock_guard<std::mutex> clientLock(m_audioLock);
             if (!m_isPlaying.load() || !m_isInitialized.load() || !m_renderClient || !m_audioClient) {
                 // State changed while acquiring lock
             } else {
+                int outChannels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
+                int outSampleRate = m_mixFormat ? (int)m_mixFormat->nSamplesPerSec : 48000;
+
                 UINT32 padding = 0;
-                HRESULT hr = m_audioClient->GetCurrentPadding(&padding);
-                if (SUCCEEDED(hr)) {
-                    int outChannels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
-                    int outSampleRate = m_mixFormat ? (int)m_mixFormat->nSamplesPerSec : 48000;
-                    UINT32 framesAvailable = (m_bufferFrameCount > padding) ? (m_bufferFrameCount - padding) : 0;
+                UINT32 framesAvailable = 0;
+                HRESULT hr = S_OK;
 
-                    // Keep writes in smooth, moderate chunks (<= 25ms) to minimize latency & avoid huge silence fills
-                    UINT32 maxChunkFrames = (UINT32)(std::max)(256, outSampleRate / 40);
-                    if (framesAvailable > maxChunkFrames) framesAvailable = maxChunkFrames;
+                if (m_exclusiveActive && m_eventDrivenActive) {
+                    // Exclusive event-driven mode ALWAYS writes one full device buffer period
+                    framesAvailable = m_bufferFrameCount;
+                    padding = m_bufferFrameCount;
+                } else {
+                    hr = m_audioClient->GetCurrentPadding(&padding);
+                    if (SUCCEEDED(hr)) {
+                        framesAvailable = (m_bufferFrameCount > padding) ? (m_bufferFrameCount - padding) : 0;
+                        // Chunk size follows DAC Link in JPLAY modes, or smooth <=25ms in Standard
+                        int chunkHz = (liveCfg.engine == JPLAY_ENGINE_STANDARD)
+                            ? 40 : (std::max)(40, (std::min)(1000, liveCfg.dacLinkHz));
+                        UINT32 maxChunkFrames = (UINT32)(std::max)(128, outSampleRate / chunkHz);
+                        if (framesAvailable > maxChunkFrames) framesAvailable = maxChunkFrames;
+                    }
+                }
 
+                if (SUCCEEDED(hr) && framesAvailable > 0) {
                     size_t availFramesInRing = 0;
                     {
                         std::lock_guard<std::mutex> fLock(m_fifoLock);
                         availFramesInRing = (outChannels > 0) ? (m_ringCount / (size_t)outChannels) : 0;
                     }
 
-                    // If we have enough padding in WASAPI (> 18ms) and ring is momentarily empty,
-                    // wait 2ms for DecodeLoop instead of writing premature silence!
+                    // Shared mode: if we have enough padding in WASAPI and ring is momentarily empty, wait instead of writing silence
                     UINT32 minSafePadding = (UINT32)(outSampleRate * 18 / 1000);
-                    if (framesAvailable > 0 && (availFramesInRing > 0 || padding < minSafePadding)) {
+                    bool canWrite = (m_exclusiveActive && m_eventDrivenActive)
+                                    || (availFramesInRing > 0 || padding < minSafePadding);
+
+                    if (canWrite) {
                         UINT32 framesToRequest = framesAvailable;
-                        if (availFramesInRing > 0 && availFramesInRing < framesToRequest) {
+                        if (!(m_exclusiveActive && m_eventDrivenActive) &&
+                            availFramesInRing > 0 && availFramesInRing < framesToRequest) {
                             framesToRequest = (UINT32)availFramesInRing;
                         }
 
                         BYTE* pBuffer = nullptr;
                         hr = m_renderClient->GetBuffer(framesToRequest, &pBuffer);
                         if (SUCCEEDED(hr) && pBuffer) {
-                            float* pOut = (float*)pBuffer;
                             size_t samplesNeeded = (size_t)framesToRequest * (size_t)outChannels;
+                            if (m_outStage.size() < samplesNeeded) {
+                                m_outStage.resize(samplesNeeded);
+                            }
+                            float* pOut = m_outStage.data();
                             size_t samplesWritten = 0;
 
                             {
@@ -347,15 +816,17 @@ void CAudioRenderer::AudioThreadProc() {
                             size_t writtenFrames = (outChannels > 0) ? (samplesWritten / (size_t)outChannels) : 0;
                             int clampCh = (std::min)(8, outChannels);
 
-                            // Smooth cosine fade-in after Flush/Play/Underrun recovery (eliminates clicks/pops)
+                            // Smooth cosine fade-in after Flush/Play/Underrun recovery (skipped if strict Bit-Perfect mid-stream)
                             if (writtenFrames > 0 && (m_needFadeIn.exchange(false) || m_wasUnderrun)) {
-                                size_t fadeFrames = (std::min)(writtenFrames, (size_t)(outSampleRate * 8 / 1000)); // ~8ms
-                                if (fadeFrames < 1) fadeFrames = 1;
-                                for (size_t f = 0; f < fadeFrames; f++) {
-                                    float t = (float)(f + 1) / (float)fadeFrames;
-                                    float gain = 0.5f * (1.0f - cosf(3.1415926535f * t));
-                                    for (int c = 0; c < outChannels; c++) {
-                                        pOut[f * outChannels + c] *= gain;
+                                if (!liveCfg.bitPerfect) {
+                                    size_t fadeFrames = (std::min)(writtenFrames, (size_t)(outSampleRate * 8 / 1000)); // ~8ms
+                                    if (fadeFrames < 1) fadeFrames = 1;
+                                    for (size_t f = 0; f < fadeFrames; f++) {
+                                        float t = (float)(f + 1) / (float)fadeFrames;
+                                        float gain = 0.5f * (1.0f - cosf(3.1415926535f * t));
+                                        for (int c = 0; c < outChannels; c++) {
+                                            pOut[f * outChannels + c] *= gain;
+                                        }
                                     }
                                 }
                                 m_wasUnderrun = false;
@@ -373,9 +844,9 @@ void CAudioRenderer::AudioThreadProc() {
                             if (writtenFrames < framesToRequest) {
                                 m_wasUnderrun = true;
                                 size_t missingFrames = framesToRequest - writtenFrames;
-                                size_t decayFrames = (std::min)(missingFrames, (size_t)(outSampleRate * 5 / 1000)); // ~5ms
+                                size_t decayFrames = (std::min)(missingFrames, (size_t)(outSampleRate * 5 / 1000));
                                 for (size_t f = 0; f < missingFrames; f++) {
-                                    float decay = (f < decayFrames && decayFrames > 0)
+                                    float decay = (!liveCfg.bitPerfect && f < decayFrames && decayFrames > 0)
                                         ? 0.5f * (1.0f + cosf(3.1415926535f * (float)(f + 1) / (float)decayFrames))
                                         : 0.0f;
                                     for (int c = 0; c < outChannels; c++) {
@@ -386,22 +857,36 @@ void CAudioRenderer::AudioThreadProc() {
                                 for (int c = 0; c < clampCh; c++) m_lastOutSample[c] = 0.0f;
                             }
 
-                            // Smooth per-sample volume & mute ramping (eliminates zipper noise & mute clicks)
-                            float targetVol = m_isMuted.load() ? 0.0f : m_volume.load();
-                            float curVol = m_smoothedVol;
-                            const float volCoeff = 0.005f;
-                            for (size_t f = 0; f < framesToRequest; f++) {
-                                curVol += (targetVol - curVol) * volCoeff;
-                                for (int c = 0; c < outChannels; c++) {
-                                    float v = pOut[f * outChannels + c] * curVol;
-                                    if (v > 1.0f) v = 1.0f;
-                                    else if (v < -1.0f) v = -1.0f;
-                                    pOut[f * outChannels + c] = v;
+                            // JPLAY Absolute Polarity Inversion (180 deg phase flip)
+                            if (liveCfg.polarityInvert) {
+                                for (size_t i = 0; i < samplesNeeded; ++i) {
+                                    pOut[i] = -pOut[i];
                                 }
                             }
-                            m_smoothedVol = curVol;
+
+                            // Volume & Mute: in JPLAY Bit-Perfect mode at 100% unmuted, zero sample modification!
+                            float targetVol = m_isMuted.load() ? 0.0f : m_volume.load();
+                            bool pureUnityBypass = liveCfg.bitPerfect && !m_isMuted.load() && targetVol >= 0.9999f;
+                            if (pureUnityBypass) {
+                                m_smoothedVol = 1.0f;
+                            } else {
+                                float curVol = m_smoothedVol;
+                                const float volCoeff = 0.005f;
+                                for (size_t f = 0; f < framesToRequest; f++) {
+                                    curVol += (targetVol - curVol) * volCoeff;
+                                    for (int c = 0; c < outChannels; c++) {
+                                        float v = pOut[f * outChannels + c] * curVol;
+                                        if (v > 1.0f) v = 1.0f;
+                                        else if (v < -1.0f) v = -1.0f;
+                                        pOut[f * outChannels + c] = v;
+                                    }
+                                }
+                                m_smoothedVol = curVol;
+                            }
 
                             UpdateVisualizerData(pOut, (int)framesToRequest, outChannels);
+                            bool useDither = !pureUnityBypass;
+                            ConvertAndWriteToBuffer(pBuffer, pOut, samplesNeeded, useDither);
                             m_renderClient->ReleaseBuffer(framesToRequest, 0);
 
                             // Only count REAL audio frames toward master clock (never silence underrun frames!)
@@ -422,17 +907,36 @@ void CAudioRenderer::AudioThreadProc() {
             }
         }
 
-        Sleep(didWork ? 1 : 2);
+        if (!m_eventDrivenActive) {
+            Sleep(didWork ? 1 : 2);
+        }
+    }
+
+    if (hMmcssTask && pfnAvRevert) {
+        pfnAvRevert(hMmcssTask);
+    }
+    m_mmcssActive = false;
+    m_pinnedCore = -1;
+    if (hAvrt) FreeLibrary(hAvrt);
+    if (ultraTimerSet && pfnNtSetTimerRes) {
+        ULONG curRes = 0;
+        pfnNtSetTimerRes(5000, FALSE, &curRes);
     }
     timeEndPeriod(1);
 }
 
 void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
-    if (!m_isInitialized || !frame) return;
+    if (!m_isInitialized || !frame || !m_mixFormat) return;
 
     int outSampleRate = m_mixFormat->nSamplesPerSec;
     int outChannels = m_mixFormat->nChannels;
     if (outSampleRate <= 0 || outChannels <= 0) return;
+
+    // Rebuild swrCtx if WASAPI output sample rate or channel count changed (e.g., live JPLAY Exclusive toggle)
+    if (swrCtx && (m_swrOutRate != outSampleRate || m_swrOutCh != outChannels)) {
+        swr_free(&swrCtx);
+        swrCtx = nullptr;
+    }
 
     if (!swrCtx) {
         AVChannelLayout outLayout;
@@ -447,8 +951,19 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
             (AVSampleFormat)frame->format,
             frame->sample_rate,
             0, nullptr);
-        swr_init(swrCtx);
+        if (swrCtx) {
+            JplayConfig jc = GetJplayConfig();
+            if (jc.engine >= JPLAY_ENGINE_CLASSIC || jc.upsampleFactor > 1) {
+                av_opt_set_int(swrCtx, "filter_size", 64, 0);
+                av_opt_set_int(swrCtx, "phase_shift", 10, 0);
+                av_opt_set_int(swrCtx, "linear_interp", 1, 0);
+                av_opt_set_double(swrCtx, "cutoff", 0.97, 0);
+            }
+            swr_init(swrCtx);
+        }
         av_channel_layout_uninit(&outLayout);
+        m_swrOutRate = outSampleRate;
+        m_swrOutCh = outChannels;
     }
 
     if (!swrCtx) return;
@@ -471,8 +986,9 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
 
     const float* pSrc = m_scratch.data();
     int srcFrames = converted;
-    if (speed != 1.0f || m_stretcher.PendingFrames(outChannels) > 0 ||
-        m_stretcher.HasPendingInput()) {
+    JplayConfig jplayCfg = GetJplayConfig();
+    if (!jplayCfg.bitPerfect && (speed != 1.0f || m_stretcher.PendingFrames(outChannels) > 0 ||
+        m_stretcher.HasPendingInput())) {
         m_stretcher.Feed(m_scratch.data(), converted, outChannels,
                          outSampleRate, speed, m_pitchPreserve.load());
         int ready = m_stretcher.PendingFrames(outChannels);
@@ -491,6 +1007,8 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
     memcpy(m_dspBuf.data(), pSrc, (size_t)totalFloats * sizeof(float));
     float* pSamples = m_dspBuf.data();
 
+    // JPLAY Bit-Perfect Pure Direct Path: bypass all DSP, EQ, smoother, DC blocker, and limiter
+    if (!jplayCfg.bitPerfect) {
     // 0. Always-On NaN/Inf Sanitizer + Audio Artifact Smoother / De-Clicker + DC Blocker
     int clampCh = (std::min)(8, outChannels);
     bool smoothOn = m_audioSmootherEnabled.load();
@@ -811,10 +1329,77 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
+    // 8b. ReplayGain (Track / Album EBU R128 Tag Gain)
+    {
+        int rgm = m_replayGainMode.load();
+        if (rgm != RG_OFF) {
+            float db = (rgm == RG_ALBUM) ? m_rgAlbumDb.load() : m_rgTrackDb.load();
+            if (fabsf(db) > 0.05f) {
+                float gain = powf(10.0f, (std::max)(-18.0f, (std::min)(12.0f, db)) / 20.0f);
+                for (int i = 0; i < totalFloats; ++i) pSamples[i] *= gain;
+            }
+        }
+    }
+
+    // 8c. Headphone AutoEQ Parametric Curve (5-band biquads)
+    if (m_autoEqPreset.load() != AUTOEQ_OFF && (int)m_autoEqFilters.size() >= outChannels) {
+        for (int ch = 0; ch < outChannels; ++ch) {
+            auto& flt = m_autoEqFilters[ch];
+            for (int s = 0; s < srcFrames; ++s) {
+                int idx = s * outChannels + ch;
+                float v = pSamples[idx];
+                for (int b = 0; b < 5; ++b) v = flt[b].Process(v);
+                pSamples[idx] = v;
+            }
+        }
+    }
+
+    // 8d. Real-Time Karaoke / Vocal Remover (Bass-Preserving Center-Channel Phase Cancel)
+    if (m_vocalRemoverEnabled.load() && outChannels >= 2) {
+        float lpAlpha = 2.0f * 3.1415926535f * 160.0f / (float)outSampleRate;
+        if (lpAlpha > 0.25f) lpAlpha = 0.25f;
+        for (int s = 0; s < srcFrames; ++s) {
+            int idxL = s * outChannels + 0;
+            int idxR = s * outChannels + 1;
+            float l = pSamples[idxL];
+            float r = pSamples[idxR];
+            m_vocalBassLpL += lpAlpha * (l - m_vocalBassLpL);
+            m_vocalBassLpR += lpAlpha * (r - m_vocalBassLpR);
+            float sideHi = 0.5f * ((l - m_vocalBassLpL) - (r - m_vocalBassLpR));
+            pSamples[idxL] = m_vocalBassLpL + sideHi * 1.15f;
+            pSamples[idxR] = m_vocalBassLpR - sideHi * 1.15f;
+        }
+    }
+
+    // 8e. Stereo FIR Impulse Response Convolver (.wav IR)
+    if (m_convEnabled.load() && outChannels >= 2) {
+        std::lock_guard<std::mutex> cLock(m_convLock);
+        int irLen = (int)m_convIrL.size();
+        if (irLen > 0 && (int)m_convHistL.size() == irLen) {
+            for (int s = 0; s < srcFrames; ++s) {
+                int idxL = s * outChannels + 0;
+                int idxR = s * outChannels + 1;
+                m_convHistL[m_convPos] = pSamples[idxL];
+                m_convHistR[m_convPos] = pSamples[idxR];
+                float accL = 0.0f, accR = 0.0f;
+                int p = m_convPos;
+                for (int k = 0; k < irLen; ++k) {
+                    accL += m_convIrL[k] * m_convHistL[p];
+                    accR += m_convIrR[k] * m_convHistR[p];
+                    if (--p < 0) p = irLen - 1;
+                }
+                pSamples[idxL] = accL;
+                pSamples[idxR] = accR;
+                m_convPos = (m_convPos + 1) % irLen;
+            }
+        }
+    }
+
     // 9. Transparent Soft-Knee Limiter (prevents harsh digital clipping/crackling when stacking DSP effects)
     for (int i = 0; i < totalFloats; i++) {
         pSamples[i] = SoftClipTanh(pSamples[i]);
     }
+    } // end !jplayCfg.bitPerfect
 
     // Push into zero-allocation circular ring buffer (with brief backpressure if nearly full)
     size_t offset = 0;
@@ -849,6 +1434,9 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
 
 void CAudioRenderer::Cleanup() {
     m_audioThreadRunning = false;
+    if (m_audioEvent) {
+        SetEvent(m_audioEvent); // Wake event-driven thread immediately
+    }
     if (m_audioThread.joinable()) {
         m_audioThread.join();
     }
@@ -858,14 +1446,26 @@ void CAudioRenderer::Cleanup() {
     }
     m_renderClient.Reset();
     m_audioClient.Reset();
+    if (m_audioEvent) {
+        CloseHandle(m_audioEvent);
+        m_audioEvent = nullptr;
+    }
     if (m_mixFormat) {
         CoTaskMemFree(m_mixFormat);
         m_mixFormat = nullptr;
     }
     m_isInitialized = false;
     m_isPlaying = false;
+    m_exclusiveActive = false;
+    m_eventDrivenActive = false;
+    m_swrOutRate = 0;
+    m_swrOutCh = 0;
     {
         std::lock_guard<std::mutex> fLock(m_fifoLock);
+        if (m_ringLocked && !m_ringBuf.empty()) {
+            VirtualUnlock(m_ringBuf.data(), m_ringBuf.size() * sizeof(float));
+            m_ringLocked = false;
+        }
         m_ringBuf.clear();
         m_ringCap = 0;
         m_ringRead = 0;
@@ -1060,4 +1660,222 @@ void CAudioRenderer::GetWaveform(float* out, int count) {
     for (int i = 0; i < n; i++) {
         out[i] = m_waveBuf[(m_wavePos + i) % WAVE_POINTS];
     }
+}
+
+// ---------------- v2.4.0 Audiophile Extensions: Output Device Picker, AutoEQ, Convolver ----------------
+
+std::vector<AudioOutputDevice> CAudioRenderer::EnumerateOutputDevices() {
+    std::vector<AudioOutputDevice> out;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator)
+        return out;
+
+    std::wstring defId;
+    ComPtr<IMMDevice> defDev;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &defDev)) && defDev) {
+        LPWSTR pId = nullptr;
+        if (SUCCEEDED(defDev->GetId(&pId)) && pId) {
+            defId = pId;
+            CoTaskMemFree(pId);
+        }
+    }
+
+    ComPtr<IMMDeviceCollection> col;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) || !col)
+        return out;
+
+    UINT count = 0;
+    col->GetCount(&count);
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (SUCCEEDED(col->Item(i, &dev)) && dev) {
+            AudioOutputDevice info;
+            LPWSTR pId = nullptr;
+            if (SUCCEEDED(dev->GetId(&pId)) && pId) {
+                info.id = pId;
+                CoTaskMemFree(pId);
+            }
+            info.isDefault = (!defId.empty() && info.id == defId);
+            ComPtr<IPropertyStore> props;
+            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                PROPVARIANT pv;
+                PropVariantInit(&pv);
+                if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                    info.name = pv.pwszVal;
+                }
+                PropVariantClear(&pv);
+            }
+            if (info.name.empty()) info.name = L"Audio Output Device";
+            out.push_back(std::move(info));
+        }
+    }
+    return out;
+}
+
+void CAudioRenderer::SetOutputDeviceId(const std::wstring& devId) {
+    std::lock_guard<std::mutex> lk(m_jplayConfigLock);
+    m_selectedDeviceId = devId;
+}
+
+std::wstring CAudioRenderer::GetOutputDeviceId() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_jplayConfigLock));
+    return m_selectedDeviceId;
+}
+
+std::wstring CAudioRenderer::GetActiveDeviceName() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_jplayConfigLock));
+    return m_activeDeviceName;
+}
+
+void CAudioRenderer::UpdateAutoEqCoeffs(int sampleRate) {
+    if (sampleRate <= 0) sampleRate = 48000;
+    int channels = m_mixFormat ? (int)m_mixFormat->nChannels : 2;
+    if (channels < 2) channels = 2;
+    if ((int)m_autoEqFilters.size() != channels) {
+        m_autoEqFilters.assign(channels, std::vector<BiquadFilter>(5));
+    }
+
+    struct BandDef { float freq; float q; float gainDb; };
+    // 5-band parametric AutoEQ curves
+    static const BandDef kCurves[AUTOEQ_COUNT][5] = {
+        { {80,1,0}, {250,1,0}, {1000,1,0}, {3500,1,0}, {9000,1,0} }, // OFF
+        { {75,0.7f,3.8f}, {220,1.0f,-1.2f}, {1600,1.2f,0.8f}, {3200,1.4f,2.6f}, {8500,0.9f,1.5f} }, // Harman Over-Ear
+        { {65,0.7f,4.5f}, {240,1.1f,-1.5f}, {1800,1.2f,1.0f}, {3000,1.3f,3.2f}, {10000,0.8f,1.0f} }, // Harman IEM
+        { {60,0.8f,0.5f}, {250,1.0f,0.0f}, {1000,1.0f,0.0f}, {4000,1.0f,0.0f}, {12000,0.8f,0.5f} }, // Studio Flat
+        { {90,0.7f,2.8f}, {320,0.9f,1.6f}, {1200,1.0f,0.6f}, {4800,1.1f,-1.4f}, {11000,0.7f,-2.2f} }, // Warm Tube
+        { {55,0.7f,4.2f}, {210,1.1f,-1.6f}, {1400,1.3f,-0.8f}, {4200,1.5f,2.4f}, {9500,1.0f,2.0f} }, // HD 650
+        { {85,0.8f,-4.0f}, {220,1.0f,-2.5f}, {1500,1.2f,1.2f}, {3600,1.4f,3.0f}, {9000,1.0f,2.2f} }  // Sony WH-1000XM5
+    };
+
+    int p = (std::max)(0, (std::min)((int)AUTOEQ_COUNT - 1, m_autoEqPreset.load()));
+    for (int b = 0; b < 5; ++b) {
+        float f0 = (std::min)((float)sampleRate * 0.45f, kCurves[p][b].freq);
+        float q = kCurves[p][b].q;
+        float A = powf(10.0f, kCurves[p][b].gainDb / 40.0f);
+        float w0 = 2.0f * 3.1415926535f * f0 / (float)sampleRate;
+        float alpha = sinf(w0) / (2.0f * q);
+        float cosw = cosf(w0);
+        float b0 = 1.0f + alpha * A, b1 = -2.0f * cosw, b2 = 1.0f - alpha * A;
+        float a0 = 1.0f + alpha / A, a1 = -2.0f * cosw, a2 = 1.0f - alpha / A;
+        for (int ch = 0; ch < channels; ++ch) {
+            auto& flt = m_autoEqFilters[ch][b];
+            flt.b0 = b0 / a0; flt.b1 = b1 / a0; flt.b2 = b2 / a0;
+            flt.a1 = a1 / a0; flt.a2 = a2 / a0;
+        }
+    }
+}
+
+void CAudioRenderer::SetAutoEqPreset(AutoEqPreset preset) {
+    int p = (std::max)(0, (std::min)((int)AUTOEQ_COUNT - 1, (int)preset));
+    m_autoEqPreset = p;
+    UpdateAutoEqCoeffs(m_lastSampleRate);
+}
+
+const wchar_t* CAudioRenderer::GetAutoEqPresetName(AutoEqPreset preset) {
+    switch (preset) {
+    case AUTOEQ_HARMAN_OVEREAR: return L"Harman Over-Ear 2018";
+    case AUTOEQ_HARMAN_IEM:     return L"Harman In-Ear (IEM)";
+    case AUTOEQ_STUDIO_FLAT:    return L"Studio Reference Flat";
+    case AUTOEQ_WARM_TUBE:      return L"Warm Analog Tube";
+    case AUTOEQ_HD650:          return L"Sennheiser HD 650 AutoEQ";
+    case AUTOEQ_XM5:            return L"Sony WH-1000XM5 AutoEQ";
+    default:                    return L"Off";
+    }
+}
+
+bool CAudioRenderer::LoadConvolverIr(const std::wstring& wavPath) {
+    std::ifstream f(std::filesystem::path(wavPath), std::ios::binary);
+    if (!f.is_open()) return false;
+
+    char hdr[12];
+    if (!f.read(hdr, 12) || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0)
+        return false;
+
+    WORD audioFmt = 0, numCh = 0, bitsPerSample = 0;
+    std::vector<uint8_t> dataBytes;
+    while (f) {
+        char ckId[4];
+        uint32_t ckSize = 0;
+        if (!f.read(ckId, 4) || !f.read(reinterpret_cast<char*>(&ckSize), 4)) break;
+        if (memcmp(ckId, "fmt ", 4) == 0 && ckSize >= 16) {
+            std::vector<uint8_t> fmtBuf(ckSize);
+            if (!f.read(reinterpret_cast<char*>(fmtBuf.data()), ckSize)) break;
+            memcpy(&audioFmt, fmtBuf.data() + 0, 2);
+            memcpy(&numCh, fmtBuf.data() + 2, 2);
+            memcpy(&bitsPerSample, fmtBuf.data() + 14, 2);
+        } else if (memcmp(ckId, "data", 4) == 0 && ckSize > 0) {
+            size_t capBytes = (std::min)((size_t)ckSize, (size_t)(256 * 1024));
+            dataBytes.resize(capBytes);
+            f.read(reinterpret_cast<char*>(dataBytes.data()), capBytes);
+            break;
+        } else {
+            f.seekg(ckSize + (ckSize & 1), std::ios::cur);
+        }
+    }
+
+    if (dataBytes.empty() || numCh < 1 || numCh > 8) return false;
+    int bytesPerSamp = bitsPerSample / 8;
+    if (bytesPerSamp < 2 || bytesPerSamp > 4) return false;
+
+    size_t frameSize = (size_t)numCh * (size_t)bytesPerSamp;
+    size_t totalFrames = (std::min)((size_t)512, dataBytes.size() / frameSize); // <= 512 taps for smooth real-time FIR
+    if (totalFrames == 0) return false;
+
+    std::vector<float> irL(totalFrames, 0.0f), irR(totalFrames, 0.0f);
+    auto decodeSamp = [&](const uint8_t* p) -> float {
+        if (audioFmt == 3 && bitsPerSample == 32) {
+            float v = 0.0f; memcpy(&v, p, 4); return v;
+        }
+        if (bitsPerSample == 16) {
+            int16_t v = 0; memcpy(&v, p, 2); return (float)v / 32768.0f;
+        }
+        if (bitsPerSample == 24) {
+            int32_t v = ((int32_t)p[0]) | ((int32_t)p[1] << 8) | ((int32_t)(int8_t)p[2] << 16);
+            return (float)v / 8388608.0f;
+        }
+        if (bitsPerSample == 32) {
+            int32_t v = 0; memcpy(&v, p, 4); return (float)((double)v / 2147483648.0);
+        }
+        return 0.0f;
+    };
+
+    double energy = 0.0;
+    for (size_t i = 0; i < totalFrames; ++i) {
+        const uint8_t* fp = dataBytes.data() + i * frameSize;
+        irL[i] = decodeSamp(fp);
+        irR[i] = (numCh >= 2) ? decodeSamp(fp + bytesPerSamp) : irL[i];
+        energy += (double)irL[i] * irL[i];
+    }
+    // Normalize IR energy so output volume stays consistent
+    float norm = (energy > 1e-6) ? (float)(1.0 / sqrt(energy)) : 1.0f;
+    if (norm > 2.0f) norm = 2.0f;
+    for (size_t i = 0; i < totalFrames; ++i) { irL[i] *= norm; irR[i] *= norm; }
+
+    {
+        std::lock_guard<std::mutex> cLock(m_convLock);
+        m_convIrL = std::move(irL);
+        m_convIrR = std::move(irR);
+        m_convHistL.assign(totalFrames, 0.0f);
+        m_convHistR.assign(totalFrames, 0.0f);
+        m_convPos = 0;
+        m_convName = std::filesystem::path(wavPath).filename().wstring();
+    }
+    m_convEnabled = true;
+    return true;
+}
+
+void CAudioRenderer::ClearConvolverIr() {
+    m_convEnabled = false;
+    std::lock_guard<std::mutex> cLock(m_convLock);
+    m_convIrL.clear();
+    m_convIrR.clear();
+    m_convHistL.clear();
+    m_convHistR.clear();
+    m_convPos = 0;
+    m_convName.clear();
+}
+
+std::wstring CAudioRenderer::GetConvolverName() const {
+    std::lock_guard<std::mutex> cLock(const_cast<std::mutex&>(m_convLock));
+    return m_convName;
 }

@@ -3,6 +3,9 @@
 #include "../PlayerEngine.h"
 #include "../UIOverlay.h"
 #include "TaskbarIntegration.h"
+#include "TaskbarPlayerBar.h"
+#include "JplaySettingsDialog.h"
+#include "SmartLibraryDialog.h"
 #include "RemoteControlServer.h"
 #include <vector>
 #include <string>
@@ -179,6 +182,35 @@ private:
     bool m_taskbarDocked;
     UINT m_appbarEdge;
     void CheckForUpdates(bool manual);
+
+    // v2.4: True In-Taskbar Player Bar (@MAX Tray Player) & JPLAY Audiophile Engine
+    CTaskbarPlayerBar m_taskbarPlayerBar;
+    bool m_jplayHibernateActive;
+    HWND m_hwndHibernateCurtain;
+    DWORD m_preHibernatePriority;
+    bool m_preHibernateMainVisible;
+    bool m_preHibernateTaskbarBarVisible;
+    bool m_globalHotkeysEnabled;
+    bool m_autoSkipIntroCredits;
+    bool m_smartDeviceAutoSwitch;
+    DWORD m_lastDevCheckTick;
+    std::wstring m_lastActiveAudioDev;
+    std::vector<AudioOutputDevice> m_cachedAudioDevs;
+    void InitTaskbarPlayerBar();
+    void ToggleTaskbarPlayerBar(bool hideMainWindow = false);
+    void SyncTaskbarPlayerBarState();
+    std::wstring BuildJplayShortBadge() const;
+    void ShowJplaySettingsDialog();
+    void ApplyJplayConfig(const JplayConfig& cfg, bool showOsd = true);
+    void EnterJplayHibernateMode();
+    void ExitJplayHibernateMode();
+    void OpenMediaFileDialog();
+    void SetGlobalHotkeys(bool enable);
+    void ShowSmartLibraryDialog();
+    void LoadCubeLutDialog();
+    void LoadConvolverIrDialog();
+    void CheckSmartAudioDeviceProfile();
+    static LRESULT CALLBACK HibernateCurtainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     // v1.15 LosslessCut Canvas Drag & Zoom
     bool m_isDraggingCanvas;

@@ -3,6 +3,9 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <propkey.h>
+#ifdef __MINGW32__
+__CRT_UUID_DECL(IExtractIconW, 0x000214fa, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+#endif
 
 // ============================================================================
 // StarPlayer Windows Explorer Shell Namespace Extension
