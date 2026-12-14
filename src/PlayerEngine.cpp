@@ -1228,7 +1228,8 @@ void CPlayerEngine::VolumeChange(float delta) {
 }
 
 void CPlayerEngine::SetVolume(float vol) {
-    vol = (std::max)(0.0f, (std::min)(1.0f, vol));
+    // VLC Parity: allow over-amplification up to 200% (2.0f) with transparent soft-clipping
+    vol = (std::max)(0.0f, (std::min)(2.0f, vol));
     m_audioRenderer.SetVolume(vol);
     if (vol > 0.0f && m_isMuted) {
         SetMuted(false);

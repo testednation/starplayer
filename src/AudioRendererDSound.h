@@ -65,6 +65,24 @@ enum AutoEqPreset {
     AUTOEQ_COUNT
 };
 
+enum AudioStereoMode {
+    STEREO_NORMAL = 0,
+    STEREO_REVERSE,
+    STEREO_LEFT_ONLY,
+    STEREO_RIGHT_ONLY,
+    STEREO_MONO,
+    STEREO_MODE_COUNT
+};
+
+enum TrueTheaterAudioEnv {
+    TT_ENV_OFF = 0,
+    TT_ENV_LIVING_ROOM,
+    TT_ENV_CINEMA_THEATER,
+    TT_ENV_STADIUM,
+    TT_ENV_HEADPHONE_STUDIO,
+    TT_ENV_COUNT
+};
+
 struct AudioOutputDevice {
     std::wstring id;
     std::wstring name;
@@ -270,9 +288,44 @@ public:
     void ClearConvolverIr() {}
     bool IsConvolverEnabled() const { return false; }
     std::wstring GetConvolverName() const { return L""; }
+
+    // v2.6.0: VLC Stereo Mode, Compressor & PowerDVD TrueTheater Audio (XP compat)
+    void SetStereoMode(AudioStereoMode m) { m_stereoMode = (int)m; }
+    AudioStereoMode GetStereoMode() const { return (AudioStereoMode)m_stereoMode; }
+    static const wchar_t* GetStereoModeName(AudioStereoMode m) {
+        switch (m) {
+        case STEREO_REVERSE:    return L"Reverse Stereo";
+        case STEREO_LEFT_ONLY:  return L"Left Channel Only";
+        case STEREO_RIGHT_ONLY: return L"Right Channel Only";
+        case STEREO_MONO:       return L"Mono Downmix";
+        default:                return L"Stereo (Normal)";
+        }
+    }
+    void ToggleCompressor() { m_compOn = !m_compOn; }
+    bool IsCompressorEnabled() const { return m_compOn; }
+    void SetTrueTheaterAudioEnv(TrueTheaterAudioEnv e) { m_ttEnv = (int)e; }
+    TrueTheaterAudioEnv GetTrueTheaterAudioEnv() const { return (TrueTheaterAudioEnv)m_ttEnv; }
+    static const wchar_t* GetTrueTheaterAudioEnvName(TrueTheaterAudioEnv e) {
+        switch (e) {
+        case TT_ENV_LIVING_ROOM:      return L"Living Room";
+        case TT_ENV_CINEMA_THEATER:   return L"Cinema Theater";
+        case TT_ENV_STADIUM:          return L"Stadium / Arena";
+        case TT_ENV_HEADPHONE_STUDIO: return L"Headphone Studio";
+        default:                      return L"Off (Original)";
+        }
+    }
+    void ToggleTrueTheaterBass() { m_ttBass = !m_ttBass; }
+    void SetTrueTheaterBass(bool on) { m_ttBass = on; }
+    bool IsTrueTheaterBassEnabled() const { return m_ttBass; }
+    void SetDialogueClarifier(bool) {}
+    void SetVirtualSurround(bool) {}
 private:
     JplayConfig m_jplayConfig;
     int m_rgMode = 0;
     int m_autoEq = 0;
     bool m_vocalRem = false;
+    int m_stereoMode = 0;
+    bool m_compOn = false;
+    int m_ttEnv = 0;
+    bool m_ttBass = false;
 };

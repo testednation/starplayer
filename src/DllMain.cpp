@@ -10,8 +10,25 @@ static const wchar_t* SZ_CLSID_THUMB = L"{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}"
 static const wchar_t* SZ_CLSID_CONTEXTMENU = L"{7F5A2C10-6E3D-4B8A-9C21-5D4E8F0A1B33}";
 
 static const wchar_t* SUPPORTED_EXTS[] = {
-    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".flv", L".ts", L".wmv", L".m4v",
-    L".mxf", L".mpg", L".mpeg", L".m2ts", L".mts", L".dv", L".gxf", L".braw", L".r3d", L".prores"
+    // Video, Pro Cinema, Broadcast & Disc (44)
+    L".mp4", L".mkv", L".webm", L".avi", L".mov", L".qt", L".flv", L".f4v",
+    L".ts", L".m2ts", L".mts", L".tp", L".trp", L".wmv", L".asf", L".m4v",
+    L".mxf", L".mpg", L".mpeg", L".m2v", L".vob", L".ogv", L".3gp", L".3g2",
+    L".dv", L".gxf", L".lxf", L".braw", L".r3d", L".prores",
+    L".rm", L".rmvb", L".rv", L".divx", L".xvid", L".wtv", L".dvr-ms",
+    L".nut", L".bik", L".smk", L".ivf", L".y4m", L".iso", L".m4b",
+    // Audio with Embedded Cover Art & Live Preview Pane (20)
+    L".mp3", L".flac", L".m4a", L".aac", L".opus", L".ogg", L".oga", L".wma",
+    L".wav", L".aif", L".aiff", L".ape", L".wv", L".dsf", L".dff", L".mka",
+    L".tta", L".mpc", L".ac3", L".dts",
+    // Next-Gen Images, VFX, 3D Textures & Camera RAW (48)
+    L".webp", L".avif", L".heic", L".heif", L".hif", L".jxl", L".apng",
+    L".exr", L".dpx", L".cin", L".qoi", L".psd", L".psb", L".dds", L".ktx",
+    L".hdr", L".pic", L".ppm", L".pgm", L".pbm", L".pam", L".pfm",
+    L".jp2", L".j2k", L".j2c", L".jpc", L".tga", L".pcx", L".sgi", L".rgb",
+    L".ras", L".sun", L".fits", L".fit", L".iff", L".lbm", L".xpm",
+    L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf", L".rw2", L".raf",
+    L".pef", L".srw", L".x3f"
 };
 
 static const wchar_t* KNOWN_PROGIDS[] = {
@@ -140,22 +157,29 @@ STDAPI DllRegisterServer() {
         std::wstring thumbExtKey = std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
         SetRegValue(HKEY_CLASSES_ROOT, thumbExtKey, nullptr, SZ_CLSID_THUMB);
 
-        // SystemFileAssociations mapping (Explorer fallback)
-        std::wstring sysAssocKey = L"SystemFileAssociations\\" + std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_IPREVIEW_HANDLER;
-        SetRegValue(HKEY_CLASSES_ROOT, sysAssocKey, nullptr, SZ_CLSID_PREVIEW);
+        // SystemFileAssociations mapping (Explorer fallback for both Preview Pane AND Thumbnails/Icons)
+        std::wstring sysAssocPrev = L"SystemFileAssociations\\" + std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_IPREVIEW_HANDLER;
+        SetRegValue(HKEY_CLASSES_ROOT, sysAssocPrev, nullptr, SZ_CLSID_PREVIEW);
+
+        std::wstring sysAssocThumb = L"SystemFileAssociations\\" + std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
+        SetRegValue(HKEY_CLASSES_ROOT, sysAssocThumb, nullptr, SZ_CLSID_THUMB);
 
         // Dynamic ProgID mapping (e.g. WMP11.AssocFile.MP4)
         std::wstring progId = GetRegDefaultValue(HKEY_CLASSES_ROOT, ext);
         if (!progId.empty()) {
             std::wstring progPreviewKey = progId + L"\\ShellEx\\" + SZ_IID_IPREVIEW_HANDLER;
             SetRegValue(HKEY_CLASSES_ROOT, progPreviewKey, nullptr, SZ_CLSID_PREVIEW);
+            std::wstring progThumbKey = progId + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
+            SetRegValue(HKEY_CLASSES_ROOT, progThumbKey, nullptr, SZ_CLSID_THUMB);
         }
     }
 
-    // Explicit known WMP ProgIDs override
+    // Explicit known WMP ProgIDs override (both Preview Pane and Thumbnails)
     for (const wchar_t* prog : KNOWN_PROGIDS) {
         std::wstring progPreviewKey = std::wstring(prog) + L"\\ShellEx\\" + SZ_IID_IPREVIEW_HANDLER;
         SetRegValue(HKEY_CLASSES_ROOT, progPreviewKey, nullptr, SZ_CLSID_PREVIEW);
+        std::wstring progThumbKey = std::wstring(prog) + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
+        SetRegValue(HKEY_CLASSES_ROOT, progThumbKey, nullptr, SZ_CLSID_THUMB);
     }
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
@@ -184,6 +208,9 @@ STDAPI DllUnregisterServer() {
 
         std::wstring sysAssocKey = L"SystemFileAssociations\\" + std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_IPREVIEW_HANDLER;
         RegDeleteKeyW(HKEY_CLASSES_ROOT, sysAssocKey.c_str());
+
+        std::wstring sysAssocThumb = L"SystemFileAssociations\\" + std::wstring(ext) + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER;
+        RegDeleteKeyW(HKEY_CLASSES_ROOT, sysAssocThumb.c_str());
     }
 
     // Clean CLSIDs

@@ -148,12 +148,64 @@ static const WicPatternSpec g_wicPatterns[] = {
              { 0xFF,0xFF } },
     // 16: JPEG 2000 container
     { 0,  8, { 0x00,0x00,0x00,0x0C, 'j','P',' ',' ' },
-             { 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF } }
+             { 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF } },
+    // 17: JPEG 2000 raw codestream FF 4F FF 51
+    { 0,  4, { 0xFF,0x4F,0xFF,0x51 },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 18: DPX Big-Endian "SDPX"
+    { 0,  4, { 'S','D','P','X' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 19: DPX Little-Endian "XPDS"
+    { 0,  4, { 'X','P','D','S' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 20: Kodak Cineon 80 2A 5F D7
+    { 0,  4, { 0x80,0x2A,0x5F,0xD7 },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 21: Khronos KTX texture
+    { 0,  5, { 0xAB,'K','T','X',' ' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 22: Radiance RGBE "#?RGBE"
+    { 0,  6, { '#','?','R','G','B','E' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 23: Portable FloatMap "PF" / "Pf"
+    { 0,  2, { 'P','F' },
+             { 0xFF,0xFF } },
+    // 24: Netpbm PAM "P7"
+    { 0,  2, { 'P','7' },
+             { 0xFF,0xFF } },
+    // 25: SGI RGB 01 DA
+    { 0,  2, { 0x01,0xDA },
+             { 0xFF,0xFF } },
+    // 26: Sun Raster 59 A6 6A 95
+    { 0,  4, { 0x59,0xA6,0x6A,0x95 },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 27: FITS Astronomy "SIMPLE  ="
+    { 0,  9, { 'S','I','M','P','L','E',' ',' ','=' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 28: Canon CR3 "....ftypcrx "
+    { 4,  8, { 'f','t','y','p','c','r','x',' ' },
+             { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } },
+    // 29: Olympus RAW "IIRO"
+    { 0,  4, { 'I','I','R','O' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 30: Panasonic RAW "II\x55\x00"
+    { 0,  4, { 'I','I',0x55,0x00 },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 31: Sigma Foveon RAW "FOVb"
+    { 0,  4, { 'F','O','V','b' },
+             { 0xFF,0xFF,0xFF,0xFF } },
+    // 32: Amiga IFF ILBM "FORM....ILBM"
+    { 0, 12, { 'F','O','R','M', 0,0,0,0, 'I','L','B','M' },
+             { 0xFF,0xFF,0xFF,0xFF, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF } }
 };
 
 static const wchar_t* g_wicExtensions[] = {
-    L".webp", L".avif", L".heic", L".heif", L".jxl", L".exr",
-    L".qoi", L".psd", L".dds", L".hdr", L".ppm", L".pgm", L".pbm", L".pam", L".jp2"
+    L".webp", L".avif", L".heic", L".heif", L".hif", L".jxl", L".apng",
+    L".exr", L".dpx", L".cin", L".qoi", L".psd", L".psb", L".dds", L".ktx",
+    L".hdr", L".pic", L".ppm", L".pgm", L".pbm", L".pam", L".pfm",
+    L".jp2", L".j2k", L".j2c", L".jpc", L".tga", L".pcx", L".sgi", L".rgb",
+    L".ras", L".sun", L".fits", L".fit", L".iff", L".lbm", L".xpm",
+    L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf", L".rw2", L".raf", L".pef", L".srw", L".x3f"
 };
 
 bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
@@ -173,14 +225,14 @@ bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     }
     SetRegStr(hBase, clsidKey, L"Author", L"StarPlayer Project");
     SetRegStr(hBase, clsidKey, L"FriendlyName", L"StarPlayer FFmpeg WIC Image Decoder");
-    SetRegStr(hBase, clsidKey, L"Description", L"Decodes WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR, and PNM via FFmpeg");
+    SetRegStr(hBase, clsidKey, L"Description", L"Universal FFmpeg WIC Image & Camera RAW Decoder (WebP, AVIF, HEIC, JXL, EXR, DPX, PSD, DDS, KTX, HDR, JP2/J2K, PNM/PFM, TGA, PCX, SGI, FITS, CR3/ORF/RW2/RAF/DNG)");
     SetRegStr(hBase, clsidKey, L"Version", STARPLAYER_VERSION_WSTR);
     SetRegStr(hBase, clsidKey, L"SpecVersion", L"1.0.0.0");
     SetRegStr(hBase, clsidKey, L"ContainerFormat", SZ_CONTAINER_STAR_FFMPEG);
     SetRegStr(hBase, clsidKey, L"FileExtensions",
-              L".webp,.avif,.heic,.heif,.jxl,.exr,.qoi,.psd,.dds,.hdr,.ppm,.pgm,.pbm,.pam,.jp2");
+              L".webp,.avif,.heic,.heif,.hif,.jxl,.apng,.exr,.dpx,.cin,.qoi,.psd,.psb,.dds,.ktx,.hdr,.pic,.ppm,.pgm,.pbm,.pam,.pfm,.jp2,.j2k,.j2c,.jpc,.tga,.pcx,.sgi,.rgb,.ras,.sun,.fits,.fit,.iff,.lbm,.xpm,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.pef,.srw,.x3f");
     SetRegStr(hBase, clsidKey, L"MimeTypes",
-              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/x-exr,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/vnd.radiance,image/x-portable-pixmap");
+              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/apng,image/x-exr,image/x-dpx,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/ktx,image/vnd.radiance,image/jp2,image/x-portable-pixmap,image/x-tga,image/x-pcx,image/x-sgi,image/fits,image/x-canon-cr3,image/x-adobe-dng,image/x-olympus-orf,image/x-panasonic-rw2,image/x-fuji-raf");
     SetRegDword(hBase, clsidKey, L"SupportsAnimation", 1);
     SetRegDword(hBase, clsidKey, L"SupportMultiframe", 1);
     SetRegDword(hBase, clsidKey, L"SupportChromaKey", 0);
@@ -261,7 +313,7 @@ bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
 #else
     std::vector<MFT_REGISTER_TYPE_INFO> vidIn, vidOut;
     CStarMftVideoDecoder::GetRegistrationTypes(vidIn, vidOut);
-    wchar_t vidName[] = L"StarPlayer FFmpeg Video Decoder (HEVC/AV1/VP9/VP8/MPEG)";
+    wchar_t vidName[] = L"StarPlayer Universal FFmpeg Video Decoder (H264/HEVC/AV1/VVC/VP9/ProRes/DNxHD/MPEG/VC1)";
     HRESULT hrV = MFTRegister(
         CLSID_StarPlayerMftVideoDecoder,
         MFT_CATEGORY_VIDEO_DECODER,
@@ -273,7 +325,7 @@ bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
 
     std::vector<MFT_REGISTER_TYPE_INFO> audIn, audOut;
     CStarMftAudioDecoder::GetRegistrationTypes(audIn, audOut);
-    wchar_t audName[] = L"StarPlayer FFmpeg Audio Decoder (Opus/FLAC/Vorbis/AC3/ALAC)";
+    wchar_t audName[] = L"StarPlayer Universal FFmpeg Audio Decoder (Opus/FLAC/ALAC/AC3/EAC3/TrueHD/DTS/AAC/MP3/WMA/APE/WV)";
     HRESULT hrA = MFTRegister(
         CLSID_StarPlayerMftAudioDecoder,
         MFT_CATEGORY_AUDIO_DECODER,

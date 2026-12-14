@@ -6,6 +6,8 @@
 #include "TaskbarPlayerBar.h"
 #include "JplaySettingsDialog.h"
 #include "SvpControlDialog.h"
+#include "TrueTheaterDialog.h"
+#include "VlcEffectsDialog.h"
 #include "SmartLibraryDialog.h"
 #include "RemoteControlServer.h"
 #include <vector>
@@ -220,6 +222,21 @@ private:
     void LaunchSvpCode(int targetFps);
     void OpenSvpCastLanStream();
     std::wstring BuildSvpShortBadge();
+
+    // v2.6.0: CyberLink PowerDVD TrueTheater Suite, TV Mode, Say-It-Again, DVD/BD & VLC Parity
+    bool m_tvCinemaMode;
+    bool m_sayItAgainActive;
+    DWORD m_sayItAgainEndTick;
+    bool m_sayItAgainPrevDialogue;
+    bool m_sayItAgainPrevSubs;
+    void ShowTrueTheaterDialog();
+    void ApplyTrueTheaterFullConfig(const TrueTheaterFullConfig& cfg, bool showOsd = true);
+    void ShowVlcEffectsDialog();
+    void ShowVlcMessagesLog();
+    void TriggerPowerDvdSayItAgain();
+    void TogglePowerDvdTvMode();
+    void OpenDvdBlurayDiscOrIso();
+    void OpenVlcCaptureDevice();
 
     // v1.15 LosslessCut Canvas Drag & Zoom
     bool m_isDraggingCanvas;

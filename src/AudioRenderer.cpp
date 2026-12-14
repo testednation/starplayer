@@ -72,7 +72,13 @@ CAudioRenderer::CAudioRenderer()
       m_vocalBassLpL(0.0f),
       m_vocalBassLpR(0.0f),
       m_convPos(0),
-      m_convEnabled(false) {
+      m_convEnabled(false),
+      m_stereoMode(STEREO_NORMAL),
+      m_compressorEnabled(false),
+      m_compEnv(0.05f),
+      m_ttAudioEnv(TT_ENV_OFF),
+      m_ttBassBoost(false),
+      m_ttRevPos(0) {
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     for (int i = 0; i < WAVE_POINTS; i++) m_waveBuf[i] = 0.0f;
     for (int b = 0; b < 10; b++) m_customEqGains[b] = 0.0f;
@@ -864,9 +870,10 @@ void CAudioRenderer::AudioThreadProc() {
                                 }
                             }
 
-                            // Volume & Mute: in JPLAY Bit-Perfect mode at 100% unmuted, zero sample modification!
+                            // Volume & Mute: VLC up to 200% over-amplification with smooth soft-clipping;
+                            // in JPLAY Bit-Perfect mode at 100% unmuted, zero sample modification!
                             float targetVol = m_isMuted.load() ? 0.0f : m_volume.load();
-                            bool pureUnityBypass = liveCfg.bitPerfect && !m_isMuted.load() && targetVol >= 0.9999f;
+                            bool pureUnityBypass = liveCfg.bitPerfect && !m_isMuted.load() && fabsf(targetVol - 1.0f) < 0.0005f;
                             if (pureUnityBypass) {
                                 m_smoothedVol = 1.0f;
                             } else {
@@ -876,8 +883,12 @@ void CAudioRenderer::AudioThreadProc() {
                                     curVol += (targetVol - curVol) * volCoeff;
                                     for (int c = 0; c < outChannels; c++) {
                                         float v = pOut[f * outChannels + c] * curVol;
-                                        if (v > 1.0f) v = 1.0f;
-                                        else if (v < -1.0f) v = -1.0f;
+                                        if (curVol > 1.001f) {
+                                            v = SoftClipTanh(v);
+                                        } else {
+                                            if (v > 1.0f) v = 1.0f;
+                                            else if (v < -1.0f) v = -1.0f;
+                                        }
                                         pOut[f * outChannels + c] = v;
                                     }
                                 }
@@ -1395,6 +1406,110 @@ void CAudioRenderer::WriteAudioFrame(AVFrame* frame, SwrContext*& swrCtx) {
         }
     }
 
+    // 8f. VLC Stereo Channel Mode (Reverse / Left / Right / Mono)
+    {
+        AudioStereoMode sm = (AudioStereoMode)m_stereoMode.load();
+        if (sm != STEREO_NORMAL && outChannels >= 2) {
+            for (int s = 0; s < srcFrames; ++s) {
+                int iL = s * outChannels + 0;
+                int iR = s * outChannels + 1;
+                float l = pSamples[iL], r = pSamples[iR];
+                if (sm == STEREO_REVERSE) { pSamples[iL] = r; pSamples[iR] = l; }
+                else if (sm == STEREO_LEFT_ONLY) { pSamples[iR] = l; }
+                else if (sm == STEREO_RIGHT_ONLY) { pSamples[iL] = r; }
+                else if (sm == STEREO_MONO) { float m = 0.5f * (l + r); pSamples[iL] = m; pSamples[iR] = m; }
+            }
+        }
+    }
+
+    // 8g. VLC 2-Stage Dynamic Range Compressor (Threshold -18 dB, Ratio 3.5:1, +4 dB Makeup)
+    if (m_compressorEnabled.load()) {
+        const float thresh = 0.125f;
+        const float ratio = 3.5f;
+        const float makeup = 1.58f;
+        for (int s = 0; s < srcFrames; ++s) {
+            float peak = 0.0f;
+            for (int c = 0; c < outChannels; ++c) {
+                float a = fabsf(pSamples[s * outChannels + c]);
+                if (a > peak) peak = a;
+            }
+            float coeff = (peak > m_compEnv) ? 0.015f : 0.0008f;
+            m_compEnv += coeff * (peak - m_compEnv);
+            float gain = makeup;
+            if (m_compEnv > thresh) {
+                float over = m_compEnv / thresh;
+                float reduced = powf(over, (1.0f / ratio) - 1.0f);
+                gain *= reduced;
+            }
+            for (int c = 0; c < outChannels; ++c) {
+                pSamples[s * outChannels + c] *= gain;
+            }
+        }
+    }
+
+    // 8h. CyberLink PowerDVD TrueTheater Audio (TrueTheater Bass Boost + Acoustic Environment Reverb)
+    if (m_ttBassBoost.load()) {
+        if ((int)m_ttBassFilters.size() < outChannels) {
+            m_ttBassFilters.resize(outChannels);
+            float w0 = 2.0f * 3.1415926535f * 85.0f / (float)outSampleRate;
+            float A = powf(10.0f, 5.5f / 40.0f);
+            float cosw = cosf(w0), sinw = sinf(w0);
+            float alpha = sinw / 2.0f * sqrtf((A + 1.0f / A) * (1.0f / 0.7f - 1.0f) + 2.0f);
+            float sqA = 2.0f * sqrtf(A) * alpha;
+            float b0 = A * ((A + 1.0f) - (A - 1.0f) * cosw + sqA);
+            float b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cosw);
+            float b2 = A * ((A + 1.0f) - (A - 1.0f) * cosw - sqA);
+            float a0 = (A + 1.0f) + (A - 1.0f) * cosw + sqA;
+            float a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cosw);
+            float a2 = (A + 1.0f) + (A - 1.0f) * cosw - sqA;
+            for (int ch = 0; ch < outChannels; ++ch) {
+                m_ttBassFilters[ch].b0 = b0 / a0; m_ttBassFilters[ch].b1 = b1 / a0; m_ttBassFilters[ch].b2 = b2 / a0;
+                m_ttBassFilters[ch].a1 = a1 / a0; m_ttBassFilters[ch].a2 = a2 / a0;
+            }
+        }
+        for (int ch = 0; ch < outChannels; ++ch) {
+            for (int s = 0; s < srcFrames; ++s) {
+                int idx = s * outChannels + ch;
+                pSamples[idx] = m_ttBassFilters[ch].Process(pSamples[idx]);
+            }
+        }
+    }
+
+    {
+        TrueTheaterAudioEnv env = (TrueTheaterAudioEnv)m_ttAudioEnv.load();
+        if (env != TT_ENV_OFF && outChannels >= 2) {
+            int ringLen = (std::max)(4096, outSampleRate / 2); // 500ms acoustic reflection ring
+            if ((int)m_ttRevRingL.size() != ringLen) {
+                m_ttRevRingL.assign(ringLen, 0.0f);
+                m_ttRevRingR.assign(ringLen, 0.0f);
+                m_ttRevPos = 0;
+            }
+            int t1 = outSampleRate * 18 / 1000, t2 = outSampleRate * 41 / 1000, t3 = outSampleRate * 79 / 1000;
+            float wet = 0.20f, fb = 0.30f;
+            if (env == TT_ENV_LIVING_ROOM)       { t1 = outSampleRate * 14 / 1000; t2 = outSampleRate * 31 / 1000; t3 = outSampleRate * 54 / 1000; wet = 0.16f; fb = 0.22f; }
+            else if (env == TT_ENV_CINEMA_THEATER){ t1 = outSampleRate * 24 / 1000; t2 = outSampleRate * 57 / 1000; t3 = outSampleRate * 108 / 1000; wet = 0.25f; fb = 0.34f; }
+            else if (env == TT_ENV_STADIUM)      { t1 = outSampleRate * 48 / 1000; t2 = outSampleRate * 112 / 1000; t3 = outSampleRate * 210 / 1000; wet = 0.32f; fb = 0.44f; }
+            else if (env == TT_ENV_HEADPHONE_STUDIO){ t1 = outSampleRate * 9 / 1000; t2 = outSampleRate * 21 / 1000; t3 = outSampleRate * 37 / 1000; wet = 0.14f; fb = 0.18f; }
+
+            for (int s = 0; s < srcFrames; ++s) {
+                int iL = s * outChannels + 0;
+                int iR = s * outChannels + 1;
+                float inL = pSamples[iL], inR = pSamples[iR];
+                float rL = 0.45f * m_ttRevRingL[(m_ttRevPos + ringLen - t1) % ringLen]
+                         + 0.35f * m_ttRevRingR[(m_ttRevPos + ringLen - t2) % ringLen]
+                         + 0.20f * m_ttRevRingL[(m_ttRevPos + ringLen - t3) % ringLen];
+                float rR = 0.45f * m_ttRevRingR[(m_ttRevPos + ringLen - t1) % ringLen]
+                         + 0.35f * m_ttRevRingL[(m_ttRevPos + ringLen - t2) % ringLen]
+                         + 0.20f * m_ttRevRingR[(m_ttRevPos + ringLen - t3) % ringLen];
+                m_ttRevRingL[m_ttRevPos] = inL + rR * fb;
+                m_ttRevRingR[m_ttRevPos] = inR + rL * fb;
+                m_ttRevPos = (m_ttRevPos + 1) % ringLen;
+                pSamples[iL] = inL * (1.0f - wet * 0.25f) + rL * wet;
+                pSamples[iR] = inR * (1.0f - wet * 0.25f) + rR * wet;
+            }
+        }
+    }
+
     // 9. Transparent Soft-Knee Limiter (prevents harsh digital clipping/crackling when stacking DSP effects)
     for (int i = 0; i < totalFloats; i++) {
         pSamples[i] = SoftClipTanh(pSamples[i]);
@@ -1878,4 +1993,24 @@ void CAudioRenderer::ClearConvolverIr() {
 std::wstring CAudioRenderer::GetConvolverName() const {
     std::lock_guard<std::mutex> cLock(const_cast<std::mutex&>(m_convLock));
     return m_convName;
+}
+
+const wchar_t* CAudioRenderer::GetStereoModeName(AudioStereoMode mode) {
+    switch (mode) {
+    case STEREO_REVERSE:    return L"Reverse Stereo";
+    case STEREO_LEFT_ONLY:  return L"Left Channel Only";
+    case STEREO_RIGHT_ONLY: return L"Right Channel Only";
+    case STEREO_MONO:       return L"Mono Downmix";
+    default:                return L"Stereo (Normal)";
+    }
+}
+
+const wchar_t* CAudioRenderer::GetTrueTheaterAudioEnvName(TrueTheaterAudioEnv env) {
+    switch (env) {
+    case TT_ENV_LIVING_ROOM:      return L"Living Room";
+    case TT_ENV_CINEMA_THEATER:   return L"Cinema Theater";
+    case TT_ENV_STADIUM:          return L"Stadium / Arena";
+    case TT_ENV_HEADPHONE_STUDIO: return L"Headphone Studio";
+    default:                      return L"Off (Original)";
+    }
 }

@@ -31,8 +31,9 @@ CVideoRenderer::CVideoRenderer()
       m_svpPlaying(false),
       m_bbTop(0), m_bbBottom(0), m_bbLeft(0), m_bbRight(0), m_bbFrameCounter(0),
       m_lightInitialized(false),
-      m_cubeLutSize(0), m_cubeLutEnabled(false), m_scopesVisible(false) {
-    for (int i = 0; i < 256; ++i) m_hdrLut[i] = (uint8_t)i;
+      m_cubeLutSize(0), m_cubeLutEnabled(false), m_scopesVisible(false),
+      m_cachedGamma(1.0f) {
+    for (int i = 0; i < 256; ++i) { m_hdrLut[i] = (uint8_t)i; m_gammaLut[i] = (uint8_t)i; }
     for (int i = 0; i < SVP_GRID_X * SVP_GRID_Y; ++i) {
         m_svpMvX[i] = 0.0f; m_svpMvY[i] = 0.0f; m_svpMvSad[i] = 0;
     }
@@ -1491,8 +1492,10 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
         ApplyDeinterlacing(m_frameData.data(), srcW, srcH);
         UpdateStabilization(m_frameData.data(), srcW, srcH);
         ApplyColorAdjustments(m_frameData.data(), srcW, srcH);
+        ApplyVlcHueGamma(m_frameData.data(), srcW, srcH);
         ApplyCubeLut(m_frameData.data(), srcW, srcH);
         ApplyPixelShader(m_frameData.data(), srcW, srcH);
+        ApplyTrueTheaterSuite(m_frameData.data(), srcW, srcH);
         ApplyMotionInterpolation(m_frameData.data(), srcW, srcH);
     }
 
@@ -1510,14 +1513,46 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
     }
 
     SvpConfig svpCfg = GetSvpConfig();
+    VlcVideoConfig vlcCfg = GetVlcVideoConfig();
 
-    // Active video dimensions (accounting for SVP Black Bars Auto-Crop when enabled)
+    // Active video dimensions (accounting for SVP Black Bars Auto-Crop & VLC Interactive Crop)
     int cropL = 0, cropR = 0, cropT = 0, cropB = 0;
-    if (svpCfg.blackBarsMode == SVP_BB_AUTOCROP && m_rotationDegrees.load() == 0) {
-        cropL = m_bbLeft; cropR = m_bbRight;
-        cropT = m_bbTop;  cropB = m_bbBottom;
-        if (cropL + cropR >= m_videoWidth / 2)  { cropL = cropR = 0; }
-        if (cropT + cropB >= m_videoHeight / 2) { cropT = cropB = 0; }
+    if (!vlcCfg.vr360Enabled && m_rotationDegrees.load() == 0) {
+        if (svpCfg.blackBarsMode == SVP_BB_AUTOCROP) {
+            cropL = m_bbLeft; cropR = m_bbRight;
+            cropT = m_bbTop;  cropB = m_bbBottom;
+        }
+        if (vlcCfg.cropMode == VLC_CROP_CUSTOM) {
+            cropL = (std::max)(cropL, vlcCfg.cropLeft);
+            cropR = (std::max)(cropR, vlcCfg.cropRight);
+            cropT = (std::max)(cropT, vlcCfg.cropTop);
+            cropB = (std::max)(cropB, vlcCfg.cropBottom);
+        } else if (vlcCfg.cropMode != VLC_CROP_ORIGINAL) {
+            double targetAR = 16.0 / 9.0;
+            switch (vlcCfg.cropMode) {
+            case VLC_CROP_16_9:  targetAR = 16.0 / 9.0; break;
+            case VLC_CROP_16_10: targetAR = 16.0 / 10.0; break;
+            case VLC_CROP_4_3:   targetAR = 4.0 / 3.0; break;
+            case VLC_CROP_235_1: targetAR = 2.35; break;
+            case VLC_CROP_239_1: targetAR = 2.39; break;
+            case VLC_CROP_1_1:   targetAR = 1.0; break;
+            default: break;
+            }
+            double srcAR = (double)m_videoWidth / (double)m_videoHeight;
+            if (srcAR > targetAR + 0.01) {
+                int newW = (int)(m_videoHeight * targetAR);
+                int cut = (std::max)(0, (m_videoWidth - newW) / 2);
+                cropL = (std::max)(cropL, cut);
+                cropR = (std::max)(cropR, cut);
+            } else if (srcAR < targetAR - 0.01) {
+                int newH = (int)(m_videoWidth / targetAR);
+                int cut = (std::max)(0, (m_videoHeight - newH) / 2);
+                cropT = (std::max)(cropT, cut);
+                cropB = (std::max)(cropB, cut);
+            }
+        }
+        if (cropL + cropR >= m_videoWidth - 32)  { cropL = cropR = 0; }
+        if (cropT + cropB >= m_videoHeight - 32) { cropT = cropB = 0; }
     }
     int activeW = (std::max)(16, m_videoWidth - cropL - cropR);
     int activeH = (std::max)(16, m_videoHeight - cropT - cropB);
@@ -1569,6 +1604,14 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
             if (m_svpInterpOut.size() == m_frameData.size()) {
                 pSrc = m_svpInterpOut.data();
             }
+        }
+    }
+
+    // VLC 3.0 Interactive 360-degree Equirectangular VR Projection
+    if (vlcCfg.vr360Enabled && rot == 0 && m_videoWidth >= 64 && m_videoHeight >= 32) {
+        RenderVr360Projection(pSrc, m_videoWidth, m_videoHeight, vlcCfg, m_vrOutBuf);
+        if (m_vrOutBuf.size() == m_frameData.size()) {
+            pSrc = m_vrOutBuf.data();
         }
     }
 
@@ -1710,6 +1753,8 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
     if ((svpCfg.enabled || m_motionInterpEnabled.load()) && (svpCfg.demoSplit || svpCfg.showVectors)) {
         DrawSvpOverlays(hdc, viewRect, svpCfg);
     }
+
+    DrawTrueTheaterAndVlcOverlays(hdc, viewRect);
 
     if (m_scopesVisible.load()) {
         DrawVideoScopes(hdc, destWidth, destHeight);
@@ -2662,4 +2707,382 @@ bool CVideoRenderer::CaptureSvpCastJpeg(std::vector<uint8_t>& outJpeg, int maxWi
     }
     pStream->Release();
     return !outJpeg.empty();
+}
+
+// ============================================================================
+// v2.6.0: CyberLink PowerDVD TrueTheater Suite & VLC Video/360 VR/Marquee Engine
+// ============================================================================
+void CVideoRenderer::SetTrueTheaterConfig(const TrueTheaterConfig& cfg) {
+    std::lock_guard<std::mutex> lk(m_ttCfgLock);
+    m_ttConfig = cfg;
+}
+
+TrueTheaterConfig CVideoRenderer::GetTrueTheaterConfig() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_ttCfgLock));
+    return m_ttConfig;
+}
+
+void CVideoRenderer::SetVlcVideoConfig(const VlcVideoConfig& cfg) {
+    std::lock_guard<std::mutex> lk(m_vlcCfgLock);
+    m_vlcConfig = cfg;
+    m_vlcConfig.hueDegrees = (std::max)(-180.0f, (std::min)(180.0f, m_vlcConfig.hueDegrees));
+    m_vlcConfig.gamma = (std::max)(0.25f, (std::min)(3.0f, m_vlcConfig.gamma));
+    m_vlcConfig.vrPitchDeg = (std::max)(-85.0f, (std::min)(85.0f, m_vlcConfig.vrPitchDeg));
+    m_vlcConfig.vrFovDeg = (std::max)(45.0f, (std::min)(120.0f, m_vlcConfig.vrFovDeg));
+}
+
+VlcVideoConfig CVideoRenderer::GetVlcVideoConfig() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_vlcCfgLock));
+    return m_vlcConfig;
+}
+
+const wchar_t* CVideoRenderer::GetVlcCropModeName(VlcCropMode m) {
+    switch (m) {
+    case VLC_CROP_ORIGINAL: return L"Original (No Crop)";
+    case VLC_CROP_16_9:     return L"16:9 Widescreen";
+    case VLC_CROP_16_10:    return L"16:10 Monitor";
+    case VLC_CROP_4_3:      return L"4:3 Classic";
+    case VLC_CROP_235_1:    return L"2.35:1 CinemaScope";
+    case VLC_CROP_239_1:    return L"2.39:1 Anamorphic";
+    case VLC_CROP_1_1:      return L"1:1 Square";
+    case VLC_CROP_CUSTOM:   return L"Custom Pixel Crop";
+    default:                return L"Original";
+    }
+}
+
+const wchar_t* CVideoRenderer::CycleVlcCropMode() {
+    std::lock_guard<std::mutex> lk(m_vlcCfgLock);
+    int next = ((int)m_vlcConfig.cropMode + 1) % (int)VLC_CROP_CUSTOM; // cycle presets
+    m_vlcConfig.cropMode = (VlcCropMode)next;
+    return GetVlcCropModeName(m_vlcConfig.cropMode);
+}
+
+void CVideoRenderer::AdjustVr360View(float dYaw, float dPitch, float dFov) {
+    std::lock_guard<std::mutex> lk(m_vlcCfgLock);
+    m_vlcConfig.vrYawDeg += dYaw;
+    while (m_vlcConfig.vrYawDeg > 180.0f)  m_vlcConfig.vrYawDeg -= 360.0f;
+    while (m_vlcConfig.vrYawDeg < -180.0f) m_vlcConfig.vrYawDeg += 360.0f;
+    m_vlcConfig.vrPitchDeg = (std::max)(-85.0f, (std::min)(85.0f, m_vlcConfig.vrPitchDeg + dPitch));
+    if (fabsf(dFov) > 0.01f) {
+        m_vlcConfig.vrFovDeg = (std::max)(45.0f, (std::min)(120.0f, m_vlcConfig.vrFovDeg + dFov));
+    }
+}
+
+void CVideoRenderer::ResetVr360View() {
+    std::lock_guard<std::mutex> lk(m_vlcCfgLock);
+    m_vlcConfig.vrYawDeg = 0.0f;
+    m_vlcConfig.vrPitchDeg = 0.0f;
+    m_vlcConfig.vrFovDeg = 90.0f;
+}
+
+bool CVideoRenderer::IsVr360Enabled() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_vlcCfgLock));
+    return m_vlcConfig.vr360Enabled;
+}
+
+void CVideoRenderer::ApplyVlcHueGamma(uint8_t* pData, int width, int height) {
+    VlcVideoConfig cfg = GetVlcVideoConfig();
+    bool needHue = fabsf(cfg.hueDegrees) > 0.5f;
+    bool needGamma = fabsf(cfg.gamma - 1.0f) > 0.01f;
+    if (!needHue && !needGamma) return;
+
+    if (needGamma && fabsf(m_cachedGamma - cfg.gamma) > 0.005f) {
+        float invG = 1.0f / (std::max)(0.25f, cfg.gamma);
+        for (int i = 0; i < 256; ++i) {
+            float v = powf((float)i / 255.0f, invG) * 255.0f;
+            m_gammaLut[i] = (uint8_t)(std::max)(0, (std::min)(255, (int)(v + 0.5f)));
+        }
+        m_cachedGamma = cfg.gamma;
+    }
+
+    float rad = cfg.hueDegrees * 3.14159265f / 180.0f;
+    float cosA = cosf(rad), sinA = sinf(rad);
+    // Standard 3x3 luminance-preserving RGB hue rotation matrix
+    float m00 = 0.213f + cosA * 0.787f - sinA * 0.213f;
+    float m01 = 0.715f - cosA * 0.715f - sinA * 0.715f;
+    float m02 = 0.072f - cosA * 0.072f + sinA * 0.928f;
+    float m10 = 0.213f - cosA * 0.213f + sinA * 0.143f;
+    float m11 = 0.715f + cosA * 0.285f + sinA * 0.140f;
+    float m12 = 0.072f - cosA * 0.072f - sinA * 0.283f;
+    float m20 = 0.213f - cosA * 0.213f - sinA * 0.787f;
+    float m21 = 0.715f - cosA * 0.715f + sinA * 0.715f;
+    float m22 = 0.072f + cosA * 0.928f + sinA * 0.072f;
+
+    int total = width * height;
+    for (int i = 0; i < total; ++i) {
+        uint8_t* px = pData + (size_t)i * 4;
+        int b = px[0], g = px[1], r = px[2];
+        if (needGamma) {
+            b = m_gammaLut[b]; g = m_gammaLut[g]; r = m_gammaLut[r];
+        }
+        if (needHue) {
+            int nr = (int)(r * m00 + g * m01 + b * m02);
+            int ng = (int)(r * m10 + g * m11 + b * m12);
+            int nb = (int)(r * m20 + g * m21 + b * m22);
+            r = (std::max)(0, (std::min)(255, nr));
+            g = (std::max)(0, (std::min)(255, ng));
+            b = (std::max)(0, (std::min)(255, nb));
+        }
+        px[0] = (uint8_t)b; px[1] = (uint8_t)g; px[2] = (uint8_t)r;
+    }
+}
+
+void CVideoRenderer::ApplyTrueTheaterSuite(uint8_t* pData, int width, int height) {
+    TrueTheaterConfig cfg = GetTrueTheaterConfig();
+    if (!cfg.enabled) return;
+    if (!cfg.hdrEnabled && !cfg.colorEnabled && !cfg.lightingEnabled && !cfg.hdEnabled && !cfg.denoiseEnabled) return;
+
+    const int startX = cfg.splitCompare ? (width / 2) : 0;
+    const size_t totalBytes = (size_t)width * height * 4;
+
+    // 1. Spatial pass: TrueTheater Denoise or TrueTheater HD (Edge-Directed Super-Resolution Detail)
+    if ((cfg.denoiseEnabled || cfg.hdEnabled) && width >= 16 && height >= 16) {
+        if (m_ttTempBuf.size() != totalBytes) m_ttTempBuf.resize(totalBytes);
+        memcpy(m_ttTempBuf.data(), pData, totalBytes);
+        const uint8_t* src = m_ttTempBuf.data();
+        const float hdGain = cfg.hdEnabled ? (0.35f + 0.85f * (cfg.hdStrength / 100.0f)) : 0.0f;
+
+        for (int y = 1; y < height - 1; ++y) {
+            const uint8_t* rP = src + (size_t)(y - 1) * width * 4;
+            const uint8_t* rC = src + (size_t)y * width * 4;
+            const uint8_t* rN = src + (size_t)(y + 1) * width * 4;
+            uint8_t* dRow = pData + (size_t)y * width * 4;
+            int x0 = (std::max)(1, startX);
+            for (int x = x0; x < width - 1; ++x) {
+                int o = x * 4;
+                for (int c = 0; c < 3; ++c) {
+                    int center = rC[o + c];
+                    int avg4 = (rP[o + c] + rN[o + c] + rC[o - 4 + c] + rC[o + 4 + c]) >> 2;
+                    int val = center;
+                    if (cfg.denoiseEnabled) {
+                        int diff = abs(center - avg4);
+                        if (diff < 18) {
+                            val = (center * 5 + avg4 * 3) >> 3;
+                        }
+                    }
+                    if (cfg.hdEnabled) {
+                        // TrueTheater HD: edge-aware adaptive micro-contrast detail lift (suppresses noise halo)
+                        int detail = val - avg4;
+                        if (abs(detail) >= 3 && abs(detail) <= 64) {
+                            val = val + (int)(detail * hdGain);
+                        }
+                    }
+                    dRow[o + c] = (uint8_t)(std::max)(0, (std::min)(255, val));
+                }
+            }
+        }
+    }
+
+    // 2. Per-pixel tone & color pass: TrueTheater Lighting (CLEV) + TrueTheater HDR + TrueTheater Color
+    if (cfg.lightingEnabled || cfg.hdrEnabled || cfg.colorEnabled) {
+        // Compute frame average luma for adaptive CLEV shadow lift
+        int avgLum = 128;
+        if (cfg.lightingEnabled) {
+            int64_t lSum = 0; int cnt = 0;
+            int stepY = (std::max)(1, height / 32);
+            int stepX = (std::max)(1, width / 32);
+            for (int y = 0; y < height; y += stepY) {
+                const uint8_t* row = pData + (size_t)y * width * 4;
+                for (int x = startX; x < width; x += stepX) {
+                    const uint8_t* p = row + (size_t)x * 4;
+                    lSum += (p[2] * 77 + p[1] * 150 + p[0] * 29) >> 8;
+                    cnt++;
+                }
+            }
+            if (cnt > 0) avgLum = (int)(lSum / cnt);
+        }
+
+        // Build fast 256-entry luminance curve for CLEV Lighting + TrueTheater HDR
+        uint8_t ttLut[256];
+        const float lightK = cfg.lightingEnabled ? (cfg.lightingStrength / 100.0f) : 0.0f;
+        const float shadowLift = (avgLum < 110) ? ((110.0f - avgLum) / 110.0f * 0.28f * lightK) : (0.08f * lightK);
+        for (int i = 0; i < 256; ++i) {
+            float v = (float)i / 255.0f;
+            if (cfg.lightingEnabled) {
+                // Shadow recovery + gentle S-curve micro-contrast
+                v = v + shadowLift * (1.0f - v) * sqrtf(v);
+                float s = v * v * (3.0f - 2.0f * v);
+                v = v * (1.0f - 0.25f * lightK) + s * (0.25f * lightK);
+            }
+            if (cfg.hdrEnabled) {
+                // TrueTheater HDR: expand dynamic range with crisp specular pop and deep blacks
+                float expV = powf((std::max)(0.0f, (std::min)(1.0f, v)), 1.08f) * 1.18f;
+                v = expV / (1.0f + 0.18f * expV);
+                if (v > 0.72f) v = 0.72f + (v - 0.72f) * 1.14f;
+            }
+            int out = (int)(v * 255.0f + 0.5f);
+            ttLut[i] = (uint8_t)(std::max)(0, (std::min)(255, out));
+        }
+
+        const float colorBoostBase = cfg.colorEnabled ? (1.0f + 0.52f * (cfg.colorStrength / 100.0f)) : 1.0f;
+        const float hdrGamutBoost = cfg.hdrEnabled ? 1.14f : 1.0f;
+
+        for (int y = 0; y < height; ++y) {
+            uint8_t* row = pData + (size_t)y * width * 4;
+            for (int x = startX; x < width; ++x) {
+                uint8_t* p = row + (size_t)x * 4;
+                int b = ttLut[p[0]];
+                int g = ttLut[p[1]];
+                int r = ttLut[p[2]];
+
+                if (cfg.colorEnabled || cfg.hdrEnabled) {
+                    int l = (r * 77 + g * 150 + b * 29) >> 8;
+                    float boost = colorBoostBase * hdrGamutBoost;
+                    // TrueTheater Color Skin-Tone Protection: damp saturation boost in human skin hue band
+                    if (cfg.colorEnabled && r > 75 && g > 40 && b > 20 && r > g && g > b && (r - b) > 15 && (r - g) < 85) {
+                        boost = 1.0f + (boost - 1.0f) * 0.25f;
+                    }
+                    r = (std::max)(0, (std::min)(255, l + (int)((r - l) * boost)));
+                    g = (std::max)(0, (std::min)(255, l + (int)((g - l) * boost)));
+                    b = (std::max)(0, (std::min)(255, l + (int)((b - l) * boost)));
+                }
+                p[0] = (uint8_t)b; p[1] = (uint8_t)g; p[2] = (uint8_t)r;
+            }
+        }
+    }
+}
+
+void CVideoRenderer::RenderVr360Projection(const uint8_t* src, int w, int h, const VlcVideoConfig& cfg, std::vector<uint8_t>& outBuf) {
+    if (!src || w < 32 || h < 16) return;
+    outBuf.resize((size_t)w * h * 4);
+
+    // Precompute camera orientation basis (yaw around Y, pitch around X)
+    const float PI = 3.14159265f;
+    const float yaw = cfg.vrYawDeg * PI / 180.0f;
+    const float pitch = cfg.vrPitchDeg * PI / 180.0f;
+    const float cosY = cosf(yaw), sinY = sinf(yaw);
+    const float cosP = cosf(pitch), sinP = sinf(pitch);
+
+    const float aspect = (float)w / (float)h;
+    const float tanHalfH = tanf((cfg.vrFovDeg * 0.5f) * PI / 180.0f);
+    const float tanHalfV = tanHalfH / (std::max)(0.4f, aspect);
+    const float invW = 2.0f / (float)w;
+    const float invH = 2.0f / (float)h;
+    const float inv2Pi = 1.0f / (2.0f * PI);
+    const float invPi = 1.0f / PI;
+
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(outBuf.data());
+
+    // Fast 2x2 step when >1080p to keep 60fps silky smooth on CPU
+    int step = (w >= 1920) ? 2 : 1;
+    for (int y = 0; y < h; y += step) {
+        float ny = (1.0f - (y + 0.5f) * invH) * tanHalfV;
+        uint32_t* dRow = dst32 + (size_t)y * w;
+        for (int x = 0; x < w; x += step) {
+            float nx = ((x + 0.5f) * invW - 1.0f) * tanHalfH;
+            // Camera ray (nx, ny, 1.0) -> rotate by pitch then yaw
+            float ry = ny * cosP + 1.0f * sinP;
+            float rz = -ny * sinP + 1.0f * cosP;
+            float wx = nx * cosY + rz * sinY;
+            float wz = -nx * sinY + rz * cosY;
+            float wy = ry;
+
+            float len = sqrtf(wx * wx + wy * wy + wz * wz);
+            float lon = atan2f(wx, wz);                       // -pi..pi
+            float lat = asinf((std::max)(-1.0f, (std::min)(1.0f, wy / (len + 1e-6f)))); // -pi/2..pi/2
+
+            float u = (lon * inv2Pi + 0.5f) * (float)(w - 1);
+            float v = (0.5f - lat * invPi) * (float)(h - 1);
+            int sx = ((int)u % w + w) % w;
+            int sy = (std::max)(0, (std::min)(h - 1, (int)v));
+            uint32_t px = src32[(size_t)sy * w + sx];
+            dRow[x] = px;
+            if (step == 2) {
+                if (x + 1 < w) dRow[x + 1] = px;
+                if (y + 1 < h) {
+                    dst32[(size_t)(y + 1) * w + x] = px;
+                    if (x + 1 < w) dst32[(size_t)(y + 1) * w + x + 1] = px;
+                }
+            }
+        }
+    }
+}
+
+void CVideoRenderer::DrawTrueTheaterAndVlcOverlays(HDC hdc, const RECT& viewRect) {
+    int vw = viewRect.right - viewRect.left;
+    int vh = viewRect.bottom - viewRect.top;
+    if (vw < 120 || vh < 80) return;
+
+    TrueTheaterConfig tt = GetTrueTheaterConfig();
+    if (tt.enabled && tt.splitCompare) {
+        int midX = (viewRect.left + viewRect.right) / 2;
+        HPEN hDiv = CreatePen(PS_SOLID, 2, RGB(255, 195, 0));
+        HGDIOBJ oldP = SelectObject(hdc, hDiv);
+        MoveToEx(hdc, midX, viewRect.top, nullptr);
+        LineTo(hdc, midX, viewRect.bottom);
+        SelectObject(hdc, oldP);
+        DeleteObject(hDiv);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HFONT hF = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(hdc, hF);
+        RECT rL = { viewRect.left + 12, viewRect.bottom - 34, midX - 12, viewRect.bottom - 10 };
+        RECT rR = { midX + 12, viewRect.bottom - 34, viewRect.right - 12, viewRect.bottom - 10 };
+        SetTextColor(hdc, RGB(220, 225, 232));
+        DrawTextW(hdc, L"ORIGINAL", -1, &rL, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, RGB(255, 210, 50));
+        DrawTextW(hdc, L"PowerDVD TrueTheater", -1, &rR, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldF);
+        DeleteObject(hF);
+    }
+
+    VlcVideoConfig vlc = GetVlcVideoConfig();
+    if (vlc.vr360Enabled) {
+        wchar_t vrBuf[96];
+        swprintf_s(vrBuf, L"360\x00B0 VR  Yaw:%+.0f\x00B0  Pitch:%+.0f\x00B0  FOV:%.0f\x00B0  (Drag to Look)",
+            vlc.vrYawDeg, vlc.vrPitchDeg, vlc.vrFovDeg);
+        SetBkMode(hdc, TRANSPARENT);
+        HFONT hF = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(hdc, hF);
+        RECT r = { viewRect.left + 12, viewRect.top + 40, viewRect.right - 12, viewRect.top + 62 };
+        SetTextColor(hdc, RGB(0, 230, 255));
+        DrawTextW(hdc, vrBuf, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldF);
+        DeleteObject(hF);
+    }
+
+    if (vlc.marqueeEnabled && !vlc.marqueeText.empty()) {
+        // Expand VLC-style %H, %M, %S, %Y, %m, %d time tokens
+        SYSTEMTIME st; GetLocalTime(&st);
+        std::wstring txt = vlc.marqueeText;
+        auto repl = [&](const wchar_t* tok, const wchar_t* val) {
+            size_t pos = 0;
+            while ((pos = txt.find(tok, pos)) != std::wstring::npos) {
+                txt.replace(pos, wcslen(tok), val);
+                pos += wcslen(val);
+            }
+        };
+        wchar_t tH[8], tM[8], tS[8], tY[8], tMo[8], tD[8];
+        swprintf_s(tH, L"%02d", st.wHour);
+        swprintf_s(tM, L"%02d", st.wMinute);
+        swprintf_s(tS, L"%02d", st.wSecond);
+        swprintf_s(tY, L"%04d", st.wYear);
+        swprintf_s(tMo, L"%02d", st.wMonth);
+        swprintf_s(tD, L"%02d", st.wDay);
+        repl(L"%H", tH); repl(L"%M", tM); repl(L"%S", tS);
+        repl(L"%Y", tY); repl(L"%m", tMo); repl(L"%d", tD);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HFONT hF = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(hdc, hF);
+        UINT flags = DT_SINGLELINE;
+        RECT r = { viewRect.left + 16, viewRect.top + 14, viewRect.right - 16, viewRect.bottom - 14 };
+        if (vlc.marqueePos == 1) flags |= DT_RIGHT | DT_TOP;
+        else if (vlc.marqueePos == 2) flags |= DT_LEFT | DT_BOTTOM;
+        else if (vlc.marqueePos == 3) flags |= DT_RIGHT | DT_BOTTOM;
+        else flags |= DT_LEFT | DT_TOP;
+
+        // Subtle drop shadow + crisp white foreground
+        RECT rSh = { r.left + 1, r.top + 1, r.right + 1, r.bottom + 1 };
+        SetTextColor(hdc, RGB(0, 0, 0));
+        DrawTextW(hdc, txt.c_str(), -1, &rSh, flags);
+        SetTextColor(hdc, RGB(245, 248, 255));
+        DrawTextW(hdc, txt.c_str(), -1, &r, flags);
+        SelectObject(hdc, oldF);
+        DeleteObject(hF);
+    }
 }

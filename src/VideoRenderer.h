@@ -140,6 +140,50 @@ struct SvpTelemetry {
     bool outerLightActive = false;
 };
 
+// CyberLink PowerDVD TrueTheater Multi-Stage Video Suite
+struct TrueTheaterConfig {
+    bool enabled = false;          // Master TrueTheater toggle
+    bool hdrEnabled = false;       // TrueTheater HDR (SDR->HDR luminance + BT.2020 boost)
+    bool colorEnabled = false;     // TrueTheater Color (skin-tone-preserving vibrancy)
+    int  colorStrength = 55;       // 0..100%
+    bool lightingEnabled = false;  // TrueTheater Lighting / CLEV (adaptive shadow/contrast)
+    int  lightingStrength = 55;    // 0..100%
+    bool hdEnabled = false;        // TrueTheater HD (edge-directed super-resolution detail)
+    int  hdStrength = 50;          // 0..100%
+    bool denoiseEnabled = false;   // TrueTheater Video Noise Reduction
+    bool splitCompare = false;     // Split-screen compare (Left: Original | Right: TrueTheater)
+};
+
+// VLC Feature Parity: Video Crop, Hue/Gamma, 360 VR Equirectangular Viewer & Marquee
+enum VlcCropMode {
+    VLC_CROP_ORIGINAL = 0,
+    VLC_CROP_16_9,
+    VLC_CROP_16_10,
+    VLC_CROP_4_3,
+    VLC_CROP_235_1,
+    VLC_CROP_239_1,
+    VLC_CROP_1_1,
+    VLC_CROP_CUSTOM,
+    VLC_CROP_COUNT
+};
+
+struct VlcVideoConfig {
+    float hueDegrees = 0.0f;       // -180..+180 deg
+    float gamma = 1.0f;            // 0.25..3.00
+    VlcCropMode cropMode = VLC_CROP_ORIGINAL;
+    int cropTop = 0;
+    int cropBottom = 0;
+    int cropLeft = 0;
+    int cropRight = 0;
+    bool vr360Enabled = false;     // Interactive 360-degree equirectangular VR viewer
+    float vrYawDeg = 0.0f;         // -180..+180 deg
+    float vrPitchDeg = 0.0f;       // -85..+85 deg
+    float vrFovDeg = 90.0f;        // 45..120 deg
+    bool marqueeEnabled = false;   // Live text / timestamp overlay
+    std::wstring marqueeText = L"StarPlayer %H:%M:%S";
+    int marqueePos = 0;            // 0=TopLeft, 1=TopRight, 2=BottomLeft, 3=BottomRight
+};
+
 class CVideoRenderer {
 private:
     HWND m_hwnd;
@@ -251,6 +295,16 @@ private:
     std::atomic<bool> m_cubeLutEnabled;
     std::atomic<bool> m_scopesVisible;
 
+    // v2.6.0: CyberLink PowerDVD TrueTheater Suite & VLC Video/360 VR/Marquee
+    TrueTheaterConfig m_ttConfig;
+    std::mutex m_ttCfgLock;
+    std::vector<uint8_t> m_ttTempBuf;
+    VlcVideoConfig m_vlcConfig;
+    std::mutex m_vlcCfgLock;
+    std::vector<uint8_t> m_vrOutBuf;
+    uint8_t m_gammaLut[256];
+    float m_cachedGamma;
+
 public:
     CVideoRenderer();
     ~CVideoRenderer();
@@ -359,7 +413,24 @@ public:
     void ToggleVideoScopes() { m_scopesVisible = !m_scopesVisible.load(); }
     bool IsVideoScopesVisible() const { return m_scopesVisible.load(); }
 
+    // v2.6.0: CyberLink PowerDVD TrueTheater Suite API
+    void SetTrueTheaterConfig(const TrueTheaterConfig& cfg);
+    TrueTheaterConfig GetTrueTheaterConfig() const;
+
+    // v2.6.0: VLC Video Effects (Hue, Gamma, Crop, 360 VR, Marquee) API
+    void SetVlcVideoConfig(const VlcVideoConfig& cfg);
+    VlcVideoConfig GetVlcVideoConfig() const;
+    const wchar_t* CycleVlcCropMode();
+    static const wchar_t* GetVlcCropModeName(VlcCropMode m);
+    void AdjustVr360View(float dYaw, float dPitch, float dFov = 0.0f);
+    void ResetVr360View();
+    bool IsVr360Enabled() const;
+
 private:
+    void ApplyTrueTheaterSuite(uint8_t* pData, int width, int height);
+    void ApplyVlcHueGamma(uint8_t* pData, int width, int height);
+    void RenderVr360Projection(const uint8_t* src, int w, int h, const VlcVideoConfig& cfg, std::vector<uint8_t>& outBuf);
+    void DrawTrueTheaterAndVlcOverlays(HDC hdc, const RECT& viewRect);
     void RebuildHdrLut(HdrToneMapMode mode, float peakNits, int trc);
     void ApplyHdrToneMapping(uint8_t* pData, int width, int height, int trc);
     void ApplyCubeLut(uint8_t* pData, int width, int height);

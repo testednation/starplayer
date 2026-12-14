@@ -172,12 +172,13 @@ bool CStarWicDecoder::MatchesSupportedMagic(const uint8_t* h, size_t len) {
 
     // WebP: "RIFF....WEBP"
     if (len >= 12 && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WEBP", 4) == 0) return true;
-    // ISOBMFF: AVIF / HEIC / HEIF ("....ftyp" + brand)
+    // ISOBMFF: AVIF / HEIC / HEIF / Canon CR3 ("....ftyp" + brand)
     if (len >= 12 && memcmp(h + 4, "ftyp", 4) == 0) {
         if (memcmp(h + 8, "avif", 4) == 0 || memcmp(h + 8, "avis", 4) == 0 ||
             memcmp(h + 8, "heic", 4) == 0 || memcmp(h + 8, "heix", 4) == 0 ||
             memcmp(h + 8, "hevc", 4) == 0 || memcmp(h + 8, "hevx", 4) == 0 ||
-            memcmp(h + 8, "mif1", 4) == 0 || memcmp(h + 8, "msf1", 4) == 0)
+            memcmp(h + 8, "mif1", 4) == 0 || memcmp(h + 8, "msf1", 4) == 0 ||
+            memcmp(h + 8, "crx ", 4) == 0)
             return true;
     }
     // JPEG XL: codestream FF 0A or container 00 00 00 0C 4A 58 4C 20 0D 0A 87 0A
@@ -186,21 +187,44 @@ bool CStarWicDecoder::MatchesSupportedMagic(const uint8_t* h, size_t len) {
         memcmp(h + 4, "JXL ", 4) == 0) return true;
     // OpenEXR: 76 2F 31 01
     if (h[0] == 0x76 && h[1] == 0x2F && h[2] == 0x31 && h[3] == 0x01) return true;
+    // DPX / Cineon: "SDPX", "XPDS", or 80 2A 5F D7
+    if (memcmp(h, "SDPX", 4) == 0 || memcmp(h, "XPDS", 4) == 0) return true;
+    if (h[0] == 0x80 && h[1] == 0x2A && h[2] == 0x5F && h[3] == 0xD7) return true;
     // QOI: "qoif"
     if (memcmp(h, "qoif", 4) == 0) return true;
-    // Photoshop PSD: "8BPS"
+    // Photoshop PSD / PSB: "8BPS"
     if (memcmp(h, "8BPS", 4) == 0) return true;
     // DirectDraw Surface DDS: "DDS "
     if (memcmp(h, "DDS ", 4) == 0) return true;
+    // Khronos KTX texture: AB 4B 54 58 20
+    if (len >= 5 && h[0] == 0xAB && h[1] == 0x4B && h[2] == 0x54 && h[3] == 0x58 && h[4] == 0x20) return true;
     // Radiance HDR: "#?RADIANCE" or "#?RGBE"
     if (len >= 10 && memcmp(h, "#?RADIANCE", 10) == 0) return true;
     if (len >= 6 && memcmp(h, "#?RGBE", 6) == 0) return true;
-    // JPEG 2000: 00 00 00 0C 6A 50 20 20
+    // JPEG 2000 container (00 00 00 0C 6A 50 20 20) or raw J2K codestream (FF 4F FF 51)
     if (len >= 12 && h[0] == 0x00 && h[1] == 0x00 && h[2] == 0x00 && h[3] == 0x0C &&
         memcmp(h + 4, "jP  ", 4) == 0) return true;
-    // Netpbm: P4 / P5 / P6 / P7 followed by whitespace
-    if (h[0] == 'P' && (h[1] >= '4' && h[1] <= '7') &&
+    if (h[0] == 0xFF && h[1] == 0x4F && h[2] == 0xFF && h[3] == 0x51) return true;
+    // Netpbm & Portable FloatMap: P1..P7, PF, Pf followed by whitespace
+    if (h[0] == 'P' && ((h[1] >= '1' && h[1] <= '7') || h[1] == 'F' || h[1] == 'f') &&
         (h[2] == '\n' || h[2] == '\r' || h[2] == ' ' || h[2] == '\t')) return true;
+    // Silicon Graphics SGI: 01 DA
+    if (h[0] == 0x01 && h[1] == 0xDA && (h[2] == 0 || h[2] == 1)) return true;
+    // Sun Raster: 59 A6 6A 95
+    if (h[0] == 0x59 && h[1] == 0xA6 && h[2] == 0x6A && h[3] == 0x95) return true;
+    // ZSoft PCX: 0A (00|02|03|04|05) 01
+    if (h[0] == 0x0A && (h[1] <= 5) && h[2] == 0x01) return true;
+    // FITS Astronomy Image: "SIMPLE  ="
+    if (len >= 9 && memcmp(h, "SIMPLE  =", 9) == 0) return true;
+    // Amiga IFF / ILBM: "FORM....ILBM" or "FORM....PBM "
+    if (len >= 12 && memcmp(h, "FORM", 4) == 0 && (memcmp(h + 8, "ILBM", 4) == 0 || memcmp(h + 8, "PBM ", 4) == 0)) return true;
+    // Camera RAW proprietary headers (Olympus ORF, Panasonic RW2, Fujifilm RAF, Sigma X3F)
+    if (memcmp(h, "IIRO", 4) == 0 || memcmp(h, "IIRS", 4) == 0) return true;
+    if (h[0] == 'I' && h[1] == 'I' && h[2] == 0x55 && h[3] == 0x00) return true;
+    if (len >= 15 && memcmp(h, "FUJIFILMCCD-RAW", 15) == 0) return true;
+    if (memcmp(h, "FOVb", 4) == 0) return true;
+    // XPM: "/* XPM */"
+    if (len >= 9 && memcmp(h, "/* XPM */", 9) == 0) return true;
 
     return false;
 }
@@ -379,7 +403,7 @@ IFACEMETHODIMP CStarWicDecoder::Initialize(IStream* pIStream, WICDecodeOptions) 
     if (FAILED(hr)) return hr;
 
     std::vector<uint8_t> data;
-    const size_t MAX_IMAGE_BYTES = 128 * 1024 * 1024; // 128 MB safety cap
+    const size_t MAX_IMAGE_BYTES = 256 * 1024 * 1024; // 256 MB safety cap (16-bit EXR/PSD/RAW)
     uint8_t chunk[65536];
     ULONG cbRead = 0;
     while (SUCCEEDED(pIStream->Read(chunk, sizeof(chunk), &cbRead)) && cbRead > 0) {

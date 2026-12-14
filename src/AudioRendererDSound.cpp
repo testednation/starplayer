@@ -153,13 +153,13 @@ void CAudioRendererDSound::SetMuted(bool muted) {
 }
 
 void CAudioRendererDSound::SetVolume(float vol) {
-    m_volume = (std::max)(0.0f, (std::min)(1.0f, vol));
+    m_volume = (std::max)(0.0f, (std::min)(2.0f, vol));
     if (!m_pSecondary) return;
     if (m_isMuted || m_volume.load() <= 0.001f) {
         m_pSecondary->SetVolume(DSBVOLUME_MIN);
     } else {
         // DirectSound volume is in hundredths of decibels: 0 (max) to -10000 (silence)
-        float v = m_volume.load();
+        float v = (std::min)(1.0f, m_volume.load());
         long dsVol = (long)(2000.0f * log10f(v));
         dsVol = (std::max)((long)DSBVOLUME_MIN, (std::min)((long)DSBVOLUME_MAX, dsVol));
         m_pSecondary->SetVolume(dsVol);

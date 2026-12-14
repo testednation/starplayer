@@ -59,6 +59,8 @@ sources = [
     r"src\App\TaskbarPlayerBar.cpp",
     r"src\App\JplaySettingsDialog.cpp",
     r"src\App\SvpControlDialog.cpp",
+    r"src\App\TrueTheaterDialog.cpp",
+    r"src\App\VlcEffectsDialog.cpp",
     r"src\App\SmartLibraryDialog.cpp",
     r"src\App\BatchTranscoderDialog.cpp",
     r"src\App\RemoteControlServer.cpp",

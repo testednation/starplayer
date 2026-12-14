@@ -60,6 +60,11 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_globalHotkeysEnabled(false), m_autoSkipIntroCredits(false),
       m_smartDeviceAutoSwitch(false), m_lastDevCheckTick(0),
       m_uiTimerMs(40),
+      m_tvCinemaMode(false),
+      m_sayItAgainActive(false),
+      m_sayItAgainEndTick(0),
+      m_sayItAgainPrevDialogue(false),
+      m_sayItAgainPrevSubs(true),
       m_isDraggingCanvas(false),
       m_isBossHidden(false), m_bossPrePaused(false), m_bossPreVolume(1.0f) {
     ZeroMemory(&m_dragLastMouse, sizeof(m_dragLastMouse));
@@ -163,6 +168,12 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
         m_remoteServer.SetFrameProvider([this](std::vector<uint8_t>& outJpeg) -> bool {
             return m_playerEngine.GetVideoRenderer()->CaptureSvpCastJpeg(outJpeg, 854);
         });
+    }
+
+    // Load persisted CyberLink PowerDVD TrueTheater Video & Audio settings
+    {
+        TrueTheaterFullConfig ttCfg = CTrueTheaterDialog::LoadFromRegistry();
+        ApplyTrueTheaterFullConfig(ttCfg, false);
     }
 
     // Initialize true In-Taskbar Player Bar (@MAX Tray Player style)
@@ -1275,6 +1286,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
     case 'P':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+P: CyberLink PowerDVD TrueTheater Suite
+            ShowTrueTheaterDialog();
+            return true;
+        }
         if (isCtrlDown) {
             const wchar_t* shaderName = m_playerEngine.GetVideoRenderer()->CyclePixelShader();
             std::wstring osd = L"Pixel Shader: ";
@@ -1557,6 +1572,16 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         break;
 
     case 'C':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+C: PowerDVD TV / 10-Foot Cinema Mode
+            TogglePowerDvdTvMode();
+            return true;
+        }
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt+C: VLC Cycle Video Crop Preset
+            const wchar_t* cname = m_playerEngine.GetVideoRenderer()->CycleVlcCropMode();
+            m_uiOverlay.ShowOSD(std::wstring(L"VLC Crop: ") + cname);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         if (isCtrlDown) {
             if (isShiftDown) {
                 CopyFileToClipboard();
@@ -1624,6 +1649,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'E':
+        if (isCtrlDown && isShiftDown) { // Ctrl+Shift+E: VLC Video/Audio Effects, 360 VR & Sync
+            ShowVlcEffectsDialog();
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0 && isCtrlDown) { // Ctrl+Alt+E: JPEG snapshot
             std::wstring saved;
             if (m_playerEngine.CaptureSnapshotEx(saved, true)) {
@@ -1681,6 +1710,13 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'L':
+        if (isCtrlDown && isShiftDown && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+            // Keep Ctrl+Shift+L for Palindrome Loop; use Ctrl+Alt+L for VLC Messages & MFT/WIC Log
+        }
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+L: VLC Messages & Codec Log
+            ShowVlcMessagesLog();
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + L: Smart Media Library
             ShowSmartLibraryDialog();
             return true;
@@ -1793,6 +1829,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case VK_BACK:
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt+Backspace: PowerDVD Say-It-Again (-6s + Dialogue Boost)
+            TriggerPowerDvdSayItAgain();
+            return true;
+        }
         m_playerEngine.SetSpeed(1.0f);
         m_uiOverlay.ShowOSD(L"Speed 1.0x");
         m_uiOverlay.SetVisible(true);
@@ -2519,6 +2559,108 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7428: LaunchSvpCode(60); return 0;
         case 7429: LaunchSvpCode(120); return 0;
         case 7430: OpenSvpCastLanStream(); return 0;
+        // v2.6.0 CyberLink PowerDVD TrueTheater Suite & VLC Feature Parity Commands
+        case 7450: ShowTrueTheaterDialog(); return 0;
+        case 7451: {
+            TrueTheaterFullConfig c = CTrueTheaterDialog::LoadFromRegistry();
+            c.video = m_playerEngine.GetVideoRenderer()->GetTrueTheaterConfig();
+            c.video.enabled = !c.video.enabled;
+            if (c.video.enabled && !c.video.hdrEnabled && !c.video.colorEnabled && !c.video.lightingEnabled && !c.video.hdEnabled) {
+                c.video.colorEnabled = true; c.video.lightingEnabled = true; c.video.hdEnabled = true;
+            }
+            c.audioEnv = m_playerEngine.GetTrueTheaterAudioEnv();
+            c.bassBoost = m_playerEngine.IsTrueTheaterBassEnabled();
+            c.vocalClarifier = m_playerEngine.IsDialogueClarifierEnabled();
+            c.virtualSurround = m_playerEngine.IsVirtualSurroundEnabled();
+            ApplyTrueTheaterFullConfig(c, true);
+            return 0;
+        }
+        case 7452: case 7453: case 7454: case 7455: case 7456: case 7457: {
+            TrueTheaterFullConfig c;
+            c.video = m_playerEngine.GetVideoRenderer()->GetTrueTheaterConfig();
+            c.video.enabled = true;
+            if (cmdId == 7452) c.video.hdrEnabled = !c.video.hdrEnabled;
+            else if (cmdId == 7453) c.video.colorEnabled = !c.video.colorEnabled;
+            else if (cmdId == 7454) c.video.lightingEnabled = !c.video.lightingEnabled;
+            else if (cmdId == 7455) c.video.hdEnabled = !c.video.hdEnabled;
+            else if (cmdId == 7456) c.video.denoiseEnabled = !c.video.denoiseEnabled;
+            else if (cmdId == 7457) c.video.splitCompare = !c.video.splitCompare;
+            c.audioEnv = m_playerEngine.GetTrueTheaterAudioEnv();
+            c.bassBoost = m_playerEngine.IsTrueTheaterBassEnabled();
+            c.vocalClarifier = m_playerEngine.IsDialogueClarifierEnabled();
+            c.virtualSurround = m_playerEngine.IsVirtualSurroundEnabled();
+            ApplyTrueTheaterFullConfig(c, true);
+            return 0;
+        }
+        case 7458:
+            m_playerEngine.ToggleTrueTheaterBass();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsTrueTheaterBassEnabled() ? L"TrueTheater Bass Boost: ON (+5.5 dB)" : L"TrueTheater Bass Boost: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7460: case 7461: case 7462: case 7463: case 7464: {
+            TrueTheaterAudioEnv env = (TrueTheaterAudioEnv)(cmdId - 7460);
+            m_playerEngine.SetTrueTheaterAudioEnv(env);
+            m_uiOverlay.ShowOSD(std::wstring(L"TrueTheater Audio Environment: ") + CAudioRenderer::GetTrueTheaterAudioEnvName(env));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7465: TriggerPowerDvdSayItAgain(); return 0;
+        case 7466: TogglePowerDvdTvMode(); return 0;
+        case 7467: OpenDvdBlurayDiscOrIso(); return 0;
+        case 7468: OpenVlcCaptureDevice(); return 0;
+        case 7470: ShowVlcEffectsDialog(); return 0;
+        case 7471: case 7472: case 7473: case 7474: case 7475: case 7476: case 7477: {
+            VlcVideoConfig vc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+            vc.cropMode = (VlcCropMode)(cmdId - 7471);
+            m_playerEngine.GetVideoRenderer()->SetVlcVideoConfig(vc);
+            m_uiOverlay.ShowOSD(std::wstring(L"VLC Crop: ") + CVideoRenderer::GetVlcCropModeName(vc.cropMode));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7478: {
+            VlcVideoConfig vc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+            vc.vr360Enabled = !vc.vr360Enabled;
+            m_playerEngine.GetVideoRenderer()->SetVlcVideoConfig(vc);
+            m_uiOverlay.ShowOSD(vc.vr360Enabled ? L"VLC 360\x00B0 VR Viewer: ON (Drag Mouse to Look, Ctrl+Wheel FOV)" : L"VLC 360\x00B0 VR Viewer: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7479:
+            m_playerEngine.GetVideoRenderer()->ResetVr360View();
+            m_uiOverlay.ShowOSD(L"360\x00B0 VR Camera Reset (Yaw 0\x00B0, Pitch 0\x00B0, FOV 90\x00B0)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7480: {
+            VlcVideoConfig vc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+            vc.marqueeEnabled = !vc.marqueeEnabled;
+            m_playerEngine.GetVideoRenderer()->SetVlcVideoConfig(vc);
+            m_uiOverlay.ShowOSD(vc.marqueeEnabled ? L"VLC Marquee Overlay: ON" : L"VLC Marquee Overlay: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7481: case 7482: case 7483: case 7484: case 7485: {
+            AudioStereoMode sm = (AudioStereoMode)(cmdId - 7481);
+            m_playerEngine.SetStereoMode(sm);
+            m_uiOverlay.ShowOSD(std::wstring(L"VLC Stereo Mode: ") + CAudioRenderer::GetStereoModeName(sm));
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case 7486:
+            m_playerEngine.ToggleAudioCompressor();
+            m_uiOverlay.ShowOSD(m_playerEngine.IsAudioCompressorEnabled() ? L"VLC Dynamic Range Compressor: ON" : L"VLC Dynamic Range Compressor: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7487: ShowVlcMessagesLog(); return 0;
+        case 7488:
+            m_playerEngine.SetVolume(1.5f);
+            m_uiOverlay.ShowOSD(L"VLC Volume Over-Amp: 150%");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
+        case 7489:
+            m_playerEngine.SetVolume(2.0f);
+            m_uiOverlay.ShowOSD(L"VLC Volume Over-Amp: 200% (Max Soft-Clipped)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
         case 7260: LaunchBatchTranscoder(); return 0;
         case 7261: ToggleRemoteControlServer(); return 0;
         case 7262: JoinWatchPartyPrompt(); return 0;
@@ -2889,7 +3031,15 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
     case WM_TIMER: {
         if (wParam == APP_TIMER_UI) {
             if (m_jplayHibernateActive) {
-                UpdateKeepAwakeState();
+                // PowerDVD Say-It-Again temporary dialogue/subtitle auto-restore timer
+            if (m_sayItAgainActive && GetTickCount() >= m_sayItAgainEndTick) {
+                m_sayItAgainActive = false;
+                m_playerEngine.SetDialogueClarifier(m_sayItAgainPrevDialogue);
+                if (!m_sayItAgainPrevSubs && m_playerEngine.AreSubtitlesEnabled()) {
+                    m_playerEngine.ToggleSubtitles();
+                }
+            }
+            UpdateKeepAwakeState();
                 return 0;
             }
             m_uiOverlay.SetPlaybackState(
@@ -2924,6 +3074,14 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 if (wantMs != m_uiTimerMs) {
                     m_uiTimerMs = wantMs;
                     SetTimer(m_hwnd, APP_TIMER_UI, (UINT)m_uiTimerMs, nullptr);
+                }
+            }
+            // PowerDVD Say-It-Again temporary dialogue/subtitle auto-restore timer
+            if (m_sayItAgainActive && GetTickCount() >= m_sayItAgainEndTick) {
+                m_sayItAgainActive = false;
+                m_playerEngine.SetDialogueClarifier(m_sayItAgainPrevDialogue);
+                if (!m_sayItAgainPrevSubs && m_playerEngine.AreSubtitlesEnabled()) {
+                    m_playerEngine.ToggleSubtitles();
                 }
             }
             UpdateKeepAwakeState();
@@ -3193,13 +3351,17 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&tme);
 
-        // LosslessCut & KMPlayer Canvas Drag Panning
+        // LosslessCut & KMPlayer Canvas Drag Panning + VLC 360 VR Mouse Look
         if (m_isDraggingCanvas) {
             int dx = x - m_dragLastMouse.x;
             int dy = y - m_dragLastMouse.y;
             m_dragLastMouse.x = x;
             m_dragLastMouse.y = y;
-            m_playerEngine.GetVideoRenderer()->AdjustPan(dx, dy);
+            if (m_playerEngine.GetVideoRenderer()->IsVr360Enabled()) {
+                m_playerEngine.GetVideoRenderer()->AdjustVr360View((float)dx * 0.35f, (float)dy * 0.35f, 0.0f);
+            } else {
+                m_playerEngine.GetVideoRenderer()->AdjustPan(dx, dy);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -3271,8 +3433,16 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             return 0;
         }
 
-        // 2. LosslessCut Video Canvas Zoom: Ctrl + Wheel over video canvas
+        // 2. LosslessCut Video Canvas Zoom (or VLC 360 VR FOV Zoom): Ctrl + Wheel over video canvas
         if (isCtrlDown) {
+            if (m_playerEngine.GetVideoRenderer()->IsVr360Enabled()) {
+                m_playerEngine.GetVideoRenderer()->AdjustVr360View(0.0f, 0.0f, (zDelta > 0) ? -5.0f : +5.0f);
+                VlcVideoConfig vc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+                wchar_t zb[48]; swprintf_s(zb, L"360\x00B0 VR FOV: %.0f\x00B0", vc.vrFovDeg);
+                m_uiOverlay.ShowOSD(zb);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             RECT rc;
             GetClientRect(hwnd, &rc);
             int w = max(1, rc.right - rc.left);
@@ -3402,7 +3572,8 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         } else if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
         } else if (act == CUIOverlay::ACTION_NONE) {
-            if (m_playerEngine.GetVideoRenderer()->GetZoomFactor() > 1.001f || (GetKeyState(VK_MENU) & 0x8000) != 0) {
+            if (m_playerEngine.GetVideoRenderer()->IsVr360Enabled() ||
+                m_playerEngine.GetVideoRenderer()->GetZoomFactor() > 1.001f || (GetKeyState(VK_MENU) & 0x8000) != 0) {
                 m_isDraggingCanvas = true;
                 m_dragLastMouse.x = x;
                 m_dragLastMouse.y = y;
@@ -4961,6 +5132,240 @@ void CStarPlayerApp::OpenSvpCastLanStream() {
         L"SVPcast — Live HFR LAN Stream", MB_OK | MB_ICONINFORMATION);
 }
 
+void CStarPlayerApp::ShowTrueTheaterDialog() {
+    TrueTheaterFullConfig cur;
+    cur.video = m_playerEngine.GetVideoRenderer()->GetTrueTheaterConfig();
+    cur.audioEnv = m_playerEngine.GetTrueTheaterAudioEnv();
+    cur.bassBoost = m_playerEngine.IsTrueTheaterBassEnabled();
+    cur.vocalClarifier = m_playerEngine.IsDialogueClarifierEnabled();
+    cur.virtualSurround = m_playerEngine.IsVirtualSurroundEnabled();
+
+    TrueTheaterDialogResult res = CTrueTheaterDialog::Show(m_hwnd, cur);
+    if (res.applied) {
+        ApplyTrueTheaterFullConfig(res.config, true);
+    }
+}
+
+void CStarPlayerApp::ApplyTrueTheaterFullConfig(const TrueTheaterFullConfig& cfg, bool showOsd) {
+    CTrueTheaterDialog::SaveToRegistry(cfg);
+    m_playerEngine.GetVideoRenderer()->SetTrueTheaterConfig(cfg.video);
+    m_playerEngine.SetTrueTheaterAudioEnv(cfg.audioEnv);
+    m_playerEngine.SetTrueTheaterBass(cfg.bassBoost);
+    m_playerEngine.SetDialogueClarifier(cfg.vocalClarifier);
+    m_playerEngine.SetVirtualSurround(cfg.virtualSurround);
+
+    if (showOsd) {
+        std::wstring osd = cfg.video.enabled ? L"PowerDVD TrueTheater: ON" : L"PowerDVD TrueTheater: OFF";
+        if (cfg.video.enabled) {
+            if (cfg.video.hdrEnabled) osd += L" [HDR]";
+            if (cfg.video.colorEnabled) osd += L" [Color]";
+            if (cfg.video.lightingEnabled) osd += L" [CLEV]";
+            if (cfg.video.hdEnabled) osd += L" [HD]";
+            if (cfg.video.splitCompare) osd += L" [SPLIT]";
+        }
+        if (cfg.audioEnv != TT_ENV_OFF) {
+            osd += L" | Audio: ";
+            osd += CAudioRenderer::GetTrueTheaterAudioEnvName(cfg.audioEnv);
+        }
+        m_uiOverlay.ShowOSD(osd, 3400);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::ShowVlcEffectsDialog() {
+    VlcFullEffectsConfig cur;
+    cur.video = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+    cur.stereoMode = m_playerEngine.GetStereoMode();
+    cur.audioCompressor = m_playerEngine.IsAudioCompressorEnabled();
+    cur.audioSyncMs = (int)m_playerEngine.GetAudioSyncOffsetMs();
+    cur.subtitleSyncMs = (int)m_playerEngine.GetSubtitleSyncOffsetMs();
+
+    VlcDialogResult res = CVlcEffectsDialog::Show(m_hwnd, cur);
+    if (res.applied) {
+        m_playerEngine.GetVideoRenderer()->SetVlcVideoConfig(res.config.video);
+        m_playerEngine.SetStereoMode(res.config.stereoMode);
+        if (m_playerEngine.IsAudioCompressorEnabled() != res.config.audioCompressor) {
+            m_playerEngine.ToggleAudioCompressor();
+        }
+        m_playerEngine.SetAudioSyncOffsetMs(res.config.audioSyncMs);
+        m_playerEngine.AdjustSubtitleSync(res.config.subtitleSyncMs - (int)m_playerEngine.GetSubtitleSyncOffsetMs());
+        m_uiOverlay.ShowOSD(L"VLC Effects, Geometry & Track Sync Applied", 2800);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void CStarPlayerApp::ShowVlcMessagesLog() {
+    MediaStats st = m_playerEngine.GetStats();
+    SvpTelemetry svp = m_playerEngine.GetVideoRenderer()->GetSvpTelemetry();
+    TrueTheaterConfig tt = m_playerEngine.GetVideoRenderer()->GetTrueTheaterConfig();
+    VlcVideoConfig vc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+    JplayTelemetry jp = m_playerEngine.GetJplayTelemetry();
+
+    std::wstring log;
+    log += L"=== StarPlayer Universal Media & Codec Messages Log ===\r\n";
+    log += L"Build          : " STARPLAYER_FULL_NAME_W L"\r\n";
+    log += L"Active Media   : " + (m_currentFile.empty() ? L"(none)" : m_currentFile) + L"\r\n";
+    log += L"Video Stream   : " + st.videoCodec + L" (" + std::to_wstring(st.width) + L"x" + std::to_wstring(st.height) + L" @ " + std::to_wstring((int)(st.fps + 0.5)) + L" fps)\r\n";
+    log += L"Decoder Engine : " + st.decoder + L"\r\n";
+    log += L"Audio Stream   : " + st.audioCodec + L" (" + std::to_wstring(st.channels) + L" ch, " + std::to_wstring(st.sampleRate) + L" Hz)\r\n";
+    log += L"Volume         : " + std::to_wstring((int)(m_playerEngine.GetVolume() * 100.0f + 0.5f)) + L"% (VLC 200% Over-Amp Ready)\r\n";
+    log += L"Stereo Mode    : " + std::wstring(CAudioRenderer::GetStereoModeName(m_playerEngine.GetStereoMode())) + L"\r\n";
+    log += L"Audio Sync     : " + std::to_wstring(m_playerEngine.GetAudioSyncOffsetMs()) + L" ms | Sub Sync: " + std::to_wstring(m_playerEngine.GetSubtitleSyncOffsetMs()) + L" ms\r\n";
+    log += L"SVP Engine     : " + std::wstring(svp.active ? L"ACTIVE" : L"Standby") + L" (" + std::to_wstring((int)svp.targetFps) + L" fps target, " + std::to_wstring(svp.screenRefreshHz) + L" Hz monitor)\r\n";
+    log += L"TrueTheater    : " + std::wstring(tt.enabled ? L"ACTIVE" : L"Off") + L" | Audio Env: " + CAudioRenderer::GetTrueTheaterAudioEnvName(m_playerEngine.GetTrueTheaterAudioEnv()) + L"\r\n";
+    log += L"VLC 360 VR     : " + std::wstring(vc.vr360Enabled ? L"ACTIVE" : L"Off") + L" | Crop: " + CVideoRenderer::GetVlcCropModeName(vc.cropMode) + L"\r\n";
+    log += L"JPLAY Engine   : " + std::wstring(CAudioRenderer::GetJplayEngineName(jp.engine)) + L" | DAC Link " + std::to_wstring(jp.dacLinkHz) + L" Hz\r\n\r\n";
+    log += L"=== Registered Windows System Codec Coverage (MFT + WIC) ===\r\n";
+    log += L"Media Foundation MFT Video (50+ FourCCs):\r\n";
+    log += L"  H.264/AVC, H.265/HEVC (HEVC/HVC1/HEV1), AV1, VVC/H.266, VP9, VP8, VP6, Theora,\r\n";
+    log += L"  MPEG-1/2/4, Xvid, DivX, WMV1/2/3, VC-1, H.263, FLV1, Apple ProRes (422/HQ/LT/Proxy/4444/XQ),\r\n";
+    log += L"  Avid DNxHD/DNxHR, GoPro CineForm, MJPEG, DV/DVCPRO, HuffYUV, FFV1, UtVideo, Dirac, JP2, RV30/40, Cinepak, Indeo, Bink\r\n\r\n";
+    log += L"Media Foundation MFT Audio (29 Subtypes):\r\n";
+    log += L"  Opus, FLAC, ALAC, Vorbis, Dolby AC-3, E-AC-3, TrueHD/MLP, DTS/DTS-HD, WavPack, Monkey's Audio APE,\r\n";
+    log += L"  TTA, Musepack, AAC, MP3, MP2, WMA v1/v2/Pro/Lossless, AMR-NB/WB, Speex, MS/IMA ADPCM, A-Law, u-Law, GSM, Cook\r\n\r\n";
+    log += L"Windows Imaging Component (WIC) Image & RAW (48 Extensions):\r\n";
+    log += L"  WebP, AVIF, HEIC/HEIF/HIF, JPEG XL, APNG, OpenEXR, DPX, Cineon, QOI, PSD/PSB, DDS, KTX,\r\n";
+    log += L"  Radiance HDR, JPEG 2000 (JP2/J2K/J2C), Netpbm/PFM, TGA, PCX, SGI, Sun Raster, FITS, IFF/ILBM, XPM,\r\n";
+    log += L"  Camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, X3F)\r\n";
+
+    CVlcEffectsDialog::ShowMessagesLog(m_hwnd, log);
+}
+
+void CStarPlayerApp::TriggerPowerDvdSayItAgain() {
+    if (m_playerEngine.GetDuration() <= 1.0) {
+        m_uiOverlay.ShowOSD(L"PowerDVD Say-It-Again: Open a video first");
+        return;
+    }
+    if (!m_sayItAgainActive) {
+        m_sayItAgainPrevDialogue = m_playerEngine.IsDialogueClarifierEnabled();
+        m_sayItAgainPrevSubs = m_playerEngine.AreSubtitlesEnabled();
+    }
+    m_sayItAgainActive = true;
+    m_sayItAgainEndTick = GetTickCount() + 8000;
+    m_playerEngine.SetDialogueClarifier(true);
+    if (!m_playerEngine.AreSubtitlesEnabled()) {
+        m_playerEngine.ToggleSubtitles();
+    }
+    m_playerEngine.SeekRelative(-6.0);
+    m_uiOverlay.ShowOSD(L"PowerDVD Say-It-Again: -6s  |  Dialogue Clarifier + Subtitles Boost (8s)", 3400);
+    m_uiOverlay.SetVisible(true);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::TogglePowerDvdTvMode() {
+    m_tvCinemaMode = !m_tvCinemaMode;
+    if (m_tvCinemaMode) {
+        m_highVisibilityUI = true;
+        m_uiOverlay.SetHighVisibility(true);
+        CPotPlayerMenu::SetHighVisibility(true);
+        m_uiOverlay.SetSkin(SKIN_POWERDVD);
+        if (!m_isFullscreen) ToggleFullscreen();
+        m_uiOverlay.ShowOSD(L"PowerDVD TV / 10-Foot Cinema Mode: ON (Esc / Ctrl+Alt+C to Exit)", 4000);
+    } else {
+        if (m_isFullscreen) ToggleFullscreen();
+        m_uiOverlay.ShowOSD(L"PowerDVD TV / 10-Foot Cinema Mode: OFF", 2500);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::OpenDvdBlurayDiscOrIso() {
+    // Allow picking either a DVD/Blu-ray .iso / IFO / M2TS / VOB file OR auto-scanning any mounted optical disc drive
+    wchar_t szFile[MAX_PATH] = {};
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = m_hwnd;
+    ofn.lpstrFilter = L"DVD / Blu-ray Disc Images & Titles (*.iso;*.ifo;*.vob;*.m2ts;*.bdmv)\0*.iso;*.ifo;*.vob;*.m2ts;*.bdmv\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"PowerDVD / VLC: Open DVD / Blu-ray Disc, VIDEO_TS, BDMV, or ISO";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+    std::wstring target;
+    if (GetOpenFileNameW(&ofn)) {
+        target = szFile;
+    } else {
+        // Check mounted optical drives (CD/DVD/BD) for VIDEO_TS or BDMV automatically
+        DWORD drives = GetLogicalDrives();
+        for (wchar_t d = L'D'; d <= L'Z'; ++d) {
+            if (!(drives & (1u << (d - L'A')))) continue;
+            std::wstring root = std::wstring(1, d) + L":\\";
+            if (GetDriveTypeW(root.c_str()) == DRIVE_CDROM) {
+                if (std::filesystem::exists(root + L"BDMV\\STREAM") || std::filesystem::exists(root + L"VIDEO_TS")) {
+                    target = root;
+                    break;
+                }
+            }
+        }
+    }
+    if (target.empty()) return;
+
+    // If user selected VIDEO_TS.IFO, index.bdmv, or a drive root, locate the largest main movie stream (.m2ts or .vob)
+    std::filesystem::path p(target);
+    std::wstring ext = p.extension().wstring();
+    for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+    std::filesystem::path scanDir;
+    if (std::filesystem::is_directory(p)) {
+        if (std::filesystem::exists(p / L"BDMV" / L"STREAM")) scanDir = p / L"BDMV" / L"STREAM";
+        else if (std::filesystem::exists(p / L"VIDEO_TS")) scanDir = p / L"VIDEO_TS";
+        else scanDir = p;
+    } else if (ext == L".ifo" || ext == L".bdmv") {
+        scanDir = p.parent_path();
+        if (std::filesystem::exists(scanDir / L"STREAM")) scanDir = scanDir / L"STREAM";
+    }
+
+    if (!scanDir.empty() && std::filesystem::exists(scanDir)) {
+        std::vector<std::filesystem::path> titles;
+        uintmax_t bestSz = 0;
+        std::filesystem::path bestFile;
+        for (const auto& entry : std::filesystem::directory_iterator(scanDir)) {
+            if (!entry.is_regular_file()) continue;
+            std::wstring e = entry.path().extension().wstring();
+            for (auto& ch : e) ch = (wchar_t)towlower(ch);
+            if (e == L".m2ts" || e == L".vob") {
+                uintmax_t sz = entry.file_size();
+                if (sz > 5 * 1024 * 1024) titles.push_back(entry.path());
+                if (sz > bestSz) { bestSz = sz; bestFile = entry.path(); }
+            }
+        }
+        if (!bestFile.empty()) {
+            target = bestFile.wstring();
+            m_uiOverlay.ShowOSD(L"Disc Main Title Loaded: " + bestFile.filename().wstring(), 3500);
+        }
+    }
+    OpenFile(target);
+}
+
+void CStarPlayerApp::OpenVlcCaptureDevice() {
+    // Open DirectShow capture device / webcam or screen stream via VLC-style URL prompt
+    UrlDialogContext ctx = {};
+    ctx.enteredUrl = L"video=Integrated Camera";
+    WNDCLASSEXW wc = { sizeof(wc) };
+    if (!GetClassInfoExW(m_hInst, L"StarPlayerUrlPrompt", &wc)) {
+        wc.lpfnWndProc = UrlPromptWndProc;
+        wc.hInstance = m_hInst;
+        wc.lpszClassName = L"StarPlayerUrlPrompt";
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+    }
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"StarPlayerUrlPrompt",
+        L"VLC Open Capture Device / Network Stream (dshow / rtsp / rtp / http)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 520, 180,
+        m_hwnd, nullptr, m_hInst, &ctx);
+    if (!hDlg) return;
+    EnableWindow(m_hwnd, FALSE);
+    ShowWindow(hDlg, SW_SHOW);
+    MSG msg = {};
+    while (IsWindow(hDlg)) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) break;
+        if (!IsDialogMessageW(hDlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    EnableWindow(m_hwnd, TRUE);
+    SetForegroundWindow(m_hwnd);
+    if (!ctx.enteredUrl.empty()) {
+        OpenFile(ctx.enteredUrl);
+    }
+}
+
 void CStarPlayerApp::ApplyJplayConfig(const JplayConfig& cfg, bool showOsd) {
     JplayConfig prev = m_playerEngine.GetJplayConfig();
     CJplaySettingsDialog::SaveToRegistry(cfg);
@@ -5529,6 +5934,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hOpenMenu, 6006, L"Open URL / Stream...", L"Ctrl+U");
     menu.AddItem(hOpenMenu, 7140, L"Radio Browser (SHOUTcast / Icecast)...", L"Ctrl+Shift+U");
     menu.AddItem(hOpenMenu, 7224, L"Audio CD (List && Play Tracks)...");
+    menu.AddItem(hOpenMenu, 7467, L"Open DVD / Blu-ray Disc, VIDEO_TS, BDMV or ISO...");
+    menu.AddItem(hOpenMenu, 7468, L"Open Capture Device / Webcam / RTSP (VLC)...");
 
     // Recent files submenu
     std::vector<std::wstring> recents = GetRecentFiles();
@@ -5639,6 +6046,26 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hAudioMenu, 6273, L"Crystality (Harmonic Exciter)", L"Shift+Y", m_playerEngine.IsCrystalityEnabled());
     menu.AddItem(hAudioMenu, 6274, L"CyberLink Dialogue Clarifier (Speech Lift)", L"Shift+D", m_playerEngine.IsDialogueClarifierEnabled());
     menu.AddItem(hAudioMenu, 6275, L"CyberLink Headphone 3D Virtual Surround (CLHP)", L"Shift+S", m_playerEngine.IsVirtualSurroundEnabled());
+    {
+        HMENU hTtAud = menu.CreateSubMenu();
+        TrueTheaterAudioEnv curEnv = m_playerEngine.GetTrueTheaterAudioEnv();
+        for (int i = 0; i < TT_ENV_COUNT; ++i)
+            menu.AddItem(hTtAud, 7460 + i, CAudioRenderer::GetTrueTheaterAudioEnvName((TrueTheaterAudioEnv)i), L"", (curEnv == (TrueTheaterAudioEnv)i));
+        menu.AddSeparator(hTtAud);
+        menu.AddItem(hTtAud, 7458, L"TrueTheater Bass Boost (+5.5 dB Warmth)", L"", m_playerEngine.IsTrueTheaterBassEnabled());
+        menu.AddItem(hTtAud, 7465, L"PowerDVD Say-It-Again (-6s Dialogue Boost)", L"Alt+Bksp");
+        menu.AddSubMenu(hAudioMenu, hTtAud, L"CyberLink TrueTheater Audio (Acoustics && Bass)");
+
+        HMENU hVlcSt = menu.CreateSubMenu();
+        AudioStereoMode curSm = m_playerEngine.GetStereoMode();
+        for (int i = 0; i < STEREO_MODE_COUNT; ++i)
+            menu.AddItem(hVlcSt, 7481 + i, CAudioRenderer::GetStereoModeName((AudioStereoMode)i), L"", (curSm == (AudioStereoMode)i));
+        menu.AddSeparator(hVlcSt);
+        menu.AddItem(hVlcSt, 7486, L"VLC 2-Stage Dynamic Range Compressor", L"", m_playerEngine.IsAudioCompressorEnabled());
+        menu.AddItem(hVlcSt, 7488, L"VLC Volume Boost 150%");
+        menu.AddItem(hVlcSt, 7489, L"VLC Volume Boost 200% (Max Soft-Clipped)");
+        menu.AddSubMenu(hAudioMenu, hVlcSt, L"VLC Stereo Mode, Compressor && 200% Boost");
+    }
 
     HMENU hDolbyMenu = menu.CreateSubMenu();
     Dolby3DMode curDolby = m_playerEngine.GetDolby3DMode();
@@ -5923,6 +6350,34 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
         menu.AddItem(hSvpMenu, 7430, L"SVPcast: Stream Live HFR Video to Phone / TV...");
         menu.AddSubMenu(hVideoMenu, hSvpMenu, L"SVP SmoothVideo Project (60/120/144 fps)", L"Ctrl+Alt+S");
     }
+    {
+        TrueTheaterConfig ttc = m_playerEngine.GetVideoRenderer()->GetTrueTheaterConfig();
+        HMENU hTtMenu = menu.CreateSubMenu();
+        menu.AddItem(hTtMenu, 7450, L"TrueTheater Control Center (Video && Audio)...", L"Ctrl+Alt+P");
+        menu.AddItem(hTtMenu, 7451, L"Enable TrueTheater Master Engine", L"", ttc.enabled);
+        menu.AddSeparator(hTtMenu);
+        menu.AddItem(hTtMenu, 7452, L"TrueTheater HDR (SDR-to-HDR + BT.2020 Boost)", L"", ttc.hdrEnabled);
+        menu.AddItem(hTtMenu, 7453, L"TrueTheater Color (Skin-Tone-Safe Vibrancy)", L"", ttc.colorEnabled);
+        menu.AddItem(hTtMenu, 7454, L"TrueTheater Lighting / CLEV (Adaptive Shadow Lift)", L"", ttc.lightingEnabled);
+        menu.AddItem(hTtMenu, 7455, L"TrueTheater HD (Super-Resolution Detail)", L"", ttc.hdEnabled);
+        menu.AddItem(hTtMenu, 7456, L"TrueTheater Video Noise Reduction", L"", ttc.denoiseEnabled);
+        menu.AddSeparator(hTtMenu);
+        menu.AddItem(hTtMenu, 7457, L"TrueTheater Split-Screen Compare (Original | TrueTheater)", L"", ttc.splitCompare);
+        menu.AddSubMenu(hVideoMenu, hTtMenu, L"CyberLink PowerDVD TrueTheater Suite", L"Ctrl+Alt+P");
+
+        VlcVideoConfig vlc = m_playerEngine.GetVideoRenderer()->GetVlcVideoConfig();
+        HMENU hVlcV = menu.CreateSubMenu();
+        menu.AddItem(hVlcV, 7470, L"VLC Video/Audio Effects, Hue/Gamma, 360\x00B0 VR && Sync...", L"Ctrl+Shift+E");
+        menu.AddSeparator(hVlcV);
+        HMENU hCrop = menu.CreateSubMenu();
+        for (int i = 0; i < (int)VLC_CROP_CUSTOM; ++i)
+            menu.AddItem(hCrop, 7471 + i, CVideoRenderer::GetVlcCropModeName((VlcCropMode)i), L"", (vlc.cropMode == (VlcCropMode)i));
+        menu.AddSubMenu(hVlcV, hCrop, L"VLC Video Crop Preset", L"Alt+C");
+        menu.AddItem(hVlcV, 7478, L"VLC Interactive 360\x00B0 VR Viewer (Drag to Look)", L"", vlc.vr360Enabled);
+        menu.AddItem(hVlcV, 7479, L"Reset 360\x00B0 VR Camera Angle");
+        menu.AddItem(hVlcV, 7480, L"VLC Marquee Text && Clock Overlay", L"", vlc.marqueeEnabled);
+        menu.AddSubMenu(hVideoMenu, hVlcV, L"VLC Effects, Crop, 360\x00B0 VR && Marquee", L"Ctrl+Shift+E");
+    }
     menu.AddItem(hVideoMenu, 7350, L"Load 3D LUT Color Grade (.cube)...");
     if (m_playerEngine.GetVideoRenderer()->IsCubeLutEnabled()) {
         menu.AddItem(hVideoMenu, 7351, L"Clear 3D LUT (" + m_playerEngine.GetVideoRenderer()->GetCubeLutName() + L")");
@@ -5991,6 +6446,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 7260, L"Batch Transcoder, Remuxer && Lossless Joiner...");
     menu.AddItem(hToolsMenu, 7428, L"SVPcode: Convert Video to 60 fps (Optical Flow)...");
     menu.AddItem(hToolsMenu, 7430, L"SVPcast: Live HFR LAN Stream (Phone / Tablet / TV)...");
+    menu.AddItem(hToolsMenu, 7487, L"VLC Messages && Registered MFT / WIC Codec Log...", L"Ctrl+Alt+L");
     menu.AddItem(hToolsMenu, 7261, m_remoteServer.IsRunning()
                  ? L"\x25CF Stop Wi-Fi Remote && Watch-Party Host"
                  : L"Start Wi-Fi Remote Control && Watch-Party Host...");
@@ -6029,6 +6485,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     // 7. View Submenu
     HMENU hViewMenu = menu.CreateSubMenu();
     menu.AddItem(hViewMenu, 6502, L"Toggle Fullscreen", L"Enter", m_isFullscreen);
+    menu.AddItem(hViewMenu, 7466, L"PowerDVD TV / 10-Foot Cinema Mode", L"Ctrl+Alt+C", m_tvCinemaMode);
+    menu.AddItem(hViewMenu, 7465, L"PowerDVD Say-It-Again (-6s Dialogue Boost)", L"Alt+Bksp");
     auto monitors = GetMonitors();
     if (!monitors.empty()) {
         HMENU hMonMenu = menu.CreateSubMenu();

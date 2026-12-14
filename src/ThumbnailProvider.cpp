@@ -1,4 +1,7 @@
 #include "ThumbnailProvider.h"
+extern "C" {
+#include <libavutil/pixdesc.h>
+}
 
 template<typename T, typename U>
 static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
@@ -95,12 +98,21 @@ IFACEMETHODIMP CStarPlayerThumbnailProvider::GetThumbnail(UINT cx, HBITMAP *phbm
     }
 
     int videoStreamIdx = -1;
+    bool isAttachedPic = false;
     AVCodecParameters* codecPar = nullptr;
+    // Prefer embedded album cover art for audio files, else first video/image stream
     for (unsigned int i = 0; i < fmtCtx->nb_streams; i++) {
         if (fmtCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-            videoStreamIdx = i;
-            codecPar = fmtCtx->streams[i]->codecpar;
-            break;
+            if (fmtCtx->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+                videoStreamIdx = i;
+                codecPar = fmtCtx->streams[i]->codecpar;
+                isAttachedPic = true;
+                break;
+            }
+            if (videoStreamIdx < 0) {
+                videoStreamIdx = i;
+                codecPar = fmtCtx->streams[i]->codecpar;
+            }
         }
     }
 
@@ -123,29 +135,43 @@ IFACEMETHODIMP CStarPlayerThumbnailProvider::GetThumbnail(UINT cx, HBITMAP *phbm
         return E_FAIL;
     }
 
-    // Seek to 10% duration to avoid black intros
-    int64_t seekTarget = (fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0)
-        ? (int64_t)(fmtCtx->duration * 0.1)
-        : 0;
-    if (seekTarget > 0) {
-        av_seek_frame(fmtCtx, -1, seekTarget, AVSEEK_FLAG_BACKWARD);
-    }
-
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     bool frameDecoded = false;
 
-    while (av_read_frame(fmtCtx, packet) >= 0) {
-        if (packet->stream_index == videoStreamIdx) {
-            if (avcodec_send_packet(codecCtx, packet) == 0) {
-                if (avcodec_receive_frame(codecCtx, frame) == 0) {
-                    frameDecoded = true;
-                    av_packet_unref(packet);
-                    break;
-                }
+    if (isAttachedPic && fmtCtx->streams[videoStreamIdx]->attached_pic.size > 0) {
+        // Instant embedded cover art decode for MP3/FLAC/M4A/Opus/APE/WV/DSF
+        if (avcodec_send_packet(codecCtx, &fmtCtx->streams[videoStreamIdx]->attached_pic) == 0) {
+            if (avcodec_receive_frame(codecCtx, frame) == 0) {
+                frameDecoded = true;
             }
         }
-        av_packet_unref(packet);
+    } else {
+        // Only seek to 10% for multi-second videos; never seek still images or Camera RAW!
+        bool isMultiSecondVideo = (fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > AV_TIME_BASE * 2);
+        if (isMultiSecondVideo) {
+            int64_t seekTarget = (int64_t)(fmtCtx->duration * 0.1);
+            av_seek_frame(fmtCtx, -1, seekTarget, AVSEEK_FLAG_BACKWARD);
+        }
+
+        int attempts = 0;
+        while (av_read_frame(fmtCtx, packet) >= 0 && attempts < 240) {
+            if (packet->stream_index == videoStreamIdx) {
+                attempts++;
+                if (avcodec_send_packet(codecCtx, packet) == 0) {
+                    if (avcodec_receive_frame(codecCtx, frame) == 0) {
+                        frameDecoded = true;
+                        av_packet_unref(packet);
+                        break;
+                    }
+                }
+            }
+            av_packet_unref(packet);
+        }
+        if (!frameDecoded) {
+            avcodec_send_packet(codecCtx, nullptr);
+            if (avcodec_receive_frame(codecCtx, frame) == 0) frameDecoded = true;
+        }
     }
 
     HRESULT hr = E_FAIL;
@@ -189,14 +215,20 @@ IFACEMETHODIMP CStarPlayerThumbnailProvider::GetThumbnail(UINT cx, HBITMAP *phbm
                 sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
                 sws_freeContext(sws);
 
-                uint32_t* pPixels = (uint32_t*)pBits;
-                int totalPixels = thumbW * thumbH;
-                for (int i = 0; i < totalPixels; i++) {
-                    pPixels[i] |= 0xFF000000;
+                // Preserve real alpha channel for transparent images (WebP/APNG/EXR/PSD/TGA/QOI);
+                // force opaque alpha for video frames and non-alpha formats.
+                const AVPixFmtDescriptor* pixDesc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+                bool hasAlpha = (pixDesc && (pixDesc->flags & AV_PIX_FMT_FLAG_ALPHA));
+                if (!hasAlpha) {
+                    uint32_t* pPixels = (uint32_t*)pBits;
+                    int totalPixels = thumbW * thumbH;
+                    for (int i = 0; i < totalPixels; i++) {
+                        pPixels[i] |= 0xFF000000;
+                    }
                 }
 
                 *phbmp = hBmp;
-                *pdwAlpha = WTSAT_ARGB;
+                *pdwAlpha = hasAlpha ? WTSAT_ARGB : WTSAT_RGB;
                 hr = S_OK;
             } else {
                 DeleteObject(hBmp);

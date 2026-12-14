@@ -121,16 +121,16 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         };
 
         d->hChkWic = makeChk(IDC_CM_CHK_WIC,
-            L"Windows Imaging Component (WIC) Image Codecs",
-            L"WebP, AVIF, HEIC/HEIF, JPEG XL, OpenEXR, QOI, PSD, DDS, HDR & PNM -> Windows Photos, Explorer, Paint & Office.");
+            L"Windows Imaging Component (WIC) Universal Image && RAW Codecs (48 Formats)",
+            L"WebP, AVIF, HEIC, JXL, EXR, DPX, PSD/PSB, DDS, KTX, HDR, JP2/J2K, TGA, PCX, SGI, FITS && Camera RAW (DNG/CR3/NEF/ARW/ORF/RW2/RAF).");
 
         d->hChkMft = makeChk(IDC_CM_CHK_MFT,
-            L"Windows Media Foundation Video && Audio Decoders (MFT)",
-            L"HEVC/H.265, AV1, VP9, VP8, MPEG-2/4, Opus, FLAC, Vorbis, AC-3, E-AC-3 & ALAC -> Movies & TV, Edge & Editors.");
+            L"Windows Media Foundation Universal Video && Audio Decoders (MFT — 79 Codecs)",
+            L"H.264/HEVC/AV1/VVC/VP9/ProRes/DNxHD/CineForm/MPEG/VC-1 + Opus/FLAC/ALAC/AC-3/E-AC-3/TrueHD/DTS/AAC/MP3/WMA/APE/WavPack.");
 
         d->hChkShell = makeChk(IDC_CM_CHK_SHELL,
-            L"Windows Explorer Thumbnails, Preview Pane && Context Menu",
-            L"Registers StarPlayerShellExt.dll for rich thumbnails, interactive preview pane, and Explorer right-click menus.");
+            L"Windows Explorer Thumbnails, Icons, Preview Pane && Context Menu (112+ Formats)",
+            L"Generates live Explorer thumbnails, album-art icons, transparent RAW/VFX previews && interactive Preview Pane for all video, audio && image codecs.");
 
         d->hChkNamespace = makeChk(IDC_CM_CHK_NAMESPACE,
             L"Windows Explorer Shell Namespace ('StarPlayer' in This PC && Sidebar)",

@@ -2,19 +2,92 @@
 #include <cstring>
 
 // Explicit FourCC / Media Foundation subtype GUIDs for cross-SDK compatibility
-static const GUID STAR_MFVideoFormat_HEVC  = { FCC('HEVC'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_HVC1  = { FCC('HVC1'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_AV01  = { FCC('AV01'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_VP90  = { FCC('VP90'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_VP80  = { FCC('VP80'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_XVID  = { FCC('XVID'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFVideoFormat_DIVX  = { FCC('DIVX'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
+#define STAR_MF_FOURCC_GUID(a,b,c,d) \
+    { (DWORD)((BYTE)(a) | ((BYTE)(b) << 8) | ((BYTE)(c) << 16) | ((BYTE)(d) << 24)), \
+      0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} }
+#define STAR_MF_WAVETAG_GUID(tag) \
+    { (DWORD)(tag), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} }
 
-static const GUID STAR_MFAudioFormat_Opus  = { 0x0000704f, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFAudioFormat_FLAC  = { 0x0000f1ac, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFAudioFormat_ALAC  = { 0x00006c61, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
-static const GUID STAR_MFAudioFormat_Vorbis= { 0x8d2fd10b, 0x5841, 0x4a6b, {0x89, 0x05, 0x58, 0x8f, 0xec, 0x1a, 0xde, 0xd9} };
-static const GUID STAR_MFAudioFormat_DTS   = { 0x00002001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71} };
+// Video FourCC Subtypes (Modern, Next-Gen, Cinema/Pro, Broadcast & Legacy)
+static const GUID STAR_MFVideoFormat_H264  = STAR_MF_FOURCC_GUID('H','2','6','4');
+static const GUID STAR_MFVideoFormat_AVC1  = STAR_MF_FOURCC_GUID('A','V','C','1');
+static const GUID STAR_MFVideoFormat_HEVC  = STAR_MF_FOURCC_GUID('H','E','V','C');
+static const GUID STAR_MFVideoFormat_HVC1  = STAR_MF_FOURCC_GUID('H','V','C','1');
+static const GUID STAR_MFVideoFormat_HEV1  = STAR_MF_FOURCC_GUID('H','E','V','1');
+static const GUID STAR_MFVideoFormat_AV01  = STAR_MF_FOURCC_GUID('A','V','0','1');
+static const GUID STAR_MFVideoFormat_VVC1  = STAR_MF_FOURCC_GUID('V','V','C','1');
+static const GUID STAR_MFVideoFormat_VP90  = STAR_MF_FOURCC_GUID('V','P','9','0');
+static const GUID STAR_MFVideoFormat_VP80  = STAR_MF_FOURCC_GUID('V','P','8','0');
+static const GUID STAR_MFVideoFormat_VP6F  = STAR_MF_FOURCC_GUID('V','P','6','F');
+static const GUID STAR_MFVideoFormat_THEO  = STAR_MF_FOURCC_GUID('T','H','E','O');
+static const GUID STAR_MFVideoFormat_XVID  = STAR_MF_FOURCC_GUID('X','V','I','D');
+static const GUID STAR_MFVideoFormat_DIVX  = STAR_MF_FOURCC_GUID('D','I','V','X');
+static const GUID STAR_MFVideoFormat_DX50  = STAR_MF_FOURCC_GUID('D','X','5','0');
+static const GUID STAR_MFVideoFormat_MP43  = STAR_MF_FOURCC_GUID('M','P','4','3');
+static const GUID STAR_MFVideoFormat_MP42  = STAR_MF_FOURCC_GUID('M','P','4','2');
+static const GUID STAR_MFVideoFormat_WMV1  = STAR_MF_FOURCC_GUID('W','M','V','1');
+static const GUID STAR_MFVideoFormat_WMV2  = STAR_MF_FOURCC_GUID('W','M','V','2');
+static const GUID STAR_MFVideoFormat_WMV3  = STAR_MF_FOURCC_GUID('W','M','V','3');
+static const GUID STAR_MFVideoFormat_WVC1  = STAR_MF_FOURCC_GUID('W','V','C','1');
+static const GUID STAR_MFVideoFormat_H263  = STAR_MF_FOURCC_GUID('H','2','6','3');
+static const GUID STAR_MFVideoFormat_FLV1  = STAR_MF_FOURCC_GUID('F','L','V','1');
+// Pro / Cinema / Broadcast Codecs
+static const GUID STAR_MFVideoFormat_APCH  = STAR_MF_FOURCC_GUID('a','p','c','h'); // Apple ProRes 422 HQ
+static const GUID STAR_MFVideoFormat_APCN  = STAR_MF_FOURCC_GUID('a','p','c','n'); // Apple ProRes 422
+static const GUID STAR_MFVideoFormat_APCS  = STAR_MF_FOURCC_GUID('a','p','c','s'); // Apple ProRes 422 LT
+static const GUID STAR_MFVideoFormat_APCO  = STAR_MF_FOURCC_GUID('a','p','c','o'); // Apple ProRes 422 Proxy
+static const GUID STAR_MFVideoFormat_AP4H  = STAR_MF_FOURCC_GUID('a','p','4','h'); // Apple ProRes 4444
+static const GUID STAR_MFVideoFormat_AP4X  = STAR_MF_FOURCC_GUID('a','p','4','x'); // Apple ProRes 4444 XQ
+static const GUID STAR_MFVideoFormat_AVDN  = STAR_MF_FOURCC_GUID('A','V','d','n'); // Avid DNxHD / DNxHR
+static const GUID STAR_MFVideoFormat_CFHD  = STAR_MF_FOURCC_GUID('C','F','H','D'); // GoPro CineForm
+static const GUID STAR_MFVideoFormat_MJPG  = STAR_MF_FOURCC_GUID('M','J','P','G'); // Motion JPEG
+static const GUID STAR_MFVideoFormat_DVSD  = STAR_MF_FOURCC_GUID('d','v','s','d'); // DV Standard
+static const GUID STAR_MFVideoFormat_DVHD  = STAR_MF_FOURCC_GUID('d','v','h','d'); // DVCPRO HD
+static const GUID STAR_MFVideoFormat_DVSL  = STAR_MF_FOURCC_GUID('d','v','s','l'); // DVSL
+static const GUID STAR_MFVideoFormat_HFYU  = STAR_MF_FOURCC_GUID('H','F','Y','U'); // HuffYUV Lossless
+static const GUID STAR_MFVideoFormat_FFV1  = STAR_MF_FOURCC_GUID('F','F','V','1'); // FFV1 Archival Lossless
+static const GUID STAR_MFVideoFormat_ULY2  = STAR_MF_FOURCC_GUID('U','L','Y','2'); // UtVideo YUV422
+static const GUID STAR_MFVideoFormat_ULY0  = STAR_MF_FOURCC_GUID('U','L','Y','0'); // UtVideo YUV420
+static const GUID STAR_MFVideoFormat_ULRG  = STAR_MF_FOURCC_GUID('U','L','R','G'); // UtVideo RGB
+static const GUID STAR_MFVideoFormat_ULRA  = STAR_MF_FOURCC_GUID('U','L','R','A'); // UtVideo RGBA
+static const GUID STAR_MFVideoFormat_DRAC  = STAR_MF_FOURCC_GUID('d','r','a','c'); // Dirac / VC-2
+static const GUID STAR_MFVideoFormat_MJP2  = STAR_MF_FOURCC_GUID('m','j','p','2'); // Motion JPEG 2000
+static const GUID STAR_MFVideoFormat_RV30  = STAR_MF_FOURCC_GUID('R','V','3','0'); // RealVideo 3.0
+static const GUID STAR_MFVideoFormat_RV40  = STAR_MF_FOURCC_GUID('R','V','4','0'); // RealVideo 4.0
+static const GUID STAR_MFVideoFormat_CVID  = STAR_MF_FOURCC_GUID('c','v','i','d'); // Cinepak
+static const GUID STAR_MFVideoFormat_IV32  = STAR_MF_FOURCC_GUID('I','V','3','2'); // Intel Indeo 3
+static const GUID STAR_MFVideoFormat_IV41  = STAR_MF_FOURCC_GUID('I','V','4','1'); // Intel Indeo 4
+static const GUID STAR_MFVideoFormat_IV50  = STAR_MF_FOURCC_GUID('I','V','5','0'); // Intel Indeo 5
+static const GUID STAR_MFVideoFormat_BIKI  = STAR_MF_FOURCC_GUID('B','I','K','i'); // Bink Video
+
+// Audio Subtypes (Lossless, Cinema Surround, Modern & Legacy)
+static const GUID STAR_MFAudioFormat_Opus    = STAR_MF_WAVETAG_GUID(0x704F);
+static const GUID STAR_MFAudioFormat_FLAC    = STAR_MF_WAVETAG_GUID(0xF1AC);
+static const GUID STAR_MFAudioFormat_ALAC    = STAR_MF_WAVETAG_GUID(0x6C61);
+static const GUID STAR_MFAudioFormat_Vorbis  = { 0x8d2fd10b, 0x5841, 0x4a6b, {0x89, 0x05, 0x58, 0x8f, 0xec, 0x1a, 0xde, 0xd9} };
+static const GUID STAR_MFAudioFormat_DTS     = STAR_MF_WAVETAG_GUID(0x2001);
+static const GUID STAR_MFAudioFormat_TrueHD  = { 0xeb27cec4, 0x163e, 0x4ca3, {0x8b, 0x74, 0x8e, 0x25, 0xf9, 0x1b, 0x51, 0x7e} };
+static const GUID STAR_MFAudioFormat_MLP     = STAR_MF_FOURCC_GUID('m','l','p','a');
+static const GUID STAR_MFAudioFormat_WavPack = STAR_MF_WAVETAG_GUID(0x5756);
+static const GUID STAR_MFAudioFormat_APE     = STAR_MF_WAVETAG_GUID(0x4150);
+static const GUID STAR_MFAudioFormat_TTA     = STAR_MF_WAVETAG_GUID(0x77A1);
+static const GUID STAR_MFAudioFormat_MPC     = STAR_MF_FOURCC_GUID('M','P','C','8');
+static const GUID STAR_MFAudioFormat_AAC     = STAR_MF_WAVETAG_GUID(0x1610);
+static const GUID STAR_MFAudioFormat_MP3     = STAR_MF_WAVETAG_GUID(0x0055);
+static const GUID STAR_MFAudioFormat_MP2     = STAR_MF_WAVETAG_GUID(0x0050);
+static const GUID STAR_MFAudioFormat_WMA1    = STAR_MF_WAVETAG_GUID(0x0160);
+static const GUID STAR_MFAudioFormat_WMA2    = STAR_MF_WAVETAG_GUID(0x0161);
+static const GUID STAR_MFAudioFormat_WMAPro  = STAR_MF_WAVETAG_GUID(0x0162);
+static const GUID STAR_MFAudioFormat_WMALoss = STAR_MF_WAVETAG_GUID(0x0163);
+static const GUID STAR_MFAudioFormat_AMRNB   = STAR_MF_WAVETAG_GUID(0x7361);
+static const GUID STAR_MFAudioFormat_AMRWB   = STAR_MF_WAVETAG_GUID(0x7362);
+static const GUID STAR_MFAudioFormat_Speex   = STAR_MF_WAVETAG_GUID(0xA109);
+static const GUID STAR_MFAudioFormat_ADPCM   = STAR_MF_WAVETAG_GUID(0x0002);
+static const GUID STAR_MFAudioFormat_IMAADPCM= STAR_MF_WAVETAG_GUID(0x0011);
+static const GUID STAR_MFAudioFormat_ALAW    = STAR_MF_WAVETAG_GUID(0x0006);
+static const GUID STAR_MFAudioFormat_MULAW   = STAR_MF_WAVETAG_GUID(0x0007);
+static const GUID STAR_MFAudioFormat_GSM     = STAR_MF_WAVETAG_GUID(0x0031);
+static const GUID STAR_MFAudioFormat_COOK    = STAR_MF_FOURCC_GUID('c','o','o','k');
 
 // ============================================================================
 // CStarMftVideoDecoder
@@ -46,30 +119,81 @@ void CStarMftVideoDecoder::CloseDecoder() {
 }
 
 void CStarMftVideoDecoder::BuildSupportedInputTypes(std::vector<GUID>& outSubtypes) {
-    outSubtypes = {
-        STAR_MFVideoFormat_HEVC,
-        STAR_MFVideoFormat_HVC1,
-        STAR_MFVideoFormat_AV01,
-        STAR_MFVideoFormat_VP90,
-        STAR_MFVideoFormat_VP80,
-        MFVideoFormat_MPEG2,
-        MFVideoFormat_MPG1,
-        MFVideoFormat_MP4V,
-        MFVideoFormat_M4S2,
-        STAR_MFVideoFormat_XVID,
-        STAR_MFVideoFormat_DIVX
+    const GUID allCandidates[] = {
+        STAR_MFVideoFormat_H264, STAR_MFVideoFormat_AVC1,
+        STAR_MFVideoFormat_HEVC, STAR_MFVideoFormat_HVC1, STAR_MFVideoFormat_HEV1,
+        STAR_MFVideoFormat_AV01, STAR_MFVideoFormat_VVC1,
+        STAR_MFVideoFormat_VP90, STAR_MFVideoFormat_VP80, STAR_MFVideoFormat_VP6F,
+        STAR_MFVideoFormat_THEO,
+        MFVideoFormat_MPEG2, MFVideoFormat_MPG1,
+        MFVideoFormat_MP4V, MFVideoFormat_M4S2,
+        STAR_MFVideoFormat_XVID, STAR_MFVideoFormat_DIVX, STAR_MFVideoFormat_DX50,
+        STAR_MFVideoFormat_MP43, STAR_MFVideoFormat_MP42,
+        STAR_MFVideoFormat_WMV1, STAR_MFVideoFormat_WMV2, STAR_MFVideoFormat_WMV3, STAR_MFVideoFormat_WVC1,
+        STAR_MFVideoFormat_H263, STAR_MFVideoFormat_FLV1,
+        STAR_MFVideoFormat_APCH, STAR_MFVideoFormat_APCN, STAR_MFVideoFormat_APCS,
+        STAR_MFVideoFormat_APCO, STAR_MFVideoFormat_AP4H, STAR_MFVideoFormat_AP4X,
+        STAR_MFVideoFormat_AVDN, STAR_MFVideoFormat_CFHD, STAR_MFVideoFormat_MJPG,
+        STAR_MFVideoFormat_DVSD, STAR_MFVideoFormat_DVHD, STAR_MFVideoFormat_DVSL,
+        STAR_MFVideoFormat_HFYU, STAR_MFVideoFormat_FFV1,
+        STAR_MFVideoFormat_ULY2, STAR_MFVideoFormat_ULY0, STAR_MFVideoFormat_ULRG, STAR_MFVideoFormat_ULRA,
+        STAR_MFVideoFormat_DRAC, STAR_MFVideoFormat_MJP2,
+        STAR_MFVideoFormat_RV30, STAR_MFVideoFormat_RV40,
+        STAR_MFVideoFormat_CVID, STAR_MFVideoFormat_IV32, STAR_MFVideoFormat_IV41, STAR_MFVideoFormat_IV50,
+        STAR_MFVideoFormat_BIKI
     };
+    outSubtypes.clear();
+    outSubtypes.reserve(_countof(allCandidates));
+    for (const GUID& g : allCandidates) {
+        AVCodecID cid = MapSubtypeToCodecId(g);
+        if (cid != AV_CODEC_ID_NONE && avcodec_find_decoder(cid) != nullptr) {
+            outSubtypes.push_back(g);
+        }
+    }
 }
 
 AVCodecID CStarMftVideoDecoder::MapSubtypeToCodecId(const GUID& s) {
-    if (s == STAR_MFVideoFormat_HEVC || s == STAR_MFVideoFormat_HVC1) return AV_CODEC_ID_HEVC;
+    if (s == STAR_MFVideoFormat_H264 || s == STAR_MFVideoFormat_AVC1) return AV_CODEC_ID_H264;
+    if (s == STAR_MFVideoFormat_HEVC || s == STAR_MFVideoFormat_HVC1 || s == STAR_MFVideoFormat_HEV1) return AV_CODEC_ID_HEVC;
     if (s == STAR_MFVideoFormat_AV01) return AV_CODEC_ID_AV1;
+#ifdef AV_CODEC_ID_VVC
+    if (s == STAR_MFVideoFormat_VVC1) return AV_CODEC_ID_VVC;
+#endif
     if (s == STAR_MFVideoFormat_VP90) return AV_CODEC_ID_VP9;
     if (s == STAR_MFVideoFormat_VP80) return AV_CODEC_ID_VP8;
+    if (s == STAR_MFVideoFormat_VP6F) return AV_CODEC_ID_VP6F;
+    if (s == STAR_MFVideoFormat_THEO) return AV_CODEC_ID_THEORA;
     if (s == MFVideoFormat_MPEG2)     return AV_CODEC_ID_MPEG2VIDEO;
     if (s == MFVideoFormat_MPG1)      return AV_CODEC_ID_MPEG1VIDEO;
     if (s == MFVideoFormat_MP4V || s == MFVideoFormat_M4S2 ||
-        s == STAR_MFVideoFormat_XVID || s == STAR_MFVideoFormat_DIVX) return AV_CODEC_ID_MPEG4;
+        s == STAR_MFVideoFormat_XVID || s == STAR_MFVideoFormat_DIVX || s == STAR_MFVideoFormat_DX50) return AV_CODEC_ID_MPEG4;
+    if (s == STAR_MFVideoFormat_MP43) return AV_CODEC_ID_MSMPEG4V3;
+    if (s == STAR_MFVideoFormat_MP42) return AV_CODEC_ID_MSMPEG4V2;
+    if (s == STAR_MFVideoFormat_WMV1) return AV_CODEC_ID_WMV1;
+    if (s == STAR_MFVideoFormat_WMV2) return AV_CODEC_ID_WMV2;
+    if (s == STAR_MFVideoFormat_WMV3) return AV_CODEC_ID_WMV3;
+    if (s == STAR_MFVideoFormat_WVC1) return AV_CODEC_ID_VC1;
+    if (s == STAR_MFVideoFormat_H263) return AV_CODEC_ID_H263;
+    if (s == STAR_MFVideoFormat_FLV1) return AV_CODEC_ID_FLV1;
+    if (s == STAR_MFVideoFormat_APCH || s == STAR_MFVideoFormat_APCN || s == STAR_MFVideoFormat_APCS ||
+        s == STAR_MFVideoFormat_APCO || s == STAR_MFVideoFormat_AP4H || s == STAR_MFVideoFormat_AP4X) return AV_CODEC_ID_PRORES;
+    if (s == STAR_MFVideoFormat_AVDN) return AV_CODEC_ID_DNXHD;
+    if (s == STAR_MFVideoFormat_CFHD) return AV_CODEC_ID_CFHD;
+    if (s == STAR_MFVideoFormat_MJPG) return AV_CODEC_ID_MJPEG;
+    if (s == STAR_MFVideoFormat_DVSD || s == STAR_MFVideoFormat_DVHD || s == STAR_MFVideoFormat_DVSL) return AV_CODEC_ID_DVVIDEO;
+    if (s == STAR_MFVideoFormat_HFYU) return AV_CODEC_ID_HUFFYUV;
+    if (s == STAR_MFVideoFormat_FFV1) return AV_CODEC_ID_FFV1;
+    if (s == STAR_MFVideoFormat_ULY2 || s == STAR_MFVideoFormat_ULY0 ||
+        s == STAR_MFVideoFormat_ULRG || s == STAR_MFVideoFormat_ULRA) return AV_CODEC_ID_UTVIDEO;
+    if (s == STAR_MFVideoFormat_DRAC) return AV_CODEC_ID_DIRAC;
+    if (s == STAR_MFVideoFormat_MJP2) return AV_CODEC_ID_JPEG2000;
+    if (s == STAR_MFVideoFormat_RV30) return AV_CODEC_ID_RV30;
+    if (s == STAR_MFVideoFormat_RV40) return AV_CODEC_ID_RV40;
+    if (s == STAR_MFVideoFormat_CVID) return AV_CODEC_ID_CINEPAK;
+    if (s == STAR_MFVideoFormat_IV32) return AV_CODEC_ID_INDEO3;
+    if (s == STAR_MFVideoFormat_IV41) return AV_CODEC_ID_INDEO4;
+    if (s == STAR_MFVideoFormat_IV50) return AV_CODEC_ID_INDEO5;
+    if (s == STAR_MFVideoFormat_BIKI) return AV_CODEC_ID_BINKVIDEO;
     return AV_CODEC_ID_NONE;
 }
 
@@ -498,25 +622,77 @@ void CStarMftAudioDecoder::CloseDecoder() {
 }
 
 void CStarMftAudioDecoder::BuildSupportedInputTypes(std::vector<GUID>& outSubtypes) {
-    outSubtypes = {
+    const GUID allCandidates[] = {
         STAR_MFAudioFormat_Opus,
         STAR_MFAudioFormat_FLAC,
+        STAR_MFAudioFormat_ALAC,
         STAR_MFAudioFormat_Vorbis,
         MFAudioFormat_Dolby_AC3,
         MFAudioFormat_Dolby_DDPlus,
-        STAR_MFAudioFormat_ALAC,
-        STAR_MFAudioFormat_DTS
+        STAR_MFAudioFormat_TrueHD,
+        STAR_MFAudioFormat_MLP,
+        STAR_MFAudioFormat_DTS,
+        STAR_MFAudioFormat_WavPack,
+        STAR_MFAudioFormat_APE,
+        STAR_MFAudioFormat_TTA,
+        STAR_MFAudioFormat_MPC,
+        STAR_MFAudioFormat_AAC,
+        STAR_MFAudioFormat_MP3,
+        STAR_MFAudioFormat_MP2,
+        STAR_MFAudioFormat_WMA1,
+        STAR_MFAudioFormat_WMA2,
+        STAR_MFAudioFormat_WMAPro,
+        STAR_MFAudioFormat_WMALoss,
+        STAR_MFAudioFormat_AMRNB,
+        STAR_MFAudioFormat_AMRWB,
+        STAR_MFAudioFormat_Speex,
+        STAR_MFAudioFormat_ADPCM,
+        STAR_MFAudioFormat_IMAADPCM,
+        STAR_MFAudioFormat_ALAW,
+        STAR_MFAudioFormat_MULAW,
+        STAR_MFAudioFormat_GSM,
+        STAR_MFAudioFormat_COOK
     };
+    outSubtypes.clear();
+    outSubtypes.reserve(_countof(allCandidates));
+    for (const GUID& g : allCandidates) {
+        AVCodecID cid = MapSubtypeToCodecId(g);
+        if (cid != AV_CODEC_ID_NONE && avcodec_find_decoder(cid) != nullptr) {
+            outSubtypes.push_back(g);
+        }
+    }
 }
 
 AVCodecID CStarMftAudioDecoder::MapSubtypeToCodecId(const GUID& s) {
-    if (s == STAR_MFAudioFormat_Opus)   return AV_CODEC_ID_OPUS;
-    if (s == STAR_MFAudioFormat_FLAC)   return AV_CODEC_ID_FLAC;
-    if (s == STAR_MFAudioFormat_Vorbis) return AV_CODEC_ID_VORBIS;
-    if (s == MFAudioFormat_Dolby_AC3)   return AV_CODEC_ID_AC3;
-    if (s == MFAudioFormat_Dolby_DDPlus)return AV_CODEC_ID_EAC3;
-    if (s == STAR_MFAudioFormat_ALAC)   return AV_CODEC_ID_ALAC;
-    if (s == STAR_MFAudioFormat_DTS)    return AV_CODEC_ID_DTS;
+    if (s == STAR_MFAudioFormat_Opus)    return AV_CODEC_ID_OPUS;
+    if (s == STAR_MFAudioFormat_FLAC)    return AV_CODEC_ID_FLAC;
+    if (s == STAR_MFAudioFormat_ALAC)    return AV_CODEC_ID_ALAC;
+    if (s == STAR_MFAudioFormat_Vorbis)  return AV_CODEC_ID_VORBIS;
+    if (s == MFAudioFormat_Dolby_AC3)    return AV_CODEC_ID_AC3;
+    if (s == MFAudioFormat_Dolby_DDPlus) return AV_CODEC_ID_EAC3;
+    if (s == STAR_MFAudioFormat_TrueHD)  return AV_CODEC_ID_TRUEHD;
+    if (s == STAR_MFAudioFormat_MLP)     return AV_CODEC_ID_MLP;
+    if (s == STAR_MFAudioFormat_DTS)     return AV_CODEC_ID_DTS;
+    if (s == STAR_MFAudioFormat_WavPack) return AV_CODEC_ID_WAVPACK;
+    if (s == STAR_MFAudioFormat_APE)     return AV_CODEC_ID_APE;
+    if (s == STAR_MFAudioFormat_TTA)     return AV_CODEC_ID_TTA;
+    if (s == STAR_MFAudioFormat_MPC)     return AV_CODEC_ID_MUSEPACK8;
+    if (s == STAR_MFAudioFormat_AAC)     return AV_CODEC_ID_AAC;
+    if (s == STAR_MFAudioFormat_MP3)     return AV_CODEC_ID_MP3;
+    if (s == STAR_MFAudioFormat_MP2)     return AV_CODEC_ID_MP2;
+    if (s == STAR_MFAudioFormat_WMA1)    return AV_CODEC_ID_WMAV1;
+    if (s == STAR_MFAudioFormat_WMA2)    return AV_CODEC_ID_WMAV2;
+    if (s == STAR_MFAudioFormat_WMAPro)  return AV_CODEC_ID_WMAPRO;
+    if (s == STAR_MFAudioFormat_WMALoss) return AV_CODEC_ID_WMALOSSLESS;
+    if (s == STAR_MFAudioFormat_AMRNB)   return AV_CODEC_ID_AMR_NB;
+    if (s == STAR_MFAudioFormat_AMRWB)   return AV_CODEC_ID_AMR_WB;
+    if (s == STAR_MFAudioFormat_Speex)   return AV_CODEC_ID_SPEEX;
+    if (s == STAR_MFAudioFormat_ADPCM)   return AV_CODEC_ID_ADPCM_MS;
+    if (s == STAR_MFAudioFormat_IMAADPCM)return AV_CODEC_ID_ADPCM_IMA_WAV;
+    if (s == STAR_MFAudioFormat_ALAW)    return AV_CODEC_ID_PCM_ALAW;
+    if (s == STAR_MFAudioFormat_MULAW)   return AV_CODEC_ID_PCM_MULAW;
+    if (s == STAR_MFAudioFormat_GSM)     return AV_CODEC_ID_GSM_MS;
+    if (s == STAR_MFAudioFormat_COOK)    return AV_CODEC_ID_COOK;
     return AV_CODEC_ID_NONE;
 }
 

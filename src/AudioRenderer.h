@@ -65,6 +65,26 @@ enum AutoEqPreset {
     AUTOEQ_COUNT
 };
 
+// VLC Stereo Channel Routing Modes
+enum AudioStereoMode {
+    STEREO_NORMAL = 0,
+    STEREO_REVERSE,
+    STEREO_LEFT_ONLY,
+    STEREO_RIGHT_ONLY,
+    STEREO_MONO,
+    STEREO_MODE_COUNT
+};
+
+// CyberLink PowerDVD TrueTheater Acoustic Environments
+enum TrueTheaterAudioEnv {
+    TT_ENV_OFF = 0,
+    TT_ENV_LIVING_ROOM,
+    TT_ENV_CINEMA_THEATER,
+    TT_ENV_STADIUM,
+    TT_ENV_HEADPHONE_STUDIO,
+    TT_ENV_COUNT
+};
+
 struct AudioOutputDevice {
     std::wstring id;
     std::wstring name;
@@ -250,6 +270,17 @@ private:
     std::wstring m_convName;
     std::atomic<bool> m_convEnabled;
 
+    // v2.6.0: VLC Stereo Mode, 2-Stage Dynamic Compressor & CyberLink TrueTheater Audio Env + Bass
+    std::atomic<int> m_stereoMode;
+    std::atomic<bool> m_compressorEnabled;
+    float m_compEnv;
+    std::atomic<int> m_ttAudioEnv;
+    std::atomic<bool> m_ttBassBoost;
+    std::vector<BiquadFilter> m_ttBassFilters;
+    std::vector<float> m_ttRevRingL;
+    std::vector<float> m_ttRevRingR;
+    int m_ttRevPos;
+
     void UpdateEqualizerCoeffs(int sampleRate);
     void UpdateAutoEqCoeffs(int sampleRate);
     void UpdateDolby3DCoeffs(int sampleRate);
@@ -280,7 +311,7 @@ public:
     size_t GetQueuedAudioDurationMs() const;
     void SetMuted(bool muted) { m_isMuted = muted; }
     bool IsMuted() const { return m_isMuted; }
-    void SetVolume(float vol) { m_volume = (std::max)(0.0f, (std::min)(1.0f, vol)); }
+    void SetVolume(float vol) { m_volume = (std::max)(0.0f, (std::min)(2.0f, vol)); }
     float GetVolume() const { return m_volume; }
 
     // Playback Speed & Pitch Preservation
@@ -368,4 +399,19 @@ public:
     void ClearConvolverIr();
     bool IsConvolverEnabled() const { return m_convEnabled.load(); }
     std::wstring GetConvolverName() const;
+
+    // v2.6.0: VLC Stereo Mode, Dynamic Compressor & CyberLink PowerDVD TrueTheater Audio
+    void SetStereoMode(AudioStereoMode mode) { m_stereoMode = (int)mode; }
+    AudioStereoMode GetStereoMode() const { return (AudioStereoMode)m_stereoMode.load(); }
+    static const wchar_t* GetStereoModeName(AudioStereoMode mode);
+    void ToggleCompressor() { m_compressorEnabled = !m_compressorEnabled.load(); }
+    bool IsCompressorEnabled() const { return m_compressorEnabled.load(); }
+    void SetTrueTheaterAudioEnv(TrueTheaterAudioEnv env) { m_ttAudioEnv = (int)env; }
+    TrueTheaterAudioEnv GetTrueTheaterAudioEnv() const { return (TrueTheaterAudioEnv)m_ttAudioEnv.load(); }
+    static const wchar_t* GetTrueTheaterAudioEnvName(TrueTheaterAudioEnv env);
+    void ToggleTrueTheaterBass() { m_ttBassBoost = !m_ttBassBoost.load(); }
+    void SetTrueTheaterBass(bool on) { m_ttBassBoost = on; }
+    bool IsTrueTheaterBassEnabled() const { return m_ttBassBoost.load(); }
+    void SetDialogueClarifier(bool on) { m_dialogueClarifierEnabled = on; }
+    void SetVirtualSurround(bool on) { m_virtualSurroundEnabled = on; }
 };

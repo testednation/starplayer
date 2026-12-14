@@ -119,6 +119,8 @@ add_executable(StarPlayer WIN32
     src/App/TaskbarPlayerBar.cpp
     src/App/JplaySettingsDialog.cpp
     src/App/SvpControlDialog.cpp
+    src/App/TrueTheaterDialog.cpp
+    src/App/VlcEffectsDialog.cpp
     src/App/SmartLibraryDialog.cpp
     src/App/BatchTranscoderDialog.cpp
     src/App/RemoteControlServer.cpp

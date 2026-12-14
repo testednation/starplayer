@@ -18,7 +18,7 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
         {
             L"🎬 1. Quick Start Guide",
             L"=========================================================================\r\n"
-            L"STARPLAYER v2.5.0 — QUICK START GUIDE\r\n"
+            L"STARPLAYER v2.6.0 — QUICK START GUIDE\r\n"
             L"=========================================================================\r\n\r\n"
             L"Welcome to StarPlayer! StarPlayer is a lightweight, ultra-fast Windows media\r\n"
             L"player and shell preview extension engineered with native Direct3D 11 hardware\r\n"
@@ -43,6 +43,12 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   • Ctrl + Alt + S    : SVP SmoothVideo Project Panel (60/120/144 fps Optical Flow MEMC, Profiles, Black Bars, SVPcode)\r\n"
             L"   • Alt + M           : SVP Demo Mode Split-Screen (Original | SVP Real-Time Optical Flow comparison)\r\n"
             L"   • Alt + O           : Cycle SVPlight Outer / Ambient Lighting (Off / Fill Black Bars / 4-Side Glow)\r\n"
+            L"   • Ctrl + Alt + P    : CyberLink PowerDVD TrueTheater Suite (HDR, Color, CLEV Lighting, HD, Audio Acoustics, Split Demo)\r\n"
+            L"   • Ctrl + Alt + C    : PowerDVD TV / 10-Foot Cinema Mode (Fullscreen + Big Living-Room UI)\r\n"
+            L"   • Alt + Backspace   : PowerDVD Say-It-Again (-6s Jump + Temporary Dialogue Clarifier & Subtitles Boost)\r\n"
+            L"   • Ctrl + Shift + E  : VLC Effects, Geometry, Hue/Gamma, Crop, 360° VR Viewer, Marquee & Track Sync\r\n"
+            L"   • Alt + C           : VLC Cycle Interactive Video Crop Preset (16:9 / 16:10 / 4:3 / 2.35:1 / 2.39:1 / 1:1)\r\n"
+            L"   • Ctrl + Alt + L    : VLC Messages & Registered Media Foundation (MFT) / WIC Codec Inspector\r\n"
             L"   • Ctrl + B          : WinDVD Boss Key (Instant panic hide & mute, global Ctrl+B to restore)\r\n"
             L"   • Shift + D         : CyberLink Dialogue Clarifier (speech frequency isolation boost)\r\n"
             L"   • Shift + S         : CyberLink Headphone 3D Virtual Surround (CLHP spatial audio)\r\n"

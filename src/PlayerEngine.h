@@ -374,10 +374,24 @@ public:
 
     // CyberLink & WinDVD Audio Enhancements (Headphone Virtual Surround & Dialogue Clarifier)
     void ToggleVirtualSurround() { m_audioRenderer.ToggleVirtualSurround(); }
+    void SetVirtualSurround(bool on) { m_audioRenderer.SetVirtualSurround(on); }
     bool IsVirtualSurroundEnabled() const { return m_audioRenderer.IsVirtualSurroundEnabled(); }
 
     void ToggleDialogueClarifier() { m_audioRenderer.ToggleDialogueClarifier(); }
+    void SetDialogueClarifier(bool on) { m_audioRenderer.SetDialogueClarifier(on); }
     bool IsDialogueClarifierEnabled() const { return m_audioRenderer.IsDialogueClarifierEnabled(); }
+
+    // v2.6.0: VLC Stereo Mode, Compressor & PowerDVD TrueTheater Audio
+    void SetStereoMode(AudioStereoMode m) { m_audioRenderer.SetStereoMode(m); }
+    AudioStereoMode GetStereoMode() const { return m_audioRenderer.GetStereoMode(); }
+    void ToggleAudioCompressor() { m_audioRenderer.ToggleCompressor(); }
+    bool IsAudioCompressorEnabled() const { return m_audioRenderer.IsCompressorEnabled(); }
+    void SetTrueTheaterAudioEnv(TrueTheaterAudioEnv e) { m_audioRenderer.SetTrueTheaterAudioEnv(e); }
+    TrueTheaterAudioEnv GetTrueTheaterAudioEnv() const { return m_audioRenderer.GetTrueTheaterAudioEnv(); }
+    void ToggleTrueTheaterBass() { m_audioRenderer.ToggleTrueTheaterBass(); }
+    void SetTrueTheaterBass(bool on) { m_audioRenderer.SetTrueTheaterBass(on); }
+    bool IsTrueTheaterBassEnabled() const { return m_audioRenderer.IsTrueTheaterBassEnabled(); }
+    void SetAudioSyncOffsetMs(int64_t ms) { m_audioSyncOffsetMs = (std::max)((int64_t)-5000, (std::min)((int64_t)5000, ms)); }
 
     // Dolby 3D Spatial Sound Engine
     void SetDolby3DMode(Dolby3DMode mode) { m_audioRenderer.SetDolby3DMode(mode); }
