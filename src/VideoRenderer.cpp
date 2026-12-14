@@ -1,7 +1,11 @@
 #include "VideoRenderer.h"
+#include <objidl.h>
+#include <ole2.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <filesystem>
 
@@ -21,8 +25,22 @@ CVideoRenderer::CVideoRenderer()
       m_hdrContentDetected(false), m_lastHdrTrc(0),
       m_lutMode(HDR_TM_OFF), m_lutNits(0.0f), m_lutTrc(-1),
       m_motionInterpEnabled(false), m_interpPrevW(0), m_interpPrevH(0),
+      m_svpHasFlow(false), m_svpSceneCut(false),
+      m_svpLastFrameSec(0.0), m_svpSrcIntervalSec(1.0 / 24.0),
+      m_svpSourceFps(24.0), m_svpAvgMotionPx(0.0), m_svpScreenHz(60),
+      m_svpPlaying(false),
+      m_bbTop(0), m_bbBottom(0), m_bbLeft(0), m_bbRight(0), m_bbFrameCounter(0),
+      m_lightInitialized(false),
       m_cubeLutSize(0), m_cubeLutEnabled(false), m_scopesVisible(false) {
     for (int i = 0; i < 256; ++i) m_hdrLut[i] = (uint8_t)i;
+    for (int i = 0; i < SVP_GRID_X * SVP_GRID_Y; ++i) {
+        m_svpMvX[i] = 0.0f; m_svpMvY[i] = 0.0f; m_svpMvSad[i] = 0;
+    }
+    for (int z = 0; z < SVP_LIGHT_ZONES; ++z) {
+        for (int c = 0; c < 3; ++c) {
+            m_lightTop[z][c] = m_lightBot[z][c] = m_lightLeft[z][c] = m_lightRight[z][c] = 0.0f;
+        }
+    }
     ZeroMemory(&m_bmi, sizeof(m_bmi));
     m_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     m_bmi.bmiHeader.biPlanes = 1;
@@ -892,6 +910,14 @@ void CVideoRenderer::ResetStabilizer() {
     m_stabHasPrev = false;
     m_stabOffsetX = 0.0f;
     m_stabOffsetY = 0.0f;
+    m_interpPrevFrame.clear();
+    m_svpInterpOut.clear();
+    m_svpPrevLuma.clear();
+    m_svpCurLuma.clear();
+    m_svpHasFlow = false;
+    m_svpSceneCut = false;
+    m_bbTop = m_bbBottom = m_bbLeft = m_bbRight = 0;
+    m_lightInitialized = false;
 }
 
 void CVideoRenderer::UpdateStabilization(const uint8_t* pData, int width, int height) {
@@ -1385,26 +1411,19 @@ void CVideoRenderer::ApplyHdrToneMapping(uint8_t* pData, int width, int height, 
 }
 
 void CVideoRenderer::ApplyMotionInterpolation(uint8_t* pData, int width, int height) {
-    if (!m_motionInterpEnabled.load()) return;
-    size_t totalBytes = (size_t)width * height * 4;
-    if (m_interpPrevFrame.size() == totalBytes && m_interpPrevW == width && m_interpPrevH == height) {
-        // Motion-adaptive temporal blend: blends subtle frame persistence on smooth motion,
-        // skips blending on high-delta edges / scene cuts to avoid ghosting.
-        for (size_t i = 0; i < totalBytes; i += 4) {
-            int db = abs((int)pData[i]     - (int)m_interpPrevFrame[i]);
-            int dg = abs((int)pData[i + 1] - (int)m_interpPrevFrame[i + 1]);
-            int dr = abs((int)pData[i + 2] - (int)m_interpPrevFrame[i + 2]);
-            int diff = (db + dg + dr);
-            if (diff < 110) {
-                pData[i]     = (uint8_t)(((int)pData[i]     * 3 + (int)m_interpPrevFrame[i])     >> 2);
-                pData[i + 1] = (uint8_t)(((int)pData[i + 1] * 3 + (int)m_interpPrevFrame[i + 1]) >> 2);
-                pData[i + 2] = (uint8_t)(((int)pData[i + 2] * 3 + (int)m_interpPrevFrame[i + 2]) >> 2);
-            }
-        }
+    SvpConfig cfg = GetSvpConfig();
+    if (cfg.blackBarsMode != SVP_BB_OFF || cfg.outerLightMode != SVP_LIGHT_OFF) {
+        DetectBlackBarsAndLight(pData, width, height, cfg);
+    } else {
+        m_bbTop = m_bbBottom = m_bbLeft = m_bbRight = 0;
     }
-    m_interpPrevFrame.assign(pData, pData + totalBytes);
-    m_interpPrevW = width;
-    m_interpPrevH = height;
+
+    if (!cfg.enabled && !m_motionInterpEnabled.load()) {
+        m_svpHasFlow = false;
+        return;
+    }
+
+    UpdateSvpOpticalFlow(pData, width, height);
 }
 
 void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
@@ -1423,11 +1442,16 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
     {
         std::lock_guard<std::mutex> lock(m_renderLock);
 
-        if (m_videoWidth != srcW || m_videoHeight != srcH) {
+        bool sameSize = (m_videoWidth == srcW && m_videoHeight == srcH);
+        if (!sameSize) {
             m_videoWidth = srcW;
             m_videoHeight = srcH;
             m_bmi.bmiHeader.biWidth = srcW;
             m_bmi.bmiHeader.biHeight = -srcH;
+            m_interpPrevFrame.clear();
+            m_interpPrevW = 0;
+            m_interpPrevH = 0;
+            m_svpHasFlow = false;
             if (swsCtx) {
                 sws_freeContext(swsCtx);
                 swsCtx = nullptr;
@@ -1446,6 +1470,15 @@ void CVideoRenderer::RenderFrame(AVFrame* frame, SwsContext*& swsCtx) {
 
         int linesize = srcW * 4;
         int bufSize = linesize * srcH;
+
+        // Preserve previous rendered frame for SVP Optical Flow MEMC synthesis
+        SvpConfig svpPre = GetSvpConfig();
+        if (sameSize && (svpPre.enabled || m_motionInterpEnabled.load()) && (int)m_frameData.size() == bufSize) {
+            m_interpPrevFrame = m_frameData;
+            m_interpPrevW = srcW;
+            m_interpPrevH = srcH;
+        }
+
         if ((int)m_frameData.size() != bufSize) {
             m_frameData.resize(bufSize);
         }
@@ -1476,21 +1509,39 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
         return;
     }
 
-    RECT viewRect = CalculateLetterboxRect(dstW, destHeight, m_videoWidth, m_videoHeight);
+    SvpConfig svpCfg = GetSvpConfig();
+
+    // Active video dimensions (accounting for SVP Black Bars Auto-Crop when enabled)
+    int cropL = 0, cropR = 0, cropT = 0, cropB = 0;
+    if (svpCfg.blackBarsMode == SVP_BB_AUTOCROP && m_rotationDegrees.load() == 0) {
+        cropL = m_bbLeft; cropR = m_bbRight;
+        cropT = m_bbTop;  cropB = m_bbBottom;
+        if (cropL + cropR >= m_videoWidth / 2)  { cropL = cropR = 0; }
+        if (cropT + cropB >= m_videoHeight / 2) { cropT = cropB = 0; }
+    }
+    int activeW = (std::max)(16, m_videoWidth - cropL - cropR);
+    int activeH = (std::max)(16, m_videoHeight - cropT - cropB);
+
+    RECT viewRect = CalculateLetterboxRect(dstW, destHeight, activeW, activeH);
     viewRect.left  += dstX;
     viewRect.right += dstX;
 
-    if (viewRect.left > dstX) {
-        RECT rLeft = { dstX, 0, viewRect.left, destHeight };
-        RECT rRight = { viewRect.right, 0, dstX + dstW, destHeight };
-        FillRect(hdc, &rLeft, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        FillRect(hdc, &rRight, (HBRUSH)GetStockObject(BLACK_BRUSH));
-    }
-    if (viewRect.top > 0) {
-        RECT rTop = { dstX, 0, dstX + dstW, viewRect.top };
-        RECT rBottom = { dstX, viewRect.bottom, dstX + dstW, destHeight };
-        FillRect(hdc, &rTop, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        FillRect(hdc, &rBottom, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    // SVPlight Outer / Ambient Lighting or classic black letterbox bars
+    if (svpCfg.outerLightMode != SVP_LIGHT_OFF && m_lightInitialized) {
+        DrawSvpOuterLighting(hdc, dstX, dstW, destHeight, viewRect, svpCfg);
+    } else {
+        if (viewRect.left > dstX) {
+            RECT rLeft = { dstX, 0, viewRect.left, destHeight };
+            RECT rRight = { viewRect.right, 0, dstX + dstW, destHeight };
+            FillRect(hdc, &rLeft, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            FillRect(hdc, &rRight, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        }
+        if (viewRect.top > 0) {
+            RECT rTop = { dstX, 0, dstX + dstW, viewRect.top };
+            RECT rBottom = { dstX, viewRect.bottom, dstX + dstW, destHeight };
+            FillRect(hdc, &rTop, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            FillRect(hdc, &rBottom, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        }
     }
 
     int effW = m_videoWidth;
@@ -1502,6 +1553,25 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
     }
 
     const uint8_t* pSrc = m_frameData.data();
+
+    // SVP Real-Time Optical Flow MEMC Sub-Frame Synthesis at display refresh rate!
+    if ((svpCfg.enabled || m_motionInterpEnabled.load()) && m_svpHasFlow && !m_svpSceneCut &&
+        m_svpPlaying.load() && rot == 0 &&
+        m_interpPrevW == m_videoWidth && m_interpPrevH == m_videoHeight &&
+        m_interpPrevFrame.size() == m_frameData.size()) {
+        double nowSec = NowQpcSeconds();
+        double dt = nowSec - m_svpLastFrameSec;
+        double interval = (std::max)(0.008, (std::min)(0.125, m_svpSrcIntervalSec));
+        double alpha = (std::max)(0.0, (std::min)(1.0, dt / interval));
+        // Only synthesize when genuinely between Prev and Cur frames
+        if (alpha > 0.04 && alpha < 0.96) {
+            SynthesizeSvpFrame(alpha, svpCfg, m_videoWidth, m_videoHeight, m_svpInterpOut);
+            if (m_svpInterpOut.size() == m_frameData.size()) {
+                pSrc = m_svpInterpOut.data();
+            }
+        }
+    }
+
     BITMAPINFO bmi = m_bmi;
     bmi.bmiHeader.biWidth = effW;
     bmi.bmiHeader.biHeight = -effH;
@@ -1607,11 +1677,17 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
         IntersectClipRect(hdc, viewRect.left, viewRect.top, viewRect.right, viewRect.bottom);
     }
 
+    // Note: top-down DIB (biHeight < 0), StretchDIBits ySrc=cropB selects top-down slice from bottom-up DIB coords
+    int srcX = (rot == 0) ? cropL : 0;
+    int srcY = (rot == 0) ? cropB : 0;
+    int srcW = (rot == 0) ? activeW : effW;
+    int srcH = (rot == 0) ? activeH : effH;
+
     if (flipH) {
         StretchDIBits(
             hdc,
             targetX + targetW, targetY, -targetW, targetH,
-            0, 0, effW, effH,
+            srcX, srcY, srcW, srcH,
             pSrc,
             &bmi,
             DIB_RGB_COLORS,
@@ -1620,7 +1696,7 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
         StretchDIBits(
             hdc,
             targetX, targetY, targetW, targetH,
-            0, 0, effW, effH,
+            srcX, srcY, srcW, srcH,
             pSrc,
             &bmi,
             DIB_RGB_COLORS,
@@ -1629,6 +1705,10 @@ void CVideoRenderer::Paint(HDC hdc, int destWidth, int destHeight, int dstX, int
 
     if (savedDC) {
         RestoreDC(hdc, savedDC);
+    }
+
+    if ((svpCfg.enabled || m_motionInterpEnabled.load()) && (svpCfg.demoSplit || svpCfg.showVectors)) {
+        DrawSvpOverlays(hdc, viewRect, svpCfg);
     }
 
     if (m_scopesVisible.load()) {
@@ -1657,6 +1737,14 @@ void CVideoRenderer::Cleanup() {
     m_stabHasPrev = false;
     m_stabOffsetX = 0.0f;
     m_stabOffsetY = 0.0f;
+    m_interpPrevFrame.clear();
+    m_svpInterpOut.clear();
+    m_svpPrevLuma.clear();
+    m_svpCurLuma.clear();
+    m_svpHasFlow = false;
+    m_svpSceneCut = false;
+    m_bbTop = m_bbBottom = m_bbLeft = m_bbRight = 0;
+    m_lightInitialized = false;
 }
 
 bool CVideoRenderer::GetThumbnail(int outW, int outH, std::vector<uint8_t>& outBgra) {
@@ -1884,4 +1972,694 @@ void CVideoRenderer::DrawVideoScopes(HDC hdc, int destWidth, int destHeight) {
             SetPixelV(hdc, midX + 4 + thirdW * 2 + pc, by, RGB(75, 145, 245));
         }
     }
+}
+
+// ============================================================================
+// v2.5.0: SVP (SmoothVideo Project) Real-Time Optical Flow MEMC,
+//         Black Bars Auto-Crop & SVPlight Outer/Ambient Lighting Suite
+// ============================================================================
+
+double CVideoRenderer::NowQpcSeconds() {
+    static LARGE_INTEGER freq = {};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    return (freq.QuadPart > 0) ? ((double)now.QuadPart / (double)freq.QuadPart) : 0.0;
+}
+
+int CVideoRenderer::QueryScreenRefreshHz() const {
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 360) {
+        return (int)dm.dmDisplayFrequency;
+    }
+    return 60;
+}
+
+void CVideoRenderer::SetMotionInterpEnabled(bool on) {
+    m_motionInterpEnabled = on;
+    std::lock_guard<std::mutex> lk(m_svpCfgLock);
+    m_svpConfig.enabled = on;
+    if (on && m_svpConfig.targetFpsMode == SVP_FPS_OFF) {
+        m_svpConfig.targetFpsMode = SVP_FPS_SCREEN_REFRESH;
+    }
+}
+
+bool CVideoRenderer::ToggleMotionInterp() {
+    bool next = !m_motionInterpEnabled.load();
+    SetMotionInterpEnabled(next);
+    return next;
+}
+
+void CVideoRenderer::SetSvpConfig(const SvpConfig& cfg) {
+    {
+        std::lock_guard<std::mutex> lk(m_svpCfgLock);
+        m_svpConfig = cfg;
+    }
+    m_motionInterpEnabled = (cfg.enabled && cfg.targetFpsMode != SVP_FPS_OFF);
+    m_svpScreenHz = QueryScreenRefreshHz();
+}
+
+SvpConfig CVideoRenderer::GetSvpConfig() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(m_svpCfgLock));
+    return m_svpConfig;
+}
+
+void CVideoRenderer::SetSvpPlaybackInfo(double sourceFps, bool isPlaying) {
+    if (sourceFps >= 5.0 && sourceFps <= 240.0) {
+        m_svpSourceFps = sourceFps;
+    }
+    m_svpPlaying = isPlaying;
+}
+
+int CVideoRenderer::GetSvpRefreshIntervalMs() const {
+    SvpConfig cfg = GetSvpConfig();
+    if (!cfg.enabled || cfg.targetFpsMode == SVP_FPS_OFF || !m_svpPlaying.load()) {
+        return 40; // Standard UI timer 25Hz
+    }
+    double targetFps = 60.0;
+    double src = (m_svpSourceFps > 5.0) ? m_svpSourceFps : 24.0;
+    switch (cfg.targetFpsMode) {
+    case SVP_FPS_SCREEN_REFRESH: targetFps = (double)(std::max)(60, m_svpScreenHz); break;
+    case SVP_FPS_2X:             targetFps = src * 2.0; break;
+    case SVP_FPS_3X:             targetFps = src * 3.0; break;
+    case SVP_FPS_60:             targetFps = 60.0; break;
+    case SVP_FPS_120:            targetFps = 120.0; break;
+    case SVP_FPS_144:            targetFps = 144.0; break;
+    default:                     targetFps = 60.0; break;
+    }
+    int ms = (int)(1000.0 / (std::max)(25.0, (std::min)(144.0, targetFps)));
+    return (std::max)(7, (std::min)(20, ms));
+}
+
+SvpTelemetry CVideoRenderer::GetSvpTelemetry() const {
+    SvpTelemetry t;
+    SvpConfig cfg = GetSvpConfig();
+    t.active = (cfg.enabled && cfg.targetFpsMode != SVP_FPS_OFF);
+    t.sourceFps = (m_svpSourceFps > 1.0) ? m_svpSourceFps : 24.0;
+    t.screenRefreshHz = (m_svpScreenHz >= 24) ? m_svpScreenHz : 60;
+    switch (cfg.targetFpsMode) {
+    case SVP_FPS_SCREEN_REFRESH: t.targetFps = (double)t.screenRefreshHz; break;
+    case SVP_FPS_2X:             t.targetFps = t.sourceFps * 2.0; break;
+    case SVP_FPS_3X:             t.targetFps = t.sourceFps * 3.0; break;
+    case SVP_FPS_60:             t.targetFps = 60.0; break;
+    case SVP_FPS_120:            t.targetFps = 120.0; break;
+    case SVP_FPS_144:            t.targetFps = 144.0; break;
+    default:                     t.targetFps = t.sourceFps; break;
+    }
+    if (cfg.profile == SVP_PROFILE_AUTO) {
+        if (m_videoWidth >= 3000) t.effectiveProfile = SVP_PROFILE_4K_PERF;
+        else if (t.sourceFps <= 16.0) t.effectiveProfile = SVP_PROFILE_ANIME;
+        else if (t.sourceFps >= 29.0) t.effectiveProfile = SVP_PROFILE_SPORTS;
+        else t.effectiveProfile = SVP_PROFILE_CINEMA;
+    } else {
+        t.effectiveProfile = cfg.profile;
+    }
+    t.sceneCutDetected = m_svpSceneCut;
+    t.cropTop = m_bbTop;
+    t.cropBottom = m_bbBottom;
+    t.cropLeft = m_bbLeft;
+    t.cropRight = m_bbRight;
+    t.avgMotionPx = m_svpAvgMotionPx;
+    t.outerLightActive = (cfg.outerLightMode != SVP_LIGHT_OFF);
+    return t;
+}
+
+const wchar_t* CVideoRenderer::GetSvpTargetFpsName(SvpTargetFpsMode m) {
+    switch (m) {
+    case SVP_FPS_SCREEN_REFRESH: return L"To Screen Refresh Rate (Auto)";
+    case SVP_FPS_2X:             return L"2x Source FPS";
+    case SVP_FPS_3X:             return L"3x Source FPS";
+    case SVP_FPS_60:             return L"Fixed 60 fps";
+    case SVP_FPS_120:            return L"Fixed 120 fps";
+    case SVP_FPS_144:            return L"Fixed 144 fps";
+    default:                     return L"Off";
+    }
+}
+
+const wchar_t* CVideoRenderer::GetSvpProfileName(SvpProfileMode p) {
+    switch (p) {
+    case SVP_PROFILE_CINEMA:     return L"Cinema (24fps Adaptive Film)";
+    case SVP_PROFILE_ANIME:      return L"Anime / Animation (Sharp Cel-Edge)";
+    case SVP_PROFILE_SPORTS:     return L"Sports & Action (Fast Motion)";
+    case SVP_PROFILE_4K_PERF:    return L"4K / UHD Performance";
+    case SVP_PROFILE_MAX_SMOOTH: return L"Uniform Max Smoothness (120/144Hz)";
+    default:                     return L"Auto (Smart Match by Resolution & FPS)";
+    }
+}
+
+const wchar_t* CVideoRenderer::GetSvpMaskName(SvpArtifactMask m) {
+    switch (m) {
+    case SVP_MASK_DISABLED: return L"Disabled (Max Fluidity)";
+    case SVP_MASK_WEAK:     return L"Weak";
+    case SVP_MASK_STRONG:   return L"Strong (Minimum Artifacts)";
+    default:                return L"Normal (Balanced)";
+    }
+}
+
+const wchar_t* CVideoRenderer::GetSvpBlackBarsName(SvpBlackBarsMode b) {
+    switch (b) {
+    case SVP_BB_DETECT_ONLY: return L"Detect Only (For Outer Lighting)";
+    case SVP_BB_AUTOCROP:    return L"Auto-Crop Black Bars (Fill Screen)";
+    default:                 return L"Off";
+    }
+}
+
+const wchar_t* CVideoRenderer::GetSvpOuterLightName(SvpOuterLightMode l) {
+    switch (l) {
+    case SVP_LIGHT_BLACKBARS:     return L"Fill Black Bars (SVPlight Glow)";
+    case SVP_LIGHT_AMBIENT_4SIDE: return L"4-Side Full Ambient Frame Glow";
+    default:                      return L"Off";
+    }
+}
+
+void CVideoRenderer::UpdateSvpOpticalFlow(const uint8_t* pData, int width, int height) {
+    if (!pData || width < 32 || height < 32) return;
+    size_t totalBytes = (size_t)width * (size_t)height * 4;
+    double nowSec = NowQpcSeconds();
+    if (m_svpLastFrameSec > 0.0) {
+        double dt = nowSec - m_svpLastFrameSec;
+        if (dt >= 0.006 && dt <= 0.125) {
+            m_svpSrcIntervalSec = m_svpSrcIntervalSec * 0.75 + dt * 0.25;
+        }
+    }
+    m_svpLastFrameSec = nowSec;
+
+    // 1. Downsample BGRA frame to 160x90 luma for ultra-fast (<0.4ms) optical flow estimation
+    m_svpCurLuma.resize(SVP_FLOW_W * SVP_FLOW_H);
+    for (int fy = 0; fy < SVP_FLOW_H; ++fy) {
+        int sy = (fy * height) / SVP_FLOW_H;
+        const uint8_t* row = pData + (size_t)sy * width * 4;
+        uint8_t* dst = m_svpCurLuma.data() + fy * SVP_FLOW_W;
+        for (int fx = 0; fx < SVP_FLOW_W; ++fx) {
+            int sx = (fx * width) / SVP_FLOW_W;
+            const uint8_t* px = row + sx * 4;
+            dst[fx] = (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8);
+        }
+    }
+
+    bool canEstimate = (m_svpPrevLuma.size() == (size_t)(SVP_FLOW_W * SVP_FLOW_H) &&
+                        m_interpPrevW == width && m_interpPrevH == height &&
+                        m_interpPrevFrame.size() == totalBytes);
+
+    if (canEstimate) {
+        const int bw = SVP_FLOW_W / SVP_GRID_X; // 8
+        const int bh = SVP_FLOW_H / SVP_GRID_Y; // 8
+        int highSadBlocks = 0;
+        double totalSad = 0.0;
+        double totalMotion = 0.0;
+
+        auto blockSad = [&](int bx0, int by0, int dx, int dy) -> int {
+            int sad = 0;
+            for (int y = 0; y < bh; y += 2) {
+                int y0 = by0 + y;
+                int y1 = (std::max)(0, (std::min)(SVP_FLOW_H - 1, y0 + dy));
+                const uint8_t* r0 = m_svpPrevLuma.data() + y0 * SVP_FLOW_W;
+                const uint8_t* r1 = m_svpCurLuma.data() + y1 * SVP_FLOW_W;
+                for (int x = 0; x < bw; x += 2) {
+                    int x0 = bx0 + x;
+                    int x1 = (std::max)(0, (std::min)(SVP_FLOW_W - 1, x0 + dx));
+                    sad += abs((int)r0[x0] - (int)r1[x1]);
+                }
+            }
+            return sad; // 16 sample points per block
+        };
+
+        for (int gy = 0; gy < SVP_GRID_Y; ++gy) {
+            int by0 = gy * bh;
+            for (int gx = 0; gx < SVP_GRID_X; ++gx) {
+                int bx0 = gx * bw;
+                int bestDx = 0, bestDy = 0;
+                int bestSad = blockSad(bx0, by0, 0, 0);
+
+                // Stage 1: Coarse search (step 3, radius +-6)
+                if (bestSad > 32) {
+                    static const int kCoarse[][2] = {
+                        {-3,0},{3,0},{0,-3},{0,3},{-3,-3},{3,-3},{-3,3},{3,3},
+                        {-6,0},{6,0},{0,-6},{0,6}
+                    };
+                    for (const auto& d : kCoarse) {
+                        int s = blockSad(bx0, by0, d[0], d[1]);
+                        if (s < bestSad) { bestSad = s; bestDx = d[0]; bestDy = d[1]; }
+                    }
+                    // Stage 2: Fine 1-pixel refinement around best match
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            int s = blockSad(bx0, by0, bestDx + dx, bestDy + dy);
+                            if (s < bestSad) { bestSad = s; bestDx += dx; bestDy += dy; }
+                        }
+                    }
+                }
+
+                int idx = gy * SVP_GRID_X + gx;
+                // Temporal vector damping for smooth, coherent motion field
+                m_svpMvX[idx] = m_svpMvX[idx] * 0.20f + (float)bestDx * 0.80f;
+                m_svpMvY[idx] = m_svpMvY[idx] * 0.20f + (float)bestDy * 0.80f;
+                m_svpMvSad[idx] = bestSad;
+                totalSad += bestSad;
+                totalMotion += sqrt((double)bestDx * bestDx + (double)bestDy * bestDy);
+                if (bestSad > 460) highSadBlocks++;
+            }
+        }
+
+        const int totalBlocks = SVP_GRID_X * SVP_GRID_Y;
+        double avgSadPerPx = totalSad / (double)(totalBlocks * 16);
+        m_svpAvgMotionPx = (totalMotion / (double)totalBlocks) * ((double)width / (double)SVP_FLOW_W);
+        // Scene-cut protection: hard cuts never morph/ghost
+        m_svpSceneCut = (avgSadPerPx > 34.0 || highSadBlocks > (totalBlocks * 62) / 100);
+        m_svpHasFlow = true;
+    } else {
+        m_svpHasFlow = false;
+        m_svpSceneCut = true;
+    }
+
+    // Preserve previous frame & luma BEFORE overwriting for next sub-frame synthesis
+    // Note: Keep m_interpPrevFrame holding the PREVIOUS full frame until the NEXT RenderFrame!
+    // Wait: during Paint() we interpolate between m_interpPrevFrame (prev) and m_frameData (cur).
+    // So here we copy the OLD cur frame? No—RenderFrame already wrote new frame into m_frameData!
+    // We swap at the END of UpdateSvpOpticalFlow only if we keep a separate backup—Wait:
+    // Notice m_frameData was JUST overwritten by sws_scale BEFORE ApplyMotionInterpolation!
+    // So m_interpPrevFrame STILL holds the true PREVIOUS frame right now!
+    // We only need to save the new frame for the NEXT call—Wait: if we overwrite m_interpPrevFrame
+    // right now, Paint() would have prev == cur!
+    // Solution: keep m_svpPrevLuma updated now, and keep m_interpPrevFrame as prev; wait—then where
+    // does prev come from next time? Let's use a 2-slot ring: copy m_frameData into m_interpPrevFrame
+    // at the START of RenderFrame BEFORE sws_scale overwrites m_frameData!
+    m_svpPrevLuma = m_svpCurLuma;
+}
+
+void CVideoRenderer::SynthesizeSvpFrame(double alpha, const SvpConfig& cfg, int width, int height, std::vector<uint8_t>& outBuf) {
+    size_t totalBytes = (size_t)width * (size_t)height * 4;
+    if (m_interpPrevFrame.size() != totalBytes || m_frameData.size() != totalBytes) return;
+    if (outBuf.size() != totalBytes) outBuf.resize(totalBytes);
+
+    // Resolve effective SVP profile
+    SvpProfileMode prof = cfg.profile;
+    if (prof == SVP_PROFILE_AUTO) {
+        if (width >= 3000) prof = SVP_PROFILE_4K_PERF;
+        else if (m_svpSourceFps <= 16.0) prof = SVP_PROFILE_ANIME;
+        else if (m_svpSourceFps >= 29.0) prof = SVP_PROFILE_SPORTS;
+        else prof = SVP_PROFILE_CINEMA;
+    }
+
+    // Artifact masking pixel-difference threshold (sum of |dR|+|dG|+|dB|)
+    int maskThresh = 95;
+    if (cfg.artifactMask == SVP_MASK_DISABLED) maskThresh = 400;
+    else if (cfg.artifactMask == SVP_MASK_WEAK) maskThresh = 145;
+    else if (cfg.artifactMask == SVP_MASK_STRONG) maskThresh = 58;
+    if (prof == SVP_PROFILE_ANIME) maskThresh = (std::min)(maskThresh, 68);
+
+    float mvScale = (prof == SVP_PROFILE_CINEMA) ? 0.85f :
+                    (prof == SVP_PROFILE_MAX_SMOOTH) ? 1.0f : 0.92f;
+    float scaleX = ((float)width / (float)SVP_FLOW_W) * mvScale;
+    float scaleY = ((float)height / (float)SVP_FLOW_H) * mvScale;
+
+    int wCur = (int)(alpha * 256.0 + 0.5);
+    int wPrev = 256 - wCur;
+    const uint8_t* prevPtr = m_interpPrevFrame.data();
+    const uint8_t* curPtr  = m_frameData.data();
+    uint8_t* dstPtr = outBuf.data();
+
+    int splitX = cfg.demoSplit ? (width / 2) : 0;
+    bool fast4k = (prof == SVP_PROFILE_4K_PERF && width >= 2560);
+
+    for (int y = 0; y < height; ++y) {
+        int gy = (std::min)(SVP_GRID_Y - 1, (y * SVP_GRID_Y) / height);
+        const uint8_t* curRow = curPtr + (size_t)y * width * 4;
+        uint8_t* dstRow = dstPtr + (size_t)y * width * 4;
+
+        // Left half of Demo Split = pristine un-interpolated original frame
+        if (splitX > 0) {
+            memcpy(dstRow, curRow, (size_t)splitX * 4);
+        }
+
+        for (int gx = 0; gx < SVP_GRID_X; ++gx) {
+            int x0 = (gx * width) / SVP_GRID_X;
+            int x1 = ((gx + 1) * width) / SVP_GRID_X;
+            if (x1 <= splitX) continue;
+            if (x0 < splitX) x0 = splitX;
+
+            int bIdx = gy * SVP_GRID_X + gx;
+            float vx = m_svpMvX[bIdx] * scaleX;
+            float vy = m_svpMvY[bIdx] * scaleY;
+            bool highSad = (cfg.artifactMask != SVP_MASK_DISABLED && m_svpMvSad[bIdx] > (maskThresh * 4));
+
+            int dxPrev = highSad ? 0 : (int)roundf(-(float)alpha * vx);
+            int dyPrev = highSad ? 0 : (int)roundf(-(float)alpha * vy);
+            int dxCur  = highSad ? 0 : (int)roundf((float)(1.0 - alpha) * vx);
+            int dyCur  = highSad ? 0 : (int)roundf((float)(1.0 - alpha) * vy);
+
+            int pyPrev = (std::max)(0, (std::min)(height - 1, y + dyPrev));
+            int pyCur  = (std::max)(0, (std::min)(height - 1, y + dyCur));
+            const uint8_t* pRow = prevPtr + (size_t)pyPrev * width * 4;
+            const uint8_t* cRow = curPtr  + (size_t)pyCur  * width * 4;
+
+            if (fast4k) {
+                // 2x horizontal stride synthesis for ultra-fast 4K 60fps CPU performance
+                for (int x = x0; x < x1; x += 2) {
+                    int pxP = (std::max)(0, (std::min)(width - 1, x + dxPrev));
+                    int pxC = (std::max)(0, (std::min)(width - 1, x + dxCur));
+                    const uint8_t* a = pRow + (size_t)pxP * 4;
+                    const uint8_t* b = cRow + (size_t)pxC * 4;
+                    uint8_t* d = dstRow + (size_t)x * 4;
+                    d[0] = (uint8_t)((a[0] * wPrev + b[0] * wCur) >> 8);
+                    d[1] = (uint8_t)((a[1] * wPrev + b[1] * wCur) >> 8);
+                    d[2] = (uint8_t)((a[2] * wPrev + b[2] * wCur) >> 8);
+                    d[3] = 255;
+                    if (x + 1 < x1) {
+                        d[4] = d[0]; d[5] = d[1]; d[6] = d[2]; d[7] = 255;
+                    }
+                }
+            } else {
+                for (int x = x0; x < x1; ++x) {
+                    int pxP = (std::max)(0, (std::min)(width - 1, x + dxPrev));
+                    int pxC = (std::max)(0, (std::min)(width - 1, x + dxCur));
+                    const uint8_t* a = pRow + (size_t)pxP * 4;
+                    const uint8_t* b = cRow + (size_t)pxC * 4;
+                    int diff = abs((int)a[0] - (int)b[0]) + abs((int)a[1] - (int)b[1]) + abs((int)a[2] - (int)b[2]);
+                    uint8_t* d = dstRow + (size_t)x * 4;
+                    if (diff > maskThresh) {
+                        // Artifact masking: fall back cleanly to nearest unwarped pixel on occlusions
+                        const uint8_t* fallback = (alpha >= 0.5) ? (curRow + (size_t)x * 4) : (prevPtr + ((size_t)y * width + x) * 4);
+                        d[0] = (uint8_t)((fallback[0] * 3 + ((a[0] * wPrev + b[0] * wCur) >> 8)) >> 2);
+                        d[1] = (uint8_t)((fallback[1] * 3 + ((a[1] * wPrev + b[1] * wCur) >> 8)) >> 2);
+                        d[2] = (uint8_t)((fallback[2] * 3 + ((a[2] * wPrev + b[2] * wCur) >> 8)) >> 2);
+                        d[3] = 255;
+                    } else {
+                        d[0] = (uint8_t)((a[0] * wPrev + b[0] * wCur) >> 8);
+                        d[1] = (uint8_t)((a[1] * wPrev + b[1] * wCur) >> 8);
+                        d[2] = (uint8_t)((a[2] * wPrev + b[2] * wCur) >> 8);
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void CVideoRenderer::DetectBlackBarsAndLight(const uint8_t* pData, int width, int height, const SvpConfig& cfg) {
+    if (!pData || width < 64 || height < 64) return;
+    m_bbFrameCounter++;
+
+    // 1. Fast Black Bars scan every 8 frames (with dark-scene safety guard)
+    if (cfg.blackBarsMode != SVP_BB_OFF && (m_bbFrameCounter % 8 == 1)) {
+        // Guard: skip scan if center of frame is pitch black (fade-to-black)
+        int centerSum = 0;
+        for (int i = 0; i < 16; ++i) {
+            int cx = width / 4 + (i * (width / 2)) / 16;
+            int cy = height / 4 + ((i * 5) % 16) * (height / 2) / 16;
+            const uint8_t* px = pData + ((size_t)cy * width + cx) * 4;
+            centerSum += (px[0] + px[1] + px[2]);
+        }
+        if (centerSum > 16 * 30) {
+            const int lumaThresh = 20;
+            int maxV = height / 4;
+            int maxH = width / 4;
+
+            auto isRowBlack = [&](int y) -> bool {
+                const uint8_t* row = pData + (size_t)y * width * 4;
+                for (int k = 1; k <= 12; ++k) {
+                    int x = (k * width) / 13;
+                    const uint8_t* p = row + (size_t)x * 4;
+                    if (((p[0] + p[1] + p[2]) / 3) > lumaThresh) return false;
+                }
+                return true;
+            };
+            auto isColBlack = [&](int x) -> bool {
+                for (int k = 1; k <= 12; ++k) {
+                    int y = (k * height) / 13;
+                    const uint8_t* p = pData + ((size_t)y * width + x) * 4;
+                    if (((p[0] + p[1] + p[2]) / 3) > lumaThresh) return false;
+                }
+                return true;
+            };
+
+            int top = 0;    while (top < maxV && isRowBlack(top)) top += 2;
+            int bot = 0;    while (bot < maxV && isRowBlack(height - 1 - bot)) bot += 2;
+            int left = 0;   while (left < maxH && isColBlack(left)) left += 2;
+            int right = 0;  while (right < maxH && isColBlack(width - 1 - right)) right += 2;
+
+            // Require minimum 8px bar to avoid jittering on 1-2px encoding edge noise
+            if (top < 8) top = 0;
+            if (bot < 8) bot = 0;
+            if (left < 8) left = 0;
+            if (right < 8) right = 0;
+
+            m_bbTop    = (m_bbTop * 3 + top) / 4;
+            m_bbBottom = (m_bbBottom * 3 + bot) / 4;
+            m_bbLeft   = (m_bbLeft * 3 + left) / 4;
+            m_bbRight  = (m_bbRight * 3 + right) / 4;
+        }
+    }
+
+    // 2. SVPlight Edge Color Zone Sampling (16 zones per edge, smooth temporal decay)
+    if (cfg.outerLightMode != SVP_LIGHT_OFF) {
+        int ax0 = (std::min)(width / 3, m_bbLeft);
+        int ax1 = (std::max)(ax0 + 16, width - (std::min)(width / 3, m_bbRight));
+        int ay0 = (std::min)(height / 3, m_bbTop);
+        int ay1 = (std::max)(ay0 + 16, height - (std::min)(height / 3, m_bbBottom));
+        int aw = ax1 - ax0;
+        int ah = ay1 - ay0;
+        int depthY = (std::max)(4, ah / 14);
+        int depthX = (std::max)(4, aw / 14);
+        float blend = m_lightInitialized ? 0.18f : 1.0f;
+
+        for (int z = 0; z < SVP_LIGHT_ZONES; ++z) {
+            int zx = ax0 + ((z * 2 + 1) * aw) / (SVP_LIGHT_ZONES * 2);
+            int zy = ay0 + ((z * 2 + 1) * ah) / (SVP_LIGHT_ZONES * 2);
+            const uint8_t* pT = pData + ((size_t)(ay0 + depthY / 2) * width + zx) * 4;
+            const uint8_t* pB = pData + ((size_t)(ay1 - 1 - depthY / 2) * width + zx) * 4;
+            const uint8_t* pL = pData + ((size_t)zy * width + (ax0 + depthX / 2)) * 4;
+            const uint8_t* pR = pData + ((size_t)zy * width + (ax1 - 1 - depthX / 2)) * 4;
+
+            for (int c = 0; c < 3; ++c) {
+                m_lightTop[z][c]   = m_lightTop[z][c]   * (1.0f - blend) + pT[2 - c] * blend;
+                m_lightBot[z][c]   = m_lightBot[z][c]   * (1.0f - blend) + pB[2 - c] * blend;
+                m_lightLeft[z][c]  = m_lightLeft[z][c]  * (1.0f - blend) + pL[2 - c] * blend;
+                m_lightRight[z][c] = m_lightRight[z][c] * (1.0f - blend) + pR[2 - c] * blend;
+            }
+        }
+        m_lightInitialized = true;
+    }
+}
+
+void CVideoRenderer::DrawSvpOuterLighting(HDC hdc, int dstX, int dstW, int destHeight, const RECT& viewRect, const SvpConfig& cfg) {
+    float scale = (float)(std::max)(15, (std::min)(100, cfg.outerLightIntensity)) / 100.0f * 0.72f;
+
+    auto drawHorizStrip = [&](int yTop, int yBot, const float zones[SVP_LIGHT_ZONES][3], bool fadeUp) {
+        int h = yBot - yTop;
+        if (h <= 0) return;
+        const int steps = (std::min)(12, (std::max)(2, h / 6));
+        for (int z = 0; z < SVP_LIGHT_ZONES; ++z) {
+            int x0 = dstX + (z * dstW) / SVP_LIGHT_ZONES;
+            int x1 = dstX + ((z + 1) * dstW) / SVP_LIGHT_ZONES;
+            for (int s = 0; s < steps; ++s) {
+                float t = (float)(s + 0.5f) / (float)steps;
+                float falloff = fadeUp ? (t * t) : ((1.0f - t) * (1.0f - t));
+                float k = scale * (0.18f + 0.82f * falloff);
+                int r = (std::min)(255, (int)(zones[z][0] * k));
+                int g = (std::min)(255, (int)(zones[z][1] * k));
+                int b = (std::min)(255, (int)(zones[z][2] * k));
+                RECT rc = { x0, yTop + (s * h) / steps, x1, yTop + ((s + 1) * h) / steps };
+                HBRUSH br = CreateSolidBrush(RGB(r, g, b));
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+            }
+        }
+    };
+
+    auto drawVertStrip = [&](int xLeft, int xRight, const float zones[SVP_LIGHT_ZONES][3], bool fadeLeft) {
+        int w = xRight - xLeft;
+        if (w <= 0) return;
+        const int steps = (std::min)(12, (std::max)(2, w / 6));
+        for (int z = 0; z < SVP_LIGHT_ZONES; ++z) {
+            int y0 = (z * destHeight) / SVP_LIGHT_ZONES;
+            int y1 = ((z + 1) * destHeight) / SVP_LIGHT_ZONES;
+            for (int s = 0; s < steps; ++s) {
+                float t = (float)(s + 0.5f) / (float)steps;
+                float falloff = fadeLeft ? (t * t) : ((1.0f - t) * (1.0f - t));
+                float k = scale * (0.18f + 0.82f * falloff);
+                int r = (std::min)(255, (int)(zones[z][0] * k));
+                int g = (std::min)(255, (int)(zones[z][1] * k));
+                int b = (std::min)(255, (int)(zones[z][2] * k));
+                RECT rc = { xLeft + (s * w) / steps, y0, xLeft + ((s + 1) * w) / steps, y1 };
+                HBRUSH br = CreateSolidBrush(RGB(r, g, b));
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+            }
+        }
+    };
+
+    if (viewRect.top > 0) {
+        drawHorizStrip(0, viewRect.top, m_lightTop, true);
+        drawHorizStrip(viewRect.bottom, destHeight, m_lightBot, false);
+    }
+    if (viewRect.left > dstX) {
+        drawVertStrip(dstX, viewRect.left, m_lightLeft, true);
+        drawVertStrip(viewRect.right, dstX + dstW, m_lightRight, false);
+    }
+
+    // Full 4-side ambient frame halo even when video fills the window cleanly
+    if (cfg.outerLightMode == SVP_LIGHT_AMBIENT_4SIDE) {
+        const int pad = 18;
+        if (viewRect.top <= 0 && destHeight > pad * 4) {
+            drawHorizStrip(0, pad, m_lightTop, false);
+            drawHorizStrip(destHeight - pad, destHeight, m_lightBot, true);
+        }
+        if (viewRect.left <= dstX && dstW > pad * 4) {
+            drawVertStrip(dstX, dstX + pad, m_lightLeft, false);
+            drawVertStrip(dstX + dstW - pad, dstX + dstW, m_lightRight, true);
+        }
+    }
+}
+
+void CVideoRenderer::DrawSvpOverlays(HDC hdc, const RECT& viewRect, const SvpConfig& cfg) {
+    int vw = viewRect.right - viewRect.left;
+    int vh = viewRect.bottom - viewRect.top;
+    if (vw < 120 || vh < 80) return;
+
+    // 1. Live Optical Flow Motion Vector Arrows
+    if (cfg.showVectors && m_svpHasFlow) {
+        HPEN hVecPen = CreatePen(PS_SOLID, 1, RGB(0, 235, 165));
+        HGDIOBJ oldP = SelectObject(hdc, hVecPen);
+        float sx = (float)vw / (float)SVP_FLOW_W;
+        float sy = (float)vh / (float)SVP_FLOW_H;
+        for (int gy = 0; gy < SVP_GRID_Y; ++gy) {
+            int cy = viewRect.top + ((gy * 2 + 1) * vh) / (SVP_GRID_Y * 2);
+            for (int gx = 0; gx < SVP_GRID_X; ++gx) {
+                int cx = viewRect.left + ((gx * 2 + 1) * vw) / (SVP_GRID_X * 2);
+                int idx = gy * SVP_GRID_X + gx;
+                int dx = (int)(m_svpMvX[idx] * sx * 1.5f);
+                int dy = (int)(m_svpMvY[idx] * sy * 1.5f);
+                if (abs(dx) + abs(dy) >= 2) {
+                    MoveToEx(hdc, cx, cy, nullptr);
+                    LineTo(hdc, cx + dx, cy + dy);
+                }
+            }
+        }
+        SelectObject(hdc, oldP);
+        DeleteObject(hVecPen);
+    }
+
+    // 2. SVP Demo Mode Split-Screen Divider & Live FPS Badges
+    if (cfg.demoSplit) {
+        int midX = (viewRect.left + viewRect.right) / 2;
+        HPEN hDiv = CreatePen(PS_SOLID, 2, RGB(0, 210, 255));
+        HGDIOBJ oldP = SelectObject(hdc, hDiv);
+        MoveToEx(hdc, midX, viewRect.top, nullptr);
+        LineTo(hdc, midX, viewRect.bottom);
+        SelectObject(hdc, oldP);
+        DeleteObject(hDiv);
+
+        SvpTelemetry tel = GetSvpTelemetry();
+        wchar_t lblL[64], lblR[96];
+        swprintf_s(lblL, L"ORIGINAL  %.1f fps", tel.sourceFps);
+        swprintf_s(lblR, L"SVP MEMC  %.0f fps  (%s)", tel.targetFps, GetSvpProfileName(tel.effectiveProfile));
+
+        SetBkMode(hdc, TRANSPARENT);
+        HFONT hF = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(hdc, hF);
+
+        RECT rL = { viewRect.left + 12, viewRect.top + 12, midX - 12, viewRect.top + 36 };
+        RECT rR = { midX + 12, viewRect.top + 12, viewRect.right - 12, viewRect.top + 36 };
+        SetTextColor(hdc, RGB(215, 222, 232));
+        DrawTextW(hdc, lblL, -1, &rL, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, RGB(0, 225, 255));
+        DrawTextW(hdc, lblR, -1, &rR, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, oldF);
+        DeleteObject(hF);
+    }
+}
+
+bool CVideoRenderer::CaptureSvpCastJpeg(std::vector<uint8_t>& outJpeg, int maxWidth) {
+    outJpeg.clear();
+    bool svpOn = GetSvpConfig().enabled || m_motionInterpEnabled.load();
+    std::vector<uint8_t> pixels;
+    int srcW = 0, srcH = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_renderLock);
+        if (m_frameData.empty() || m_videoWidth <= 0 || m_videoHeight <= 0) return false;
+        srcW = m_videoWidth;
+        srcH = m_videoHeight;
+        // Prefer the latest SVP optical-flow interpolated frame if present
+        if (svpOn && m_svpInterpOut.size() == m_frameData.size()) {
+            pixels = m_svpInterpOut;
+        } else {
+            pixels = m_frameData;
+        }
+    }
+
+    int outW = srcW;
+    int outH = srcH;
+    if (maxWidth > 0 && srcW > maxWidth) {
+        outW = maxWidth;
+        outH = (std::max)(16, (srcH * maxWidth) / srcW);
+    }
+
+    static std::once_flag s_gdipInit;
+    static ULONG_PTR s_gdipToken = 0;
+    std::call_once(s_gdipInit, []() {
+        Gdiplus::GdiplusStartupInput input;
+        Gdiplus::GdiplusStartup(&s_gdipToken, &input, nullptr);
+    });
+
+    Gdiplus::Bitmap srcBmp(srcW, srcH, srcW * 4, PixelFormat32bppRGB, pixels.data());
+    if (srcBmp.GetLastStatus() != Gdiplus::Ok) return false;
+
+    std::unique_ptr<Gdiplus::Bitmap> scaled;
+    Gdiplus::Bitmap* toSave = &srcBmp;
+    if (outW != srcW || outH != srcH) {
+        scaled.reset(new Gdiplus::Bitmap(outW, outH, PixelFormat24bppRGB));
+        Gdiplus::Graphics g(scaled.get());
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        g.DrawImage(&srcBmp, 0, 0, outW, outH);
+        toSave = scaled.get();
+    }
+
+    CLSID jpgClsid = {};
+    UINT num = 0, size = 0;
+    Gdiplus::GetImageEncodersSize(&num, &size);
+    if (size == 0) return false;
+    std::vector<uint8_t> encBuf(size);
+    auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(encBuf.data());
+    if (Gdiplus::GetImageEncoders(num, size, encoders) != Gdiplus::Ok) return false;
+    bool found = false;
+    for (UINT i = 0; i < num; ++i) {
+        if (encoders[i].MimeType && wcscmp(encoders[i].MimeType, L"image/jpeg") == 0) {
+            jpgClsid = encoders[i].Clsid;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    IStream* pStream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &pStream)) || !pStream) return false;
+
+    Gdiplus::EncoderParameters params = {};
+    params.Count = 1;
+    ULONG quality = 76;
+    params.Parameter[0].Guid = Gdiplus::EncoderQuality;
+    params.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    params.Parameter[0].NumberOfValues = 1;
+    params.Parameter[0].Value = &quality;
+
+    bool ok = (toSave->Save(pStream, &jpgClsid, &params) == Gdiplus::Ok);
+    if (ok) {
+        HGLOBAL hMem = nullptr;
+        if (SUCCEEDED(GetHGlobalFromStream(pStream, &hMem)) && hMem) {
+            SIZE_T sz = GlobalSize(hMem);
+            void* ptr = GlobalLock(hMem);
+            if (ptr && sz > 0) {
+                outJpeg.resize(sz);
+                memcpy(outJpeg.data(), ptr, sz);
+            }
+            if (ptr) GlobalUnlock(hMem);
+        }
+    }
+    pStream->Release();
+    return !outJpeg.empty();
 }

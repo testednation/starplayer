@@ -58,6 +58,7 @@ sources = [
     r"src\App\TaskbarIntegration.cpp",
     r"src\App\TaskbarPlayerBar.cpp",
     r"src\App\JplaySettingsDialog.cpp",
+    r"src\App\SvpControlDialog.cpp",
     r"src\App\SmartLibraryDialog.cpp",
     r"src\App\BatchTranscoderDialog.cpp",
     r"src\App\RemoteControlServer.cpp",

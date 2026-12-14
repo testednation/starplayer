@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.4.0 (Build 20261211)
+;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.5.0 (Build 20261213)
 ; ============================================================================
 ;  Runs on both 32-bit (x86) and 64-bit Windows.
 ;  Bundles the 32-bit LAV FFmpeg runtime so no download prompt appears on
@@ -10,8 +10,8 @@
 
 #define MyAppName "StarPlayer (32-bit)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "2.4.0"
-#define MyAppBuild "20261211"
+#define MyAppVersion "2.5.0"
+#define MyAppBuild "20261213"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"

@@ -69,6 +69,77 @@ enum StabilizationMode {
     STAB_COUNT
 };
 
+// SVP (SmoothVideo Project) Motion Interpolation & Outer Lighting Suite
+enum SvpTargetFpsMode {
+    SVP_FPS_OFF = 0,
+    SVP_FPS_SCREEN_REFRESH,  // Match monitor refresh rate (60/75/120/144/165/240Hz)
+    SVP_FPS_2X,              // 2x source FPS (e.g. 24->48, 30->60)
+    SVP_FPS_3X,              // 3x source FPS (e.g. 24->72)
+    SVP_FPS_60,              // Fixed 60 fps
+    SVP_FPS_120,             // Fixed 120 fps
+    SVP_FPS_144,             // Fixed 144 fps
+    SVP_FPS_COUNT
+};
+
+enum SvpProfileMode {
+    SVP_PROFILE_AUTO = 0,    // Auto-select by resolution & source FPS
+    SVP_PROFILE_CINEMA,      // 24fps Film (gentle anti-soap-opera adaptive flow)
+    SVP_PROFILE_ANIME,       // 12/24fps Animation (sharp cel edges + duplicate-frame aware)
+    SVP_PROFILE_SPORTS,      // High-motion sports/action (tight artifact masking)
+    SVP_PROFILE_4K_PERF,     // 4K/UHD performance mode (fast coarse grid)
+    SVP_PROFILE_MAX_SMOOTH,  // Uniform maximum smoothness (120/144Hz fluid flow)
+    SVP_PROFILE_COUNT
+};
+
+enum SvpArtifactMask {
+    SVP_MASK_DISABLED = 0,
+    SVP_MASK_WEAK,
+    SVP_MASK_NORMAL,
+    SVP_MASK_STRONG,
+    SVP_MASK_COUNT
+};
+
+enum SvpBlackBarsMode {
+    SVP_BB_OFF = 0,
+    SVP_BB_DETECT_ONLY,      // Detect active bounds for SVPlight without cropping
+    SVP_BB_AUTOCROP,         // Automatically crop baked letterbox/pillarbox bars
+    SVP_BB_COUNT
+};
+
+enum SvpOuterLightMode {
+    SVP_LIGHT_OFF = 0,
+    SVP_LIGHT_BLACKBARS,     // Illuminate letterbox / pillarbox bars with edge colors
+    SVP_LIGHT_AMBIENT_4SIDE, // Full 4-side Ambilight outer frame glow
+    SVP_LIGHT_COUNT
+};
+
+struct SvpConfig {
+    bool enabled = false;
+    SvpTargetFpsMode targetFpsMode = SVP_FPS_SCREEN_REFRESH;
+    SvpProfileMode profile = SVP_PROFILE_AUTO;
+    SvpArtifactMask artifactMask = SVP_MASK_NORMAL;
+    SvpBlackBarsMode blackBarsMode = SVP_BB_OFF;
+    SvpOuterLightMode outerLightMode = SVP_LIGHT_OFF;
+    int outerLightIntensity = 70; // 20..100%
+    bool demoSplit = false;       // Left=Original, Right=SVP Interpolated
+    bool showVectors = false;     // Draw live optical flow motion vectors
+};
+
+struct SvpTelemetry {
+    bool active = false;
+    double sourceFps = 24.0;
+    double targetFps = 60.0;
+    int screenRefreshHz = 60;
+    SvpProfileMode effectiveProfile = SVP_PROFILE_CINEMA;
+    bool sceneCutDetected = false;
+    int cropTop = 0;
+    int cropBottom = 0;
+    int cropLeft = 0;
+    int cropRight = 0;
+    double avgMotionPx = 0.0;
+    bool outerLightActive = false;
+};
+
 class CVideoRenderer {
 private:
     HWND m_hwnd;
@@ -132,11 +203,45 @@ private:
     int m_lutTrc;
     uint8_t m_hdrLut[256];
 
-    // Motion Interpolation (Smooth Motion temporal frame blend)
+    // Motion Interpolation & SVP (SmoothVideo Project) Optical Flow MEMC Engine
     std::atomic<bool> m_motionInterpEnabled;
     std::vector<uint8_t> m_interpPrevFrame;
+    std::vector<uint8_t> m_svpInterpOut;
     int m_interpPrevW;
     int m_interpPrevH;
+
+    SvpConfig m_svpConfig;
+    std::mutex m_svpCfgLock;
+    static const int SVP_FLOW_W = 160;
+    static const int SVP_FLOW_H = 90;
+    static const int SVP_GRID_X = 20;
+    static const int SVP_GRID_Y = 11;
+    std::vector<uint8_t> m_svpPrevLuma;
+    std::vector<uint8_t> m_svpCurLuma;
+    float m_svpMvX[SVP_GRID_X * SVP_GRID_Y];
+    float m_svpMvY[SVP_GRID_X * SVP_GRID_Y];
+    int   m_svpMvSad[SVP_GRID_X * SVP_GRID_Y];
+    bool  m_svpHasFlow;
+    bool  m_svpSceneCut;
+    double m_svpLastFrameSec;
+    double m_svpSrcIntervalSec;
+    double m_svpSourceFps;
+    double m_svpAvgMotionPx;
+    int    m_svpScreenHz;
+    std::atomic<bool> m_svpPlaying;
+
+    // SVP Black Bars Detection & SVPlight Outer Lighting
+    int m_bbTop;
+    int m_bbBottom;
+    int m_bbLeft;
+    int m_bbRight;
+    int m_bbFrameCounter;
+    static const int SVP_LIGHT_ZONES = 16;
+    float m_lightTop[SVP_LIGHT_ZONES][3];
+    float m_lightBot[SVP_LIGHT_ZONES][3];
+    float m_lightLeft[SVP_LIGHT_ZONES][3];
+    float m_lightRight[SVP_LIGHT_ZONES][3];
+    bool  m_lightInitialized;
 
     // v2.4.0: Adobe .cube 3D LUT Color Grading & Broadcast Video Scopes (Luma Waveform + RGB Parade)
     std::mutex m_lutLock;
@@ -230,10 +335,21 @@ public:
     float GetHdrPeakNits() const { return m_hdrPeakNits.load(); }
     bool IsHdrContentDetected() const { return m_hdrContentDetected.load(); }
 
-    // Motion Interpolation (24->60fps Smooth Motion)
-    void SetMotionInterpEnabled(bool on) { m_motionInterpEnabled = on; }
+    // Motion Interpolation & SVP (SmoothVideo Project) Full Suite API
+    void SetMotionInterpEnabled(bool on);
     bool IsMotionInterpEnabled() const { return m_motionInterpEnabled.load(); }
-    bool ToggleMotionInterp() { bool n = !m_motionInterpEnabled.load(); m_motionInterpEnabled = n; return n; }
+    bool ToggleMotionInterp();
+    void SetSvpConfig(const SvpConfig& cfg);
+    SvpConfig GetSvpConfig() const;
+    SvpTelemetry GetSvpTelemetry() const;
+    void SetSvpPlaybackInfo(double sourceFps, bool isPlaying);
+    int GetSvpRefreshIntervalMs() const;
+    bool CaptureSvpCastJpeg(std::vector<uint8_t>& outJpeg, int maxWidth = 854);
+    static const wchar_t* GetSvpTargetFpsName(SvpTargetFpsMode m);
+    static const wchar_t* GetSvpProfileName(SvpProfileMode p);
+    static const wchar_t* GetSvpMaskName(SvpArtifactMask m);
+    static const wchar_t* GetSvpBlackBarsName(SvpBlackBarsMode b);
+    static const wchar_t* GetSvpOuterLightName(SvpOuterLightMode l);
 
     // 3D LUT (.cube) Color Grading & Broadcast Video Scopes
     bool LoadCubeLut(const std::wstring& cubePath);
@@ -248,6 +364,13 @@ private:
     void ApplyHdrToneMapping(uint8_t* pData, int width, int height, int trc);
     void ApplyCubeLut(uint8_t* pData, int width, int height);
     void DrawVideoScopes(HDC hdc, int destWidth, int destHeight);
+    void UpdateSvpOpticalFlow(const uint8_t* pData, int width, int height);
+    void SynthesizeSvpFrame(double alpha, const SvpConfig& cfg, int width, int height, std::vector<uint8_t>& outBuf);
+    void DetectBlackBarsAndLight(const uint8_t* pData, int width, int height, const SvpConfig& cfg);
+    void DrawSvpOuterLighting(HDC hdc, int dstX, int dstW, int destHeight, const RECT& viewRect, const SvpConfig& cfg);
+    void DrawSvpOverlays(HDC hdc, const RECT& viewRect, const SvpConfig& cfg);
+    int  QueryScreenRefreshHz() const;
+    static double NowQpcSeconds();
     void ApplyMotionInterpolation(uint8_t* pData, int width, int height);
     void ApplyDeinterlacing(uint8_t* pData, int width, int height);
     void ApplyColorAdjustments(uint8_t* pData, int width, int height);

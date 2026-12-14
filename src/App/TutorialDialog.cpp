@@ -18,7 +18,7 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
         {
             L"🎬 1. Quick Start Guide",
             L"=========================================================================\r\n"
-            L"STARPLAYER v2.3.0 — QUICK START GUIDE\r\n"
+            L"STARPLAYER v2.5.0 — QUICK START GUIDE\r\n"
             L"=========================================================================\r\n\r\n"
             L"Welcome to StarPlayer! StarPlayer is a lightweight, ultra-fast Windows media\r\n"
             L"player and shell preview extension engineered with native Direct3D 11 hardware\r\n"
@@ -40,6 +40,9 @@ static const std::vector<TutorialTopic>& GetTutorialTopics() {
             L"   • Ctrl + Alt + T    : Show / Hide In-Taskbar Player Bar (@MAX Tray Player mode, drag grip to reposition)\r\n"
             L"   • Ctrl + Alt + J    : JPLAY Audiophile Engine Panel (ULTRAstream, WASAPI Exclusive, DAC Link, Bit-Perfect, RAM)\r\n"
             L"   • Ctrl + Alt + H    : JPLAY Hibernate Mode (Zero-Noise Audiophile Listening — press ESC/click to wake)\r\n"
+            L"   • Ctrl + Alt + S    : SVP SmoothVideo Project Panel (60/120/144 fps Optical Flow MEMC, Profiles, Black Bars, SVPcode)\r\n"
+            L"   • Alt + M           : SVP Demo Mode Split-Screen (Original | SVP Real-Time Optical Flow comparison)\r\n"
+            L"   • Alt + O           : Cycle SVPlight Outer / Ambient Lighting (Off / Fill Black Bars / 4-Side Glow)\r\n"
             L"   • Ctrl + B          : WinDVD Boss Key (Instant panic hide & mute, global Ctrl+B to restore)\r\n"
             L"   • Shift + D         : CyberLink Dialogue Clarifier (speech frequency isolation boost)\r\n"
             L"   • Shift + S         : CyberLink Headphone 3D Virtual Surround (CLHP spatial audio)\r\n"

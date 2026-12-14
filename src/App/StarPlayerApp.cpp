@@ -59,6 +59,7 @@ CStarPlayerApp::CStarPlayerApp(HINSTANCE hInst)
       m_preHibernateMainVisible(true), m_preHibernateTaskbarBarVisible(false),
       m_globalHotkeysEnabled(false), m_autoSkipIntroCredits(false),
       m_smartDeviceAutoSwitch(false), m_lastDevCheckTick(0),
+      m_uiTimerMs(40),
       m_isDraggingCanvas(false),
       m_isBossHidden(false), m_bossPrePaused(false), m_bossPreVolume(1.0f) {
     ZeroMemory(&m_dragLastMouse, sizeof(m_dragLastMouse));
@@ -155,13 +156,23 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
         m_playerEngine.SetJplayConfig(jCfg, false);
     }
 
+    // Load persisted SVP (SmoothVideo Project) settings & wire SVPcast frame provider
+    {
+        SvpConfig sCfg = CSvpControlDialog::LoadFromRegistry();
+        m_playerEngine.GetVideoRenderer()->SetSvpConfig(sCfg);
+        m_remoteServer.SetFrameProvider([this](std::vector<uint8_t>& outJpeg) -> bool {
+            return m_playerEngine.GetVideoRenderer()->CaptureSvpCastJpeg(outJpeg, 854);
+        });
+    }
+
     // Initialize true In-Taskbar Player Bar (@MAX Tray Player style)
     InitTaskbarPlayerBar();
     if (m_taskbarPlayerBar.IsStartInTaskbar()) {
         m_taskbarPlayerBar.SetVisible(true);
     }
 
-    SetTimer(m_hwnd, APP_TIMER_UI, 40, nullptr);
+    m_uiTimerMs = 40;
+    SetTimer(m_hwnd, APP_TIMER_UI, (UINT)m_uiTimerMs, nullptr);
     return true;
 }
 
@@ -545,13 +556,15 @@ void CStarPlayerApp::ToggleRemoteControlServer() {
     } else {
         if (m_remoteServer.Start(m_hwnd, 8765)) {
             std::wstring url = m_remoteServer.GetLocalLanUrl();
-            m_uiOverlay.ShowOSD(L"Wi-Fi Remote Running: " + url, 5000);
+            std::wstring castUrl = m_remoteServer.GetSvpCastUrl();
+            m_uiOverlay.ShowOSD(L"Wi-Fi Remote & SVPcast Running: " + url, 5000);
             MessageBoxW(m_hwnd,
-                (L"StarPlayer Wi-Fi Remote & Watch-Party Host is running!\n\n"
-                 L"Open on your phone or another browser on Wi-Fi:\n" + url +
+                (L"StarPlayer Wi-Fi Remote, SVPcast & Watch-Party Host is running!\n\n"
+                 L"Mobile Remote Control:\n" + url +
+                 L"\n\nSVPcast Live HFR Video Stream (iOS / Android / Smart TV browser):\n" + castUrl +
                  L"\n\nOr enter this address in another PC's StarPlayer under\n"
                  L"Tools -> Join Watch-Party LAN Host to sync playback.").c_str(),
-                L"StarPlayer Wi-Fi Remote & Watch-Party", MB_OK | MB_ICONINFORMATION);
+                L"StarPlayer Wi-Fi Remote & SVPcast", MB_OK | MB_ICONINFORMATION);
         } else {
             m_uiOverlay.ShowOSD(L"Failed to bind port 8765 for Wi-Fi Remote", 3000);
         }
@@ -1284,6 +1297,15 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'O':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + O: Cycle SVPlight Outer Lighting
+            SvpConfig cfg = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            cfg.outerLightMode = (SvpOuterLightMode)(((int)cfg.outerLightMode + 1) % (int)SVP_LIGHT_COUNT);
+            if (cfg.outerLightMode != SVP_LIGHT_OFF && cfg.blackBarsMode == SVP_BB_OFF) {
+                cfg.blackBarsMode = SVP_BB_DETECT_ONLY;
+            }
+            ApplySvpConfig(cfg, true);
+            return true;
+        }
         if (isCtrlDown) {
             wchar_t szFile[MAX_PATH] = {};
             OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
@@ -1439,6 +1461,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'S':
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) { // Ctrl+Alt+S: SVP SmoothVideo Control Panel
+            ShowSvpControlDialog();
+            return true;
+        }
         if (isCtrlDown) {
             if (isShiftDown) { // Ctrl+Shift+S: online subtitle search
                 SearchSubtitlesOnline();
@@ -1680,6 +1706,13 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'M':
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + M: SVP Demo Mode Split-Screen
+            SvpConfig cfg = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            cfg.demoSplit = !cfg.demoSplit;
+            if (cfg.demoSplit) cfg.enabled = true;
+            ApplySvpConfig(cfg, true);
+            return true;
+        }
         if (isCtrlDown) {
             PixelShaderEffect cur = m_playerEngine.GetVideoRenderer()->GetPixelShader();
             PixelShaderEffect next = (cur == SHADER_TEMPORAL_DENOISE) ? SHADER_NONE : SHADER_TEMPORAL_DENOISE;
@@ -1843,6 +1876,25 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         OnAsyncMediaOpened(wParam != 0);
         return 0;
     }
+    case CSvpControlDialog::WM_SVPCODE_DONE: {
+        std::wstring* pPath = reinterpret_cast<std::wstring*>(lParam);
+        std::wstring outPath = pPath ? *pPath : L"";
+        delete pPath;
+        if (wParam != 0 && !outPath.empty()) {
+            m_uiOverlay.ShowOSD(L"SVPcode HFR Conversion Complete: " +
+                std::filesystem::path(outPath).filename().wstring(), 4500);
+            if (MessageBoxW(m_hwnd,
+                    (L"SVPcode optical-flow HFR conversion finished!\n\nSaved to:\n" + outPath +
+                     L"\n\nOpen the new high-frame-rate video now?").c_str(),
+                    L"SVPcode HFR Transcoder", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                OpenFile(outPath);
+            }
+        } else {
+            m_uiOverlay.ShowOSD(L"SVPcode HFR Conversion Failed (check FFmpeg)", 4000);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return 0;
+    }
     case CRemoteControlServer::WM_REMOTE_CMD: {
         switch ((CRemoteControlServer::RemoteAction)wParam) {
         case CRemoteControlServer::ACT_TOGGLE_PLAY: m_playerEngine.TogglePlay(); break;
@@ -1871,6 +1923,18 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case CRemoteControlServer::ACT_JPLAY_HIBERNATE:
             PostMessageW(m_hwnd, WM_COMMAND, 7319, 0);
             break;
+        case CRemoteControlServer::ACT_SVP_TOGGLE:
+            PostMessageW(m_hwnd, WM_COMMAND, 7401, 0);
+            break;
+        case CRemoteControlServer::ACT_SVP_DEMO:
+            PostMessageW(m_hwnd, WM_COMMAND, 7426, 0);
+            break;
+        case CRemoteControlServer::ACT_SVP_LIGHT: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.outerLightMode = (SvpOuterLightMode)(((int)sc.outerLightMode + 1) % (int)SVP_LIGHT_COUNT);
+            ApplySvpConfig(sc, true);
+            break;
+        }
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return 0;
@@ -2390,11 +2454,71 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7255: m_playerEngine.GetVideoRenderer()->AdjustHdrPeakNits(+100.0f); { wchar_t b[48]; swprintf_s(b, L"HDR Peak Nits: %.0f nits", m_playerEngine.GetVideoRenderer()->GetHdrPeakNits()); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7256: m_playerEngine.GetVideoRenderer()->AdjustHdrPeakNits(-100.0f); { wchar_t b[48]; swprintf_s(b, L"HDR Peak Nits: %.0f nits", m_playerEngine.GetVideoRenderer()->GetHdrPeakNits()); m_uiOverlay.ShowOSD(b); } InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7257: {
-            bool on = m_playerEngine.GetVideoRenderer()->ToggleMotionInterp();
-            m_uiOverlay.ShowOSD(on ? L"Motion Interpolation (Smooth Motion): ON" : L"Motion Interpolation: OFF");
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.enabled = !sc.enabled;
+            ApplySvpConfig(sc, true);
             return 0;
         }
+        // v2.5.0 SVP (SmoothVideo Project) Full Suite Commands
+        case 7400: ShowSvpControlDialog(); return 0;
+        case 7401: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.enabled = !sc.enabled;
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7402: case 7403: case 7404: case 7405: case 7406: case 7407: case 7408: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            SvpTargetFpsMode fm = (SvpTargetFpsMode)(cmdId - 7402);
+            sc.targetFpsMode = fm;
+            sc.enabled = (fm != SVP_FPS_OFF);
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7410: case 7411: case 7412: case 7413: case 7414: case 7415: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.enabled = true;
+            sc.profile = (SvpProfileMode)(cmdId - 7410);
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7416: case 7417: case 7418: case 7419: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.artifactMask = (SvpArtifactMask)(cmdId - 7416);
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7420: case 7421: case 7422: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.blackBarsMode = (SvpBlackBarsMode)(cmdId - 7420);
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7423: case 7424: case 7425: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.outerLightMode = (SvpOuterLightMode)(cmdId - 7423);
+            if (sc.outerLightMode != SVP_LIGHT_OFF && sc.blackBarsMode == SVP_BB_OFF)
+                sc.blackBarsMode = SVP_BB_DETECT_ONLY;
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7426: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.demoSplit = !sc.demoSplit;
+            if (sc.demoSplit) sc.enabled = true;
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7427: {
+            SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+            sc.showVectors = !sc.showVectors;
+            if (sc.showVectors) sc.enabled = true;
+            ApplySvpConfig(sc, true);
+            return 0;
+        }
+        case 7428: LaunchSvpCode(60); return 0;
+        case 7429: LaunchSvpCode(120); return 0;
+        case 7430: OpenSvpCastLanStream(); return 0;
         case 7260: LaunchBatchTranscoder(); return 0;
         case 7261: ToggleRemoteControlServer(); return 0;
         case 7262: JoinWatchPartyPrompt(); return 0;
@@ -2793,6 +2917,15 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             }
             m_uiOverlay.SetHdrActive(m_playerEngine.GetVideoRenderer()->IsHdrContentDetected());
             m_uiOverlay.SetSmpteInfo(m_playerEngine.GetVideoFps(), m_playerEngine.GetStartTimecodeSec());
+            {
+                CVideoRenderer* vr = m_playerEngine.GetVideoRenderer();
+                vr->SetSvpPlaybackInfo(m_playerEngine.GetVideoFps(), m_playerEngine.IsPlaying());
+                int wantMs = vr->GetSvpRefreshIntervalMs();
+                if (wantMs != m_uiTimerMs) {
+                    m_uiTimerMs = wantMs;
+                    SetTimer(m_hwnd, APP_TIMER_UI, (UINT)m_uiTimerMs, nullptr);
+                }
+            }
             UpdateKeepAwakeState();
             m_taskbar.UpdatePlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsOpening(),
                                           m_playerEngine.GetPosition(), m_playerEngine.GetDuration());
@@ -2808,6 +2941,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 snap.durationSec = m_playerEngine.GetDuration();
                 snap.title = m_uiOverlay.GetMediaTitle();
                 snap.jplayStatus = BuildJplayShortBadge();
+                snap.svpStatus = BuildSvpShortBadge();
                 m_remoteServer.UpdateSnapshot(snap);
             }
             // Gapless track auto-advance + next-track RAM pre-fetch
@@ -2841,6 +2975,20 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 }
             }
             MediaStats st = m_playerEngine.GetStats();
+            SvpTelemetry svpTel = m_playerEngine.GetVideoRenderer()->GetSvpTelemetry();
+            wchar_t svpLine[192] = {};
+            if (svpTel.active) {
+                swprintf_s(svpLine, L"ON %.1f -> %.0f fps (%s, %dHz)%s%s",
+                    svpTel.sourceFps, svpTel.targetFps,
+                    CVideoRenderer::GetSvpProfileName(svpTel.effectiveProfile),
+                    svpTel.screenRefreshHz,
+                    svpTel.outerLightActive ? L" | SVPlight" : L"",
+                    (svpTel.cropTop > 0 || svpTel.cropBottom > 0) ? L" | BB" : L"");
+            } else {
+                swprintf_s(svpLine, L"Standby (%dHz screen)%s",
+                    svpTel.screenRefreshHz,
+                    svpTel.outerLightActive ? L" | SVPlight ON" : L"");
+            }
             JplayTelemetry jTel = m_playerEngine.GetJplayTelemetry();
             wchar_t jplayLine[192] = {};
             swprintf_s(jplayLine, L"%s | %s | %dHz/%dbit | DAC %dHz (%.1fms)%s%s",
@@ -2850,7 +2998,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 jTel.dacLinkHz, jTel.actualBufferMs,
                 jTel.bitPerfectActive ? L" | Bit-Perfect" : L"",
                 jTel.memoryPlaybackActive ? L" | RAM" : L"");
-            wchar_t hudBuf[768] = {};
+            wchar_t hudBuf[1024] = {};
             swprintf_s(hudBuf,
 #if defined(_WIN64)
                 L"[" STARPLAYER_FULL_NAME_W L" x64]\n"
@@ -2862,6 +3010,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 L"Resolution  : %dx%d (%d deg, %s)\n"
                 L"Decoder     : %s\n"
                 L"Frame Rate  : %.2f fps\n"
+                L"SVP Video   : %s\n"
                 L"Audio Codec : %s (%d Ch, %d Hz)\n"
                 L"JPLAY Audio : %s\n"
                 L"Audio DSP   : %s\n"
@@ -2872,6 +3021,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 st.videoCodec.c_str(), st.width, st.height,
                 m_playerEngine.GetRotationDegrees(), m_playerEngine.IsFlippedHorizontal() ? L"Mirrored" : L"Normal",
                 st.decoder.c_str(), st.fps,
+                svpLine,
                 st.audioCodec.c_str(), st.channels, st.sampleRate,
                 jplayLine,
                 jTel.bitPerfectActive ? L"BYPASSED (JPLAY Bit-Perfect Direct)" :
@@ -4722,6 +4872,95 @@ void CStarPlayerApp::ShowJplaySettingsDialog() {
     }
 }
 
+std::wstring CStarPlayerApp::BuildSvpShortBadge() {
+    SvpTelemetry t = m_playerEngine.GetVideoRenderer()->GetSvpTelemetry();
+    wchar_t buf[160] = {};
+    if (t.active) {
+        swprintf_s(buf, L"SVP %.0ffps (%s)%s",
+            t.targetFps,
+            CVideoRenderer::GetSvpProfileName(t.effectiveProfile),
+            t.outerLightActive ? L" | SVPlight" : L"");
+    } else if (t.outerLightActive) {
+        swprintf_s(buf, L"SVP Off | SVPlight Active");
+    } else {
+        swprintf_s(buf, L"SVP Standby (%dHz)", t.screenRefreshHz);
+    }
+    return buf;
+}
+
+void CStarPlayerApp::ShowSvpControlDialog() {
+    CVideoRenderer* vr = m_playerEngine.GetVideoRenderer();
+    SvpConfig cur = vr->GetSvpConfig();
+    SvpTelemetry tel = vr->GetSvpTelemetry();
+    bool hasMedia = !m_playerEngine.GetCurrentFilePath().empty();
+    SvpDialogResult res = CSvpControlDialog::Show(m_hwnd, cur, tel, hasMedia);
+    if (res.applied) {
+        ApplySvpConfig(res.config, true);
+        if (res.launchSvpCode) {
+            LaunchSvpCode(res.svpCodeTargetFps);
+        }
+    }
+}
+
+void CStarPlayerApp::ApplySvpConfig(const SvpConfig& cfg, bool showOsd) {
+    CSvpControlDialog::SaveToRegistry(cfg);
+    CVideoRenderer* vr = m_playerEngine.GetVideoRenderer();
+    vr->SetSvpConfig(cfg);
+    int wantMs = vr->GetSvpRefreshIntervalMs();
+    if (wantMs != m_uiTimerMs && m_hwnd) {
+        m_uiTimerMs = wantMs;
+        SetTimer(m_hwnd, APP_TIMER_UI, (UINT)m_uiTimerMs, nullptr);
+    }
+    if (showOsd) {
+        SvpTelemetry t = vr->GetSvpTelemetry();
+        wchar_t osd[256] = {};
+        if (cfg.enabled) {
+            swprintf_s(osd, L"SVP SmoothVideo: %.0f fps (%s)%s%s%s",
+                t.targetFps,
+                CVideoRenderer::GetSvpProfileName(t.effectiveProfile),
+                cfg.demoSplit ? L" | DEMO SPLIT" : L"",
+                cfg.outerLightMode != SVP_LIGHT_OFF ? L" | SVPlight" : L"",
+                cfg.blackBarsMode == SVP_BB_AUTOCROP ? L" | Auto-Crop" : L"");
+        } else {
+            swprintf_s(osd, L"SVP SmoothVideo: OFF%s%s",
+                cfg.outerLightMode != SVP_LIGHT_OFF ? L" | SVPlight ON" : L"",
+                cfg.blackBarsMode == SVP_BB_AUTOCROP ? L" | Black Bars Auto-Crop" : L"");
+        }
+        m_uiOverlay.ShowOSD(osd, 3400);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::LaunchSvpCode(int targetFps) {
+    std::wstring src = m_playerEngine.GetCurrentFilePath();
+    std::wstring dst, err;
+    if (CSvpControlDialog::LaunchSvpCodeTranscode(m_hwnd, src, targetFps, dst, err)) {
+        wchar_t osd[256];
+        swprintf_s(osd, L"SVPcode Transcoding to %d fps in background -> %s",
+            targetFps, std::filesystem::path(dst).filename().c_str());
+        m_uiOverlay.ShowOSD(osd, 4500);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    } else if (!err.empty()) {
+        MessageBoxW(m_hwnd, err.c_str(), L"SVPcode HFR Transcoder", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void CStarPlayerApp::OpenSvpCastLanStream() {
+    if (!m_remoteServer.IsRunning()) {
+        if (!m_remoteServer.Start(m_hwnd, 8765)) {
+            m_uiOverlay.ShowOSD(L"SVPcast failed to bind LAN port 8765", 3000);
+            return;
+        }
+    }
+    std::wstring castUrl = m_remoteServer.GetSvpCastUrl();
+    m_uiOverlay.ShowOSD(L"SVPcast Live HFR Stream: " + castUrl, 5000);
+    MessageBoxW(m_hwnd,
+        (L"SVPcast Live HFR LAN Stream is active!\n\n"
+         L"Open this URL on iOS, Android, iPad, or Smart TV browser on the same Wi-Fi:\n" + castUrl +
+         L"\n\nStreams live SVP-interpolated video frames plus instant SVP / SVPlight / Demo controls.").c_str(),
+        L"SVPcast — Live HFR LAN Stream", MB_OK | MB_ICONINFORMATION);
+}
+
 void CStarPlayerApp::ApplyJplayConfig(const JplayConfig& cfg, bool showOsd) {
     JplayConfig prev = m_playerEngine.GetJplayConfig();
     CJplaySettingsDialog::SaveToRegistry(cfg);
@@ -5642,7 +5881,48 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hHdrMenu, 7255, L"Increase Peak Nits (+100 nits)");
     menu.AddItem(hHdrMenu, 7256, L"Decrease Peak Nits (-100 nits)");
     menu.AddSubMenu(hVideoMenu, hHdrMenu, L"HDR10 / HLG / Dolby Vision Tone-Mapping");
-    menu.AddItem(hVideoMenu, 7257, L"Motion Interpolation (Smooth 60Hz Motion)", L"", m_playerEngine.GetVideoRenderer()->IsMotionInterpEnabled());
+    {
+        SvpConfig sc = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
+        HMENU hSvpMenu = menu.CreateSubMenu();
+        menu.AddItem(hSvpMenu, 7400, L"SVP Control Panel && Live Telemetry...", L"Ctrl+Alt+S");
+        menu.AddItem(hSvpMenu, 7401, L"Enable SVP Optical Flow Motion Interpolation (MEMC)", L"", sc.enabled);
+        menu.AddSeparator(hSvpMenu);
+
+        HMENU hSvpFps = menu.CreateSubMenu();
+        for (int i = 0; i < SVP_FPS_COUNT; ++i)
+            menu.AddItem(hSvpFps, 7402 + i, CVideoRenderer::GetSvpTargetFpsName((SvpTargetFpsMode)i), L"", (sc.targetFpsMode == (SvpTargetFpsMode)i));
+        menu.AddSubMenu(hSvpMenu, hSvpFps, L"Target Frame Rate (60 / 120 / 144 fps)");
+
+        HMENU hSvpProf = menu.CreateSubMenu();
+        for (int i = 0; i < SVP_PROFILE_COUNT; ++i)
+            menu.AddItem(hSvpProf, 7410 + i, CVideoRenderer::GetSvpProfileName((SvpProfileMode)i), L"", (sc.profile == (SvpProfileMode)i));
+        menu.AddSubMenu(hSvpMenu, hSvpProf, L"SVP Video Profile");
+
+        HMENU hSvpMask = menu.CreateSubMenu();
+        for (int i = 0; i < SVP_MASK_COUNT; ++i)
+            menu.AddItem(hSvpMask, 7416 + i, CVideoRenderer::GetSvpMaskName((SvpArtifactMask)i), L"", (sc.artifactMask == (SvpArtifactMask)i));
+        menu.AddSubMenu(hSvpMenu, hSvpMask, L"Artifact Masking");
+
+        menu.AddSeparator(hSvpMenu);
+        HMENU hSvpBB = menu.CreateSubMenu();
+        for (int i = 0; i < SVP_BB_COUNT; ++i)
+            menu.AddItem(hSvpBB, 7420 + i, CVideoRenderer::GetSvpBlackBarsName((SvpBlackBarsMode)i), L"", (sc.blackBarsMode == (SvpBlackBarsMode)i));
+        menu.AddSubMenu(hSvpMenu, hSvpBB, L"Black Bars Detection && Auto-Crop");
+
+        HMENU hSvpLight = menu.CreateSubMenu();
+        for (int i = 0; i < SVP_LIGHT_COUNT; ++i)
+            menu.AddItem(hSvpLight, 7423 + i, CVideoRenderer::GetSvpOuterLightName((SvpOuterLightMode)i), L"", (sc.outerLightMode == (SvpOuterLightMode)i));
+        menu.AddSubMenu(hSvpMenu, hSvpLight, L"SVPlight Outer / Ambient Lighting", L"Alt+O");
+
+        menu.AddSeparator(hSvpMenu);
+        menu.AddItem(hSvpMenu, 7426, L"SVP Demo Mode Split-Screen (Original | SVP)", L"Alt+M", sc.demoSplit);
+        menu.AddItem(hSvpMenu, 7427, L"Show Optical Flow Motion Vectors Overlay", L"", sc.showVectors);
+        menu.AddSeparator(hSvpMenu);
+        menu.AddItem(hSvpMenu, 7428, L"SVPcode: Convert Video to 60 fps MP4...");
+        menu.AddItem(hSvpMenu, 7429, L"SVPcode: Convert Video to 120 fps MP4...");
+        menu.AddItem(hSvpMenu, 7430, L"SVPcast: Stream Live HFR Video to Phone / TV...");
+        menu.AddSubMenu(hVideoMenu, hSvpMenu, L"SVP SmoothVideo Project (60/120/144 fps)", L"Ctrl+Alt+S");
+    }
     menu.AddItem(hVideoMenu, 7350, L"Load 3D LUT Color Grade (.cube)...");
     if (m_playerEngine.GetVideoRenderer()->IsCubeLutEnabled()) {
         menu.AddItem(hVideoMenu, 7351, L"Clear 3D LUT (" + m_playerEngine.GetVideoRenderer()->GetCubeLutName() + L")");
@@ -5709,6 +5989,8 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddSubMenu(hToolsMenu, hExportProMenu, L"Export EDL / Transcript / Review Notes");
     menu.AddItem(hToolsMenu, 7280, L"Claim MXF && Camera Files as Default Player...");
     menu.AddItem(hToolsMenu, 7260, L"Batch Transcoder, Remuxer && Lossless Joiner...");
+    menu.AddItem(hToolsMenu, 7428, L"SVPcode: Convert Video to 60 fps (Optical Flow)...");
+    menu.AddItem(hToolsMenu, 7430, L"SVPcast: Live HFR LAN Stream (Phone / Tablet / TV)...");
     menu.AddItem(hToolsMenu, 7261, m_remoteServer.IsRunning()
                  ? L"\x25CF Stop Wi-Fi Remote && Watch-Party Host"
                  : L"Start Wi-Fi Remote Control && Watch-Party Host...");

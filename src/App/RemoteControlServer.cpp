@@ -70,7 +70,16 @@ input[type=range]{width:100%;height:28px;accent-color:#38bdf8}
   <button onclick="cmd('jplay_purist')">JPLAY Purist</button>
   <button onclick="cmd('jplay_hibernate')">Hibernate</button>
 </div>
+<div class="row">
+  <button class="pri" onclick="cmd('svp_toggle')">SVP 60/120fps</button>
+  <button onclick="cmd('svp_demo')">SVP Demo</button>
+  <button onclick="cmd('svp_light')">SVPlight</button>
+</div>
+<div class="row">
+  <button onclick="location.href='/svpcast'">Open SVPcast Live HFR Stream &rarr;</button>
+</div>
 <div class="meta" id="jplay" style="color:#6ee7b7;margin-top:6px"></div>
+<div class="meta" id="svp" style="color:#38bdf8;margin-top:4px"></div>
 <script>
 let durSec=0;
 function fmt(s){s=Math.max(0,Math.floor(s));let m=Math.floor(s/60),r=s%60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r;}
@@ -86,8 +95,53 @@ async function poll(){try{let r=await fetch('/api/status');let j=await r.json();
   document.getElementById('vol').value=Math.round(j.volume*100);
   document.getElementById('volLbl').textContent=Math.round(j.volume*100)+(j.muted?'% (Muted)':'%');
   document.getElementById('jplay').textContent=j.jplay||'';
+  document.getElementById('svp').textContent=j.svp||'';
 }catch(e){}}
 setInterval(poll,1000);poll();
+</script></body></html>)HTML";
+
+static const char* SVPCAST_HTML = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StarPlayer SVPcast Live HFR</title>
+<style>
+body{margin:0;background:#080c12;color:#f0f6ff;font-family:-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;min-height:100vh}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#101722;border-bottom:1px solid #1e293b}
+h1{font-size:16px;margin:0;color:#38bdf8}
+#status{font-size:13px;color:#94a3b8}
+main{flex:1;display:flex;align-items:center;justify-content:center;padding:8px}
+img{max-width:100%;max-height:76vh;border-radius:8px;box-shadow:0 0 28px rgba(56,189,248,0.2);background:#000}
+footer{display:flex;gap:8px;padding:10px 14px;background:#101722;border-top:1px solid #1e293b;flex-wrap:wrap;justify-content:center}
+button{padding:10px 14px;font-size:14px;font-weight:600;border:1px solid #334155;border-radius:8px;background:#1e293b;color:#f8fafc;cursor:pointer}
+button.pri{background:#0284c7;border-color:#38bdf8}
+</style></head><body>
+<header><h1>StarPlayer SVPcast HFR</h1><div id="status">Connecting...</div></header>
+<main><img id="v" alt="SVPcast live video frame"></main>
+<footer>
+  <button class="pri" onclick="cmd('toggle')">Play / Pause</button>
+  <button class="pri" onclick="cmd('svp_toggle')">Toggle SVP</button>
+  <button onclick="cmd('svp_demo')">Demo Split</button>
+  <button onclick="cmd('svp_light')">SVPlight</button>
+  <button onclick="location.href='/'">Remote</button>
+</footer>
+<script>
+const img=document.getElementById('v');
+let busy=false,frames=0,lastT=performance.now();
+function pump(){
+  if(!busy){
+    busy=true;
+    const nxt=new Image();
+    nxt.onload=()=>{img.src=nxt.src;frames++;busy=false;};
+    nxt.onerror=()=>{busy=false;};
+    nxt.src='/stream/hfr.jpg?t='+Date.now();
+  }
+  requestAnimationFrame(pump);
+}
+async function cmd(a){await fetch('/api/cmd?action='+a);}
+async function poll(){try{let r=await fetch('/api/svp');let j=await r.json();
+  let dt=(performance.now()-lastT)/1000;let fps=dt>0?(frames/dt).toFixed(1):'0';frames=0;lastT=performance.now();
+  document.getElementById('status').textContent=(j.svp||'SVP')+' | LAN '+fps+' fps';
+}catch(e){}}
+setInterval(poll,1000);poll();requestAnimationFrame(pump);
 </script></body></html>)HTML";
 
 } // namespace
@@ -106,6 +160,15 @@ CRemoteControlServer::~CRemoteControlServer() {
 void CRemoteControlServer::UpdateSnapshot(const RemotePlayerSnapshot& snap) {
     std::lock_guard<std::mutex> lk(m_snapMutex);
     m_snapshot = snap;
+}
+
+void CRemoteControlServer::SetFrameProvider(std::function<bool(std::vector<uint8_t>&)> cb) {
+    std::lock_guard<std::mutex> lk(m_snapMutex);
+    m_frameProvider = std::move(cb);
+}
+
+std::wstring CRemoteControlServer::GetSvpCastUrl() const {
+    return GetLocalLanUrl() + L"svpcast";
 }
 
 std::wstring CRemoteControlServer::GetLocalLanUrl() const {
@@ -191,20 +254,48 @@ void CRemoteControlServer::ServerLoop() {
             std::string body;
             std::string contentType = "text/html; charset=utf-8";
 
-            if (req.find("GET /api/status") == 0 || req.find("GET /api/sync") == 0 || req.find("GET /api/jplay") == 0) {
+            if (req.find("GET /stream/hfr.jpg") == 0) {
+                std::function<bool(std::vector<uint8_t>&)> provider;
+                {
+                    std::lock_guard<std::mutex> lk(m_snapMutex);
+                    provider = m_frameProvider;
+                }
+                std::vector<uint8_t> jpg;
+                if (provider && provider(jpg) && !jpg.empty()) {
+                    std::ostringstream hdr;
+                    hdr << "HTTP/1.1 200 OK\r\n"
+                        << "Content-Type: image/jpeg\r\n"
+                        << "Cache-Control: no-store, no-cache\r\n"
+                        << "Access-Control-Allow-Origin: *\r\n"
+                        << "Content-Length: " << jpg.size() << "\r\n"
+                        << "Connection: close\r\n\r\n";
+                    std::string h = hdr.str();
+                    send(cli, h.c_str(), (int)h.size(), 0);
+                    send(cli, reinterpret_cast<const char*>(jpg.data()), (int)jpg.size(), 0);
+                } else {
+                    const char* nf = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    send(cli, nf, (int)strlen(nf), 0);
+                }
+                closesocket(cli);
+                continue;
+            } else if (req.find("GET /svpcast") == 0) {
+                body = SVPCAST_HTML;
+            } else if (req.find("GET /api/status") == 0 || req.find("GET /api/sync") == 0 ||
+                       req.find("GET /api/jplay") == 0 || req.find("GET /api/svp") == 0) {
                 RemotePlayerSnapshot snap;
                 {
                     std::lock_guard<std::mutex> lk(m_snapMutex);
                     snap = m_snapshot;
                 }
-                char jbuf[1536] = {};
+                char jbuf[2048] = {};
                 std::string titleU8 = JsonEscape(WtoUtf8(snap.title));
                 std::string jplayU8 = JsonEscape(WtoUtf8(snap.jplayStatus));
+                std::string svpU8 = JsonEscape(WtoUtf8(snap.svpStatus));
                 snprintf(jbuf, sizeof(jbuf),
-                    "{\"playing\":%s,\"muted\":%s,\"volume\":%.3f,\"position\":%.3f,\"duration\":%.3f,\"title\":\"%s\",\"jplay\":\"%s\"}",
+                    "{\"playing\":%s,\"muted\":%s,\"volume\":%.3f,\"position\":%.3f,\"duration\":%.3f,\"title\":\"%s\",\"jplay\":\"%s\",\"svp\":\"%s\"}",
                     snap.isPlaying ? "true" : "false",
                     snap.isMuted ? "true" : "false",
-                    snap.volume, snap.positionSec, snap.durationSec, titleU8.c_str(), jplayU8.c_str());
+                    snap.volume, snap.positionSec, snap.durationSec, titleU8.c_str(), jplayU8.c_str(), svpU8.c_str());
                 body = jbuf;
                 contentType = "application/json; charset=utf-8";
             } else if (req.find("GET /api/cmd") == 0) {
@@ -225,6 +316,9 @@ void CRemoteControlServer::ServerLoop() {
                 else if (req.find("action=fullscreen") != std::string::npos) sendAct(ACT_FULLSCREEN);
                 else if (req.find("action=jplay_purist") != std::string::npos) sendAct(ACT_JPLAY_PURIST);
                 else if (req.find("action=jplay_hibernate") != std::string::npos) sendAct(ACT_JPLAY_HIBERNATE);
+                else if (req.find("action=svp_toggle") != std::string::npos) sendAct(ACT_SVP_TOGGLE);
+                else if (req.find("action=svp_demo") != std::string::npos) sendAct(ACT_SVP_DEMO);
+                else if (req.find("action=svp_light") != std::string::npos) sendAct(ACT_SVP_LIGHT);
                 else if (req.find("action=seek") != std::string::npos) {
                     size_t vp = req.find("val=");
                     if (vp != std::string::npos) sendAct(ACT_SEEK_ABS_MS, (LPARAM)_atoi64(req.c_str() + vp + 4));

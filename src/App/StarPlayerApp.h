@@ -5,6 +5,7 @@
 #include "TaskbarIntegration.h"
 #include "TaskbarPlayerBar.h"
 #include "JplaySettingsDialog.h"
+#include "SvpControlDialog.h"
 #include "SmartLibraryDialog.h"
 #include "RemoteControlServer.h"
 #include <vector>
@@ -211,6 +212,14 @@ private:
     void LoadConvolverIrDialog();
     void CheckSmartAudioDeviceProfile();
     static LRESULT CALLBACK HibernateCurtainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    // v2.5: SVP (SmoothVideo Project) Full Suite (MEMC, Profiles, Black Bars, SVPlight, SVPcode, SVPcast)
+    int m_uiTimerMs;
+    void ShowSvpControlDialog();
+    void ApplySvpConfig(const SvpConfig& cfg, bool showOsd = true);
+    void LaunchSvpCode(int targetFps);
+    void OpenSvpCastLanStream();
+    std::wstring BuildSvpShortBadge();
 
     // v1.15 LosslessCut Canvas Drag & Zoom
     bool m_isDraggingCanvas;

@@ -6,14 +6,20 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.4.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261211-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v2.5.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261213-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/DirectX-Direct3D%2011%20%2B%20WASAPI%20Exclusive%20%2B%20JPLAY-orange.svg" alt="DirectX">
+  <img src="https://img.shields.io/badge/Engine-SVP%2060%2F120%2F144fps%20%2B%20JPLAY%20%2B%20Direct3D%2011-orange.svg" alt="Engine">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
-> **What's New in v2.4.0 (Build 20261211):**
+> **What's New in v2.5.0 (Build 20261213) — SVP (SmoothVideo Project) Suite:**
+> - **Real-Time SVP Motion-Compensated Frame Rate Conversion (MEMC, `Ctrl+Alt+S`)**: Converts any 24/25/30 fps video in real time to **60 / 120 / 144+ fps**, **2x / 3x**, or **Auto Screen Refresh Rate** via bidirectional optical-flow block motion estimation, automatic scene-cut guards, configurable artifact masking (`Disabled` / `Weak` / `Normal` / `Strong`), **Demo Mode Split-Screen** (`Original | SVP`, `Alt+M`), and a live **Optical Flow Motion Vector Overlay**.
+> - **SVP Video Profiles System**: Dedicated automatic & manual profiles (`Auto` by resolution & FPS, `Cinema / Film 24 fps`, `Anime / Cel-Edge`, `Sports & Action`, `4K Performance`, and `Uniform Max Smoothness`).
+> - **SVP Black Bars Detection & Auto-Crop + SVPlight Ambient Lighting (`Alt+O`)**: Automatically detects letterbox/pillarbox black bars, crops them to fill ultrawide/widescreen displays, or illuminates them with **SVPlight** 16-zone edge-sampled outer/ambient lighting (`Fill Black Bars` or `4-Side Ambient Frame Glow`, adjustable 30–100% intensity).
+> - **SVPcode One-Click HFR Transcoder & SVPcast Live LAN Streaming**: Permanently convert any video to true 60 fps or 120 fps MP4 using FFmpeg optical-flow `minterpolate` directly from the SVP Control Panel or Tools menu, and stream live SVP-rendered high-frame-rate video to iOS, Android, iPad, or Smart TV browsers over Wi-Fi via **SVPcast** (`/svpcast` + `/stream/hfr.jpg` + `/api/svp`).
+>
+> **Previously in v2.4.0 (Build 20261211):**
 > - **True In-Taskbar Player Bar (@MAX Tray Player Mode, `Ctrl+Alt+T`)**: Lives directly inside the Windows Taskbar (`Shell_TrayWnd`) beside the clock with Normal & Compact modes, 8-bar Mini-Spectrum LED meter, draggable horizontal positioning, light/dark taskbar theme matching, drag-and-drop playback, Start-menu Quick Playlist popup, System-Wide Global Media Hotkeys (`Ctrl+Alt+Space/Arrows`), and a translucent Floating "Play Info" popup with embedded Album Cover Art, clickable ★1–5 Star Ratings & ♥ Favorites.
 > - **JPLAY Audiophile Engine Suite (`Ctrl+Alt+J` / `Ctrl+Alt+H`)**: 5 playback engines (`Standard`, `Classic`, `River`, `Xtream`, `ULTRAstream`), Event-Driven WASAPI Exclusive Mode (native sample rate + 32-bit/24-bit/16-bit TPDF dither), DAC Link frequency (`10–1000 Hz`), Bit-Perfect Pure Direct Path, Full-Track Memory Playback (`VirtualAlloc` + `VirtualLock`, zero disk I/O + next-track RAM pre-fetch), Integer-Multiple Hi-Res Upsampling (`2x`/`4x`), DSD (`.dsf`/`.dff`) support, Polarity Inversion (`180°`), Safe JPLAY Hibernate Mode (`Esc`/click to wake), Output Device (DAC) picker, Smart Headphone↔DAC Auto-Switch, and Dual-PC LAN JPLAY Remote control.
 > - **Audiophile & Pro Video Toolkit**: ReplayGain (Track/Album EBU R128), 6 Headphone AutoEQ Parametric Profiles (Harman, HD 650, XM5, Tube, Studio), Real-Time Karaoke / Vocal Remover (`Alt+K`), WAV FIR Impulse Response Convolver, Adobe `.cube` 3D LUT Color Grading, Broadcast Video Scopes (Luma Waveform & RGB Parade, `Alt+W`), Auto-Skip Intro & Credits Chapters, True Gapless Playlist Transitions, and Instant Smart Media Library (`Alt+L`).
