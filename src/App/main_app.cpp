@@ -59,6 +59,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--register-wmplayer") == 0) {
+                wchar_t exePath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                std::wstring err;
+                bool ok = SystemCodecs::RegisterWmplayerAlias(exePath, err);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--unregister-wmplayer") == 0) {
+                SystemCodecs::UnregisterWmplayerAlias();
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
             } else if (_wcsicmp(pArgs[i], L"--register-openwith") == 0) {
                 wchar_t exePath[MAX_PATH] = {};
                 GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -146,13 +159,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 startVol = (float)_wtof(argv[++i]);
             } else if (_wcsicmp(argv[i], L"/enqueue") == 0 || _wcsicmp(argv[i], L"--enqueue") == 0) {
                 enqueueRequested = true;
-            } else if (_wcsicmp(argv[i], L"--autoplay") == 0) {
+            } else if (_wcsicmp(argv[i], L"--autoplay") == 0 || _wcsicmp(argv[i], L"/play") == 0) {
                 forceAutoPlay = true;
             } else if (_wcsicmp(argv[i], L"--open-url") == 0) {
                 openUrlRequested = true;
             } else if (_wcsicmp(argv[i], L"--radio") == 0) {
                 radioRequested = true;
+            } else if (argv[i][0] == L'/') {
+                // Ignore legacy Windows Media Player CLI switches (/open, /prefetch:*, /fullscreen, /task:*)
+                continue;
             } else if (argv[i][0] != L'-') {
+                // When launched via IFEO Debugger redirect for wmplayer.exe, Windows passes
+                // "...\wmplayer.exe" as argv[1] — skip it so we don't try to play wmplayer.exe!
+                std::wstring lowArg = argv[i];
+                for (auto& ch : lowArg) ch = (wchar_t)towlower(ch);
+                if (lowArg == L"wmplayer.exe" || lowArg == L"wmplayer" ||
+                    (lowArg.size() >= 13 && lowArg.compare(lowArg.size() - 13, 13, L"\\wmplayer.exe") == 0)) {
+                    continue;
+                }
                 mediaPaths.push_back(argv[i]);
             }
         }

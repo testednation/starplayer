@@ -15,6 +15,7 @@ enum {
     IDC_CM_CHK_NAMESPACE = 3006,
     IDC_CM_CHK_ALIAS     = 3007,
     IDC_CM_CHK_OPENWITH  = 3008,
+    IDC_CM_CHK_WMP_ALIAS = 3009,
     IDC_CM_BTN_APPLY     = 3010,
     IDC_CM_BTN_UNINSTALL = 3011,
     IDC_CM_BTN_TEST_WIC  = 3012,
@@ -29,6 +30,7 @@ struct CodecMgrData {
     HWND hChkShell;
     HWND hChkNamespace;
     HWND hChkAlias;
+    HWND hChkWmpAlias;
     HWND hChkOpenWith;
     HWND hChkPath;
     HWND hChkDShow;
@@ -49,6 +51,7 @@ static void RefreshStatusUI(CodecMgrData* d, const std::wstring& extraNote = L""
     SendMessageW(d->hChkShell,     BM_SETCHECK, st.shellThumbsInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(d->hChkNamespace, BM_SETCHECK, st.shellNamespaceInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(d->hChkAlias,     BM_SETCHECK, st.cliAliasInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(d->hChkWmpAlias,  BM_SETCHECK, st.wmpAliasInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(d->hChkOpenWith,  BM_SETCHECK, st.openWithMediaInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(d->hChkPath,      BM_SETCHECK, st.systemPathInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(d->hChkDShow,     BM_SETCHECK, st.directShowLavInstalled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -61,6 +64,7 @@ static void RefreshStatusUI(CodecMgrData* d, const std::wstring& extraNote = L""
     info += L" | MF="; info += st.mftInstalled ? L"[ON]" : L"[OFF]";
     info += L" | Namespace="; info += st.shellNamespaceInstalled ? L"[ON]" : L"[OFF]";
     info += L" | Alias="; info += st.cliAliasInstalled ? L"[ON]" : L"[OFF]";
+    info += L" | WMP->SP="; info += st.wmpAliasInstalled ? L"[ON]" : L"[OFF]";
     info += L" | OpenWith="; info += st.openWithMediaInstalled ? L"[ON]" : L"[OFF]";
     info += L" | PATH="; info += st.systemPathInstalled ? L"[ON]" : L"[OFF]";
     info += L" | DShow="; info += st.directShowLavInstalled ? L"[ON]" : L"[OFF]";
@@ -101,7 +105,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         RECT rcP;
         GetWindowRect(d->hParent ? d->hParent : GetDesktopWindow(), &rcP);
-        int dw = 690, dh = 665;
+        int dw = 690, dh = 720;
         int dx = rcP.left + ((rcP.right - rcP.left) - dw) / 2;
         int dy = rcP.top + ((rcP.bottom - rcP.top) - dh) / 2;
         SetWindowPos(hwnd, nullptr, dx, dy, dw, dh, SWP_NOZORDER);
@@ -139,6 +143,10 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         d->hChkAlias = makeChk(IDC_CM_CHK_ALIAS,
             L"Command Alias: 'starplayer' (Win+R, CMD, PowerShell && Terminal)",
             L"Registers App Paths + WindowsApps alias so typing 'starplayer [file]' works from anywhere.");
+
+        d->hChkWmpAlias = makeChk(IDC_CM_CHK_WMP_ALIAS,
+            L"Replace Windows Media Player: Set 'wmplayer' Alias && Redirect wmplayer.exe",
+            L"Maps 'wmplayer' (Win+R, CLI & IFEO redirect) to StarPlayer so legacy WMP shortcuts open StarPlayer (100% reversible).");
 
         d->hChkOpenWith = makeChk(IDC_CM_CHK_OPENWITH,
             L"Register as Media Player in Windows 'Open With' && Default Apps",
@@ -188,6 +196,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             if (SendMessageW(d->hChkShell,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SHELL_THUMBS;
             if (SendMessageW(d->hChkNamespace, BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SHELL_NAMESPACE;
             if (SendMessageW(d->hChkAlias,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_CLI_ALIAS;
+            if (SendMessageW(d->hChkWmpAlias,  BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_WMP_ALIAS;
             if (SendMessageW(d->hChkOpenWith,  BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_OPEN_WITH_MEDIA;
             if (SendMessageW(d->hChkPath,      BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_SYSTEM_PATH;
             if (SendMessageW(d->hChkDShow,     BM_GETCHECK, 0, 0) == BST_CHECKED) flags |= CODEC_DIRECTSHOW_LAV;

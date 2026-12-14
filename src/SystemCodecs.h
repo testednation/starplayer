@@ -20,6 +20,7 @@ enum SystemCodecFlags : DWORD {
     CODEC_SHELL_NAMESPACE = 0x20, // Windows Explorer Shell Namespace ("StarPlayer" in This PC & Sidebar)
     CODEC_CLI_ALIAS       = 0x40, // "starplayer" command alias (App Paths + WindowsApps shim)
     CODEC_OPEN_WITH_MEDIA = 0x80, // Register as Media Player in Windows "Open With" & Default Apps
+    CODEC_WMP_ALIAS       = 0x100,// Replace Windows Media Player ("wmplayer" alias + IFEO redirect, reversible)
     CODEC_ALL_NATIVE      = CODEC_WIC | CODEC_MFT | CODEC_SHELL_THUMBS | CODEC_SYSTEM_PATH | CODEC_SHELL_NAMESPACE | CODEC_CLI_ALIAS | CODEC_OPEN_WITH_MEDIA
 };
 
@@ -31,6 +32,7 @@ struct SystemCodecStatus {
     bool directShowLavInstalled;
     bool shellNamespaceInstalled;
     bool cliAliasInstalled;
+    bool wmpAliasInstalled;
     bool openWithMediaInstalled;
     bool isAdmin;
 };
@@ -63,6 +65,9 @@ namespace SystemCodecs {
 
     bool RegisterStarPlayerAlias(const std::wstring& exePath, std::wstring& errOut);
     bool UnregisterStarPlayerAlias();
+
+    bool RegisterWmplayerAlias(const std::wstring& exePath, std::wstring& errOut);
+    bool UnregisterWmplayerAlias();
 
     bool RegisterOpenWithMediaPlayer(const std::wstring& exePath, std::wstring& errOut);
     bool UnregisterOpenWithMediaPlayer();

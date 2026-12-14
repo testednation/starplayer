@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v2.6.0 (20261213)
+;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v2.6.1 (20261213)
 ; ============================================================================
 ;  Compatible with Windows XP SP3, Vista, 7, 8, 10, 11 (x86 subsystem 5.01).
 ;  Build with Inno Setup 5 ISCC:
@@ -8,7 +8,7 @@
 
 #define MyAppName "StarPlayer (Windows XP)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "2.6.0"
+#define MyAppVersion "2.6.1"
 #define MyAppBuild "20261213"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
@@ -36,6 +36,8 @@ PrivilegesRequired=admin
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"
 Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "clialias"; Description: "Register '&starplayer' command alias (Win+R && Command Prompt)"; GroupDescription: "Command aliases & Windows Media Player replacement:"
+Name: "wmplayeralias"; Description: "Replace Windows Media Player: Register '&wmplayer' alias && redirect wmplayer.exe to StarPlayer (reversible)"; GroupDescription: "Command aliases & Windows Media Player replacement:"; Flags: unchecked
 
 [Files]
 Source: "..\build_xp\StarPlayer_XP.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -64,4 +66,10 @@ Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\audio\shell\StarPla
 Root: HKLM; Subkey: "SOFTWARE\Classes\SystemFileAssociations\audio\shell\StarPlayer.Play\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
 
 [Run]
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-alias"; Flags: runhidden; Tasks: clialias
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-wmplayer"; Flags: runhidden; Tasks: wmplayeralias
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExe}"; Parameters: "--unregister-wmplayer"; Flags: runhidden
+Filename: "{app}\{#MyAppExe}"; Parameters: "--uninstall-codecs"; Flags: runhidden

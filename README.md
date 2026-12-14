@@ -6,13 +6,17 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.6.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v2.6.1-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Build-20261213-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
+> **What's New in v2.6.1 (Build 20261213) — `starplayer` & Optional `wmplayer` (WMP Replacement) Aliases:**
+> - **`starplayer` Global Command Alias (`--register-alias`)**: Available across Windows 11/10/7 & Windows XP SP3 via Windows App Paths + CLI shim (`%LOCALAPPDATA%\Microsoft\WindowsApps\starplayer.cmd` / `%SystemRoot%\starplayer.cmd`) so typing `starplayer [file]` works from Win+R, CMD, PowerShell, and Terminal.
+> - **Optional `wmplayer` Alias & Reversible Windows Media Player Replacement (`--register-wmplayer` / `--unregister-wmplayer`)**: Opt-in checkbox in both the **Inno Setup Installers** (x64, x86, WinXP) and **Codec Manager** — backs up original WMP App Paths, maps `wmplayer` (Win+R & CLI) and redirects `wmplayer.exe` via Image File Execution Options (IFEO) straight into StarPlayer with full legacy WMP switch parsing (`/play`, `/open`, `/prefetch:*`), cleanly restored on uncheck or uninstall.
+>
 > **What's New in v2.6.0 (Build 20261213) — Universal Media Foundation & WIC Codecs, Full VLC Parity & CyberLink PowerDVD Suite:**
 > - **Universal Windows Media Foundation (MFT) Codec Pack**: Expanded system-wide MFT decoders to **50+ Video FourCCs** (H.264/AVC, H.265/HEVC, AV1, VVC/H.266, VP9/VP8/VP6, Theora, MPEG-1/2/4, Xvid/DivX, WMV1–3/VC-1, Apple ProRes 422/HQ/LT/Proxy/4444/XQ, Avid DNxHD/DNxHR, GoPro CineForm, MJPEG, DV/DVCPRO, HuffYUV, FFV1, UtVideo, Dirac, JPEG 2000, RealVideo 3/4, Cinepak, Indeo, Bink) and **29 Audio Subtypes** (Opus, FLAC, ALAC, Vorbis, Dolby AC-3, E-AC-3, TrueHD/MLP, DTS/DTS-HD, WavPack, Monkey's Audio APE, TTA, Musepack, AAC, MP3/MP2, WMA Standard/Pro/Lossless, AMR-NB/WB, Speex, MS/IMA ADPCM, A-Law/u-Law, GSM, Cook), dynamically verified against FFmpeg at registration.
 > - **Universal Windows Imaging Component (WIC) Image & Camera RAW Pack**: Expanded system-wide WIC decoder & Explorer thumbnails to **48 image & RAW formats** (WebP, AVIF, HEIC/HEIF/HIF, JPEG XL, APNG, OpenEXR, DPX, Kodak Cineon, QOI, PSD/PSB, DDS, Khronos KTX, Radiance HDR, JPEG 2000 JP2/J2K/J2C, Netpbm/PFM, TGA, PCX, SGI, Sun Raster, FITS, IFF/ILBM, XPM, and Camera RAW `.dng`/`.cr2`/`.cr3`/`.nef`/`.arw`/`.orf`/`.rw2`/`.raf`/`.pef`/`.srw`/`.x3f`, up to 256 MB).

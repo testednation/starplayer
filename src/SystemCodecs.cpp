@@ -625,14 +625,53 @@ bool UnregisterShellNamespace() {
 }
 
 // ============================================================================
-// 7. "starplayer" Command Alias (App Paths + WindowsApps CLI Shim)
+// 7. "starplayer" & Optional "wmplayer" (WMP Replacement) Command Aliases
 // ============================================================================
-static std::wstring GetAliasShimPath() {
+static std::wstring GetAliasShimPath(const wchar_t* cmdName = L"starplayer.cmd") {
     wchar_t localApp[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localApp))) {
-        return std::wstring(localApp) + L"\\Microsoft\\WindowsApps\\starplayer.cmd";
+        std::wstring winApps = std::wstring(localApp) + L"\\Microsoft\\WindowsApps";
+        if (std::filesystem::exists(winApps)) {
+            return winApps + L"\\" + cmdName;
+        }
+        return winApps + L"\\" + cmdName;
     }
     return L"";
+}
+
+static std::wstring GetLegacyWinDirShimPath(const wchar_t* cmdName) {
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+        return std::wstring(winDir) + L"\\" + cmdName;
+    }
+    return L"";
+}
+
+static std::wstring ReadRegStrVal(HKEY hRoot, const std::wstring& subKey, const wchar_t* name) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(hRoot, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    wchar_t buf[1024] = {};
+    DWORD cb = sizeof(buf), type = 0;
+    std::wstring res;
+    if (RegQueryValueExW(hKey, name, nullptr, &type, (LPBYTE)buf, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        res = buf;
+    }
+    RegCloseKey(hKey);
+    return res;
+}
+
+static void WriteCmdShim(const std::wstring& shimPath, const std::wstring& exePath) {
+    if (shimPath.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(shimPath).parent_path(), ec);
+    std::string exeUtf8 = WideToUtf8(exePath);
+    std::ofstream ofs{ std::filesystem::path(shimPath), std::ios::binary | std::ios::trunc };
+    if (ofs.is_open()) {
+        ofs << "@echo off\r\n";
+        ofs << "start \"\" \"" << exeUtf8 << "\" %*\r\n";
+        ofs.close();
+    }
 }
 
 bool RegisterStarPlayerAlias(const std::wstring& exePath, std::wstring& errOut) {
@@ -655,16 +694,12 @@ bool RegisterStarPlayerAlias(const std::wstring& exePath, std::wstring& errOut) 
 
     // 2. Create starplayer.cmd alias inside %LOCALAPPDATA%\Microsoft\WindowsApps
     //    (already on PATH in Windows 10/11, so "starplayer" works immediately in cmd/PowerShell!)
-    std::wstring shimPath = GetAliasShimPath();
-    if (!shimPath.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(shimPath).parent_path(), ec);
-        std::string exeUtf8 = WideToUtf8(exePath);
-        std::ofstream ofs(std::filesystem::path(shimPath), std::ios::binary | std::ios::trunc);
-        if (ofs.is_open()) {
-            ofs << "@echo off\r\n";
-            ofs << "start \"\" \"" << exeUtf8 << "\" %*\r\n";
-            ofs.close();
+    WriteCmdShim(GetAliasShimPath(L"starplayer.cmd"), exePath);
+    // On Windows XP / 7 (or when elevated), also place shim in %SystemRoot% if WindowsApps is absent
+    if (IsProcessElevated()) {
+        std::wstring winAppsDir = std::filesystem::path(GetAliasShimPath(L"starplayer.cmd")).parent_path().wstring();
+        if (!std::filesystem::exists(winAppsDir)) {
+            WriteCmdShim(GetLegacyWinDirShimPath(L"starplayer.cmd"), exePath);
         }
     }
     return true;
@@ -675,11 +710,108 @@ bool UnregisterStarPlayerAlias() {
     for (HKEY r : roots) {
         RegDeleteTreeW(r, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\starplayer.exe");
     }
-    std::wstring shimPath = GetAliasShimPath();
-    if (!shimPath.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(shimPath, ec);
+    std::error_code ec;
+    std::wstring shimPath = GetAliasShimPath(L"starplayer.cmd");
+    if (!shimPath.empty()) std::filesystem::remove(shimPath, ec);
+    std::wstring legacyShim = GetLegacyWinDirShimPath(L"starplayer.cmd");
+    if (!legacyShim.empty()) std::filesystem::remove(legacyShim, ec);
+    return true;
+}
+
+bool RegisterWmplayerAlias(const std::wstring& exePath, std::wstring& errOut) {
+    if (!std::filesystem::exists(exePath)) {
+        errOut = L"Missing StarPlayer.exe at " + exePath;
+        return false;
     }
+    std::wstring appDir = std::filesystem::path(exePath).parent_path().wstring();
+    std::wstring appPathKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\wmplayer.exe";
+    std::wstring backupKey  = L"Software\\StarPlayer\\WmpBackup";
+
+    // 1. Safely back up original Windows Media Player App Paths entry once before replacing
+    std::wstring existingOrig = ReadRegStrVal(HKEY_LOCAL_MACHINE, appPathKey, nullptr);
+    if (!existingOrig.empty() && existingOrig.find(L"StarPlayer") == std::wstring::npos) {
+        if (ReadRegStrVal(HKEY_CURRENT_USER, backupKey, L"AppPathDefault").empty()) {
+            SetRegStr(HKEY_CURRENT_USER, backupKey, L"AppPathDefault", existingOrig);
+            SetRegStr(HKEY_CURRENT_USER, backupKey, L"AppPathDir", ReadRegStrVal(HKEY_LOCAL_MACHINE, appPathKey, L"Path"));
+        }
+    }
+
+    // 2. Point App Paths\wmplayer.exe to StarPlayer (enables Win+R -> "wmplayer" & ShellExecute)
+    SetRegStr(HKEY_CURRENT_USER, appPathKey, nullptr, exePath);
+    SetRegStr(HKEY_CURRENT_USER, appPathKey, L"Path", appDir);
+    if (IsProcessElevated()) {
+        SetRegStr(HKEY_LOCAL_MACHINE, appPathKey, nullptr, exePath);
+        SetRegStr(HKEY_LOCAL_MACHINE, appPathKey, L"Path", appDir);
+    }
+
+    // 3. Create wmplayer.cmd alias inside %LOCALAPPDATA%\Microsoft\WindowsApps (and %SystemRoot% on XP)
+    WriteCmdShim(GetAliasShimPath(L"wmplayer.cmd"), exePath);
+    if (IsProcessElevated()) {
+        std::wstring winAppsDir = std::filesystem::path(GetAliasShimPath(L"wmplayer.cmd")).parent_path().wstring();
+        if (!std::filesystem::exists(winAppsDir)) {
+            WriteCmdShim(GetLegacyWinDirShimPath(L"wmplayer.cmd"), exePath);
+        }
+    }
+
+    // 4. Image File Execution Options (IFEO) Debugger Redirect (when elevated as Admin):
+    //    Seamlessly redirects ANY shortcut, script, or app launching wmplayer.exe straight to StarPlayer!
+    //    (Never deletes or modifies Microsoft's wmplayer.exe binary — 100% reversible!)
+    if (IsProcessElevated()) {
+        std::wstring dbgVal = L"\"" + exePath + L"\"";
+        SetRegStr(HKEY_LOCAL_MACHINE,
+                  L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wmplayer.exe",
+                  L"Debugger", dbgVal);
+        // Mirror to WOW6432Node so 32-bit WMP invocations on 64-bit Windows also redirect cleanly
+        HKEY hWow = NULL;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wmplayer.exe",
+                0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_WOW64_32KEY, nullptr, &hWow, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hWow, L"Debugger", 0, REG_SZ, (const BYTE*)dbgVal.c_str(), (DWORD)((dbgVal.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hWow);
+        }
+    }
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
+}
+
+bool UnregisterWmplayerAlias() {
+    std::wstring appPathKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\wmplayer.exe";
+    std::wstring backupKey  = L"Software\\StarPlayer\\WmpBackup";
+    std::wstring ifeoKey    = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wmplayer.exe";
+
+    // 1. Remove IFEO Debugger redirect (both 64-bit & 32-bit registry views)
+    auto delIfeoDebugger = [&](REGSAM extraSam) {
+        HKEY hKey = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ifeoKey.c_str(), 0, KEY_SET_VALUE | extraSam, &hKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(hKey, L"Debugger");
+            RegCloseKey(hKey);
+        }
+    };
+    delIfeoDebugger(0);
+    delIfeoDebugger(KEY_WOW64_32KEY);
+
+    // 2. Remove HKCU override & restore original HKLM App Paths\wmplayer.exe
+    RegDeleteTreeW(HKEY_CURRENT_USER, appPathKey.c_str());
+    if (IsProcessElevated()) {
+        std::wstring origExe = ReadRegStrVal(HKEY_CURRENT_USER, backupKey, L"AppPathDefault");
+        std::wstring origDir = ReadRegStrVal(HKEY_CURRENT_USER, backupKey, L"AppPathDir");
+        if (origExe.empty()) {
+            origExe = L"%ProgramFiles(x86)%\\Windows Media Player\\wmplayer.exe";
+            origDir = L"%ProgramFiles(x86)%\\Windows Media Player";
+        }
+        SetRegStr(HKEY_LOCAL_MACHINE, appPathKey, nullptr, origExe);
+        if (!origDir.empty()) SetRegStr(HKEY_LOCAL_MACHINE, appPathKey, L"Path", origDir);
+    }
+
+    // 3. Remove wmplayer.cmd shims
+    std::error_code ec;
+    std::wstring shimPath = GetAliasShimPath(L"wmplayer.cmd");
+    if (!shimPath.empty()) std::filesystem::remove(shimPath, ec);
+    std::wstring legacyShim = GetLegacyWinDirShimPath(L"wmplayer.cmd");
+    if (!legacyShim.empty()) std::filesystem::remove(legacyShim, ec);
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
 }
 
@@ -882,6 +1014,14 @@ SystemCodecStatus QueryStatus() {
     std::wstring appPathKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\starplayer.exe";
     st.cliAliasInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, appPathKey) || RegKeyExists(HKEY_CURRENT_USER, appPathKey);
 
+    std::wstring wmpDbg = ReadRegStrVal(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wmplayer.exe", L"Debugger");
+    std::wstring wmpApp = ReadRegStrVal(HKEY_CURRENT_USER,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\wmplayer.exe", nullptr);
+    st.wmpAliasInstalled = (wmpDbg.find(L"StarPlayer") != std::wstring::npos) ||
+                           (wmpApp.find(L"StarPlayer") != std::wstring::npos) ||
+                           std::filesystem::exists(GetAliasShimPath(L"wmplayer.cmd"));
+
     std::wstring owPath = L"SOFTWARE\\Classes\\Applications\\StarPlayer.exe";
     st.openWithMediaInstalled = RegKeyExists(HKEY_LOCAL_MACHINE, owPath) || RegKeyExists(HKEY_CURRENT_USER, owPath);
     return st;
@@ -948,6 +1088,15 @@ bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
         ss << L"• Command Alias ('starplayer'): Removed\r\n";
     }
 
+    if (desiredFlags & CODEC_WMP_ALIAS) {
+        std::wstring err;
+        if (RegisterWmplayerAlias(exePath, err)) ss << L"• WMP Replacement ('wmplayer' alias & IFEO redirect): ACTIVE\r\n";
+        else { ss << L"• WMP Replacement ('wmplayer'): FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterWmplayerAlias();
+        ss << L"• WMP Replacement ('wmplayer'): Restored to Default\r\n";
+    }
+
     if (desiredFlags & CODEC_OPEN_WITH_MEDIA) {
         std::wstring err;
         if (RegisterOpenWithMediaPlayer(exePath, err)) ss << L"• Open With & Default Media Player Registration: INSTALLED\r\n";
@@ -976,6 +1125,7 @@ bool UninstallAll(std::wstring& summaryOut) {
     UnregisterSystemFFmpegPath(appDir);
     UnregisterShellNamespace();
     UnregisterStarPlayerAlias();
+    UnregisterWmplayerAlias();
     UnregisterOpenWithMediaPlayer();
     UninstallDirectShowLavFilters(appDir);
     summaryOut = L"All StarPlayer system codecs, Explorer Shell Namespace, 'starplayer' alias, and Open With registrations have been cleanly removed.";

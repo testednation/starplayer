@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v2.6.0 (Build 20261213)
+;  StarPlayer Inno Setup installer  –  v2.6.1 (Build 20261213)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,7 +16,7 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "2.6.0"
+#define MyAppVersion "2.6.1"
 #define MyAppBuild "20261213"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
@@ -54,6 +54,7 @@ Name: "quicklaunchicon"; Description: "Create &Quick Launch icon"; GroupDescript
 Name: "thumbpreview"; Description: "Register Windows Explorer &Thumbnails, Icons && Preview Pane for ALL 112+ video, audio cover art, image && RAW codecs"; GroupDescription: "Windows Shell && Open With integration:"
 Name: "shellnamespace"; Description: "Add 'StarPlayer' virtual folder to Windows Explorer (&This PC && Sidebar Shell Namespace)"; GroupDescription: "Windows Shell && Open With integration:"
 Name: "clialias"; Description: "Register '&starplayer' command alias (Win+R, Command Prompt && PowerShell)"; GroupDescription: "Windows Shell && Open With integration:"
+Name: "wmplayeralias"; Description: "Replace Windows Media Player: Register '&wmplayer' alias && redirect wmplayer.exe to StarPlayer (reversible)"; GroupDescription: "Windows Shell && Open With integration:"; Flags: unchecked
 Name: "openwithmedia"; Description: "Register StarPlayer as a Media Player in Windows '&Open With' && Default Apps"; GroupDescription: "Windows Shell && Open With integration:"
 Name: "wiccodecs"; Description: "Install Windows Imaging Component (&WIC) universal image && Camera RAW codecs (48 formats: WebP, AVIF, HEIC, JXL, EXR, DPX, PSD, DDS, CR3, DNG)"; GroupDescription: "System-wide codecs (for other Windows apps):"
 Name: "mftcodecs"; Description: "Install Windows &Media Foundation universal video/audio decoders (79 codecs: H.264/HEVC/AV1/VVC/VP9/ProRes/DNxHD + Opus/FLAC/TrueHD/DTS/APE)"; GroupDescription: "System-wide codecs (for other Windows apps):"
@@ -187,6 +188,7 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: thumbpreview
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:namespace ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: shellnamespace
 Filename: "{app}\{#MyAppExe}"; Parameters: "--register-alias"; Flags: runhidden; Tasks: clialias
+Filename: "{app}\{#MyAppExe}"; Parameters: "--register-wmplayer"; Flags: runhidden; Tasks: wmplayeralias
 Filename: "{app}\{#MyAppExe}"; Parameters: "--register-openwith"; Flags: runhidden; Tasks: openwithmedia
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:wic ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: wiccodecs
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s /n /i:mft ""{app}\StarPlayerShellExt.dll"""; Flags: runhidden; Tasks: mftcodecs
