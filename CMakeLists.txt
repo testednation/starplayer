@@ -88,6 +88,9 @@ set(COMMON_SOURCES
     src/WicDecoder.cpp
     src/WicEncoder.cpp
     src/WicMetadata.cpp
+    src/WicSvgPdf.cpp
+    src/WicMetadataEmbed.cpp
+    src/MftPerCodec.cpp
     src/MftDecoder.cpp
     src/MfMediaSource.cpp
     src/MftEncoder.cpp
@@ -170,6 +173,10 @@ add_executable(StarPlayerCodecTest
     src/WicDecoder.cpp
     src/WicEncoder.cpp
     src/WicMetadata.cpp
+    src/WicSvgPdf.cpp
+    src/WicMetadataEmbed.cpp
+    src/MftPerCodec.cpp
+    src/MftDecoder.cpp
     src/MftEncoder.cpp
     src/MfMediaSource.cpp
     src/MfCompat.cpp
@@ -200,3 +207,29 @@ if(FFMPEG_DLLS)
     )
 endif()
 
+
+# 5. App-local Media Foundation shim pack (v2.8.0, for Windows N/LTSC/WinPE):
+# mfplat.dll / mf.dll / mfreadwrite.dll implementing a common MF API subset
+# over FFmpeg. Side-by-side beside an app ONLY -- never System32. The shim
+# must not link the real mfplat/mf/mfreadwrite/mfuuid import libs.
+set(MFSHIM_COMMON src/MfShim/mfshim_common.cpp src/MftPerCodec.cpp)
+add_library(StarMfPlatShim SHARED src/MfShim/mfplat_shim.cpp ${MFSHIM_COMMON} src/MfShim/mfplat.def)
+add_library(StarMfShim SHARED src/MfShim/mf_shim.cpp ${MFSHIM_COMMON} src/MfShim/mf.def)
+add_library(StarMfReadWriteShim SHARED src/MfShim/mfreadwrite_shim.cpp ${MFSHIM_COMMON} src/MfShim/mfreadwrite.def)
+foreach(shim StarMfPlatShim StarMfShim StarMfReadWriteShim)
+    target_compile_definitions(${shim} PRIVATE STAR_MFT_PERCODEC_NO_MFTREGISTER)
+    target_link_libraries(${shim} PRIVATE ${FFMPEG_LIBS} ole32 oleaut32 advapi32 shlwapi ws2_32)
+    if(MINGW)
+        set_target_properties(${shim} PROPERTIES PREFIX "")
+    endif()
+endforeach()
+set_target_properties(StarMfPlatShim PROPERTIES OUTPUT_NAME "mfplat")
+set_target_properties(StarMfShim PROPERTIES OUTPUT_NAME "mf")
+set_target_properties(StarMfReadWriteShim PROPERTIES OUTPUT_NAME "mfreadwrite")
+
+# Shim smoke test: links ONLY the shim import libs for MF APIs.
+add_executable(StarMfShimTest src/MfShim/shim_test.cpp)
+target_link_libraries(StarMfShimTest PRIVATE StarMfPlatShim StarMfShim StarMfReadWriteShim ole32 uuid)
+if(MINGW)
+    target_link_options(StarMfShimTest PRIVATE -municode)
+endif()

@@ -128,11 +128,11 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         };
 
         d->hChkWic = makeChk(IDC_CM_CHK_WIC,
-            L"Windows Imaging Component (WIC) Everything: Decoder + Encoder (80+ Formats)",
+            L"WIC Everything: Decoder + Encoder + SVG/PDF/EPS + EXIF/XMP/ICC metadata (85+ Formats)",
             L"Decode + encode PNG/JPEG/BMP/GIF/TIFF/WebP/AVIF/HEIC/JXL/QOI/EXR/DPX/TGA + PSD/DDS/KTX2/XCF/DICOM && full Camera RAW. Metadata reader included.");
 
         d->hChkMft = makeChk(IDC_CM_CHK_MFT,
-            L"Replace Media Foundation: Decoders + Encoders + Container/Scheme Handlers (MFT)",
+            L"Replace Media Foundation: Per-Codec + Generic Decoders, Encoders, Handlers (MFT)",
             L"MF apps open MKV/WebM/AVI/MOV/FLV/TS/OGG/RM/MXF/ASF + FLAC/APE/DSD... via Star byte-stream/scheme handlers; H264/HEVC/AV1/VP9 + AAC/Opus/FLAC encoders.");
 
         d->hChkShell = makeChk(IDC_CM_CHK_SHELL,

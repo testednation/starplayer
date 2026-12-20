@@ -1,4 +1,13 @@
 #include "MftDecoder.h"
+#include "MftPerCodec.h"
+static void FilterFamilyTypes(std::vector<GUID>& subs, const std::wstring& key) {
+    if (key.empty()) return;
+    const StarMftFamily* fam = StarMftFamilyByKey(key.c_str());
+    if (!fam) return;
+    std::vector<GUID> out;
+    for (auto& g : subs) if (StarMftFamilyAcceptsSubtype(fam, g)) out.push_back(g);
+    subs = out;
+}
 #include <cstring>
 
 // Explicit FourCC / Media Foundation subtype GUIDs for cross-SDK compatibility
@@ -109,7 +118,8 @@ static const GUID STAR_MFAudioFormat_XHEAAC  = STAR_MF_FOURCC_GUID('x','H','E','
 // ============================================================================
 CStarMftVideoDecoder::CStarMftVideoDecoder()
     : m_cRef(1), m_codecId(AV_CODEC_ID_NONE), m_codecCtx(nullptr), m_swsCtx(nullptr),
-      m_width(0), m_height(0), m_fpsNum(30), m_fpsDen(1), m_outputRGB32(false) {
+      m_width(0), m_height(0), m_fpsNum(30), m_fpsDen(1), m_outputRGB32(false),
+      m_familyKey(StarMftPendingFamily() ? StarMftPendingFamily() : L"") {
     DllAddRef();
 }
 
@@ -362,6 +372,7 @@ IFACEMETHODIMP CStarMftVideoDecoder::GetInputAvailableType(DWORD id, DWORD idx, 
     *ppType = nullptr;
     std::vector<GUID> subs;
     BuildSupportedInputTypes(subs);
+    FilterFamilyTypes(subs, m_familyKey);
     if (idx >= subs.size()) return MF_E_NO_MORE_TYPES;
 
     ComPtr<IMFMediaType> mt;
@@ -413,6 +424,7 @@ IFACEMETHODIMP CStarMftVideoDecoder::SetInputType(DWORD id, IMFMediaType* pType,
     GUID major = GUID_NULL, sub = GUID_NULL;
     if (FAILED(pType->GetGUID(MF_MT_MAJOR_TYPE, &major)) || major != MFMediaType_Video) return MF_E_INVALIDMEDIATYPE;
     if (FAILED(pType->GetGUID(MF_MT_SUBTYPE, &sub)) || MapSubtypeToCodecId(sub) == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
+    if (!m_familyKey.empty() && !StarMftFamilyAcceptsSubtype(StarMftFamilyByKey(m_familyKey.c_str()), sub)) return MF_E_INVALIDMEDIATYPE;
     if (dwFlags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
 
     if (!OpenDecoderFromInputType(pType)) return MF_E_INVALIDMEDIATYPE;
@@ -629,7 +641,8 @@ IFACEMETHODIMP CStarMftVideoDecoder::ProcessOutput(DWORD, DWORD cOut, MFT_OUTPUT
 // ============================================================================
 CStarMftAudioDecoder::CStarMftAudioDecoder()
     : m_cRef(1), m_codecId(AV_CODEC_ID_NONE), m_codecCtx(nullptr), m_swrCtx(nullptr),
-      m_sampleRate(48000), m_channels(2), m_outputFloat(true) {
+      m_sampleRate(48000), m_channels(2), m_outputFloat(true),
+      m_familyKey(StarMftPendingFamily() ? StarMftPendingFamily() : L"") {
     DllAddRef();
 }
 
@@ -843,6 +856,7 @@ IFACEMETHODIMP CStarMftAudioDecoder::GetInputAvailableType(DWORD id, DWORD idx, 
     *ppType = nullptr;
     std::vector<GUID> subs;
     BuildSupportedInputTypes(subs);
+    FilterFamilyTypes(subs, m_familyKey);
     if (idx >= subs.size()) return MF_E_NO_MORE_TYPES;
 
     ComPtr<IMFMediaType> mt;
@@ -893,6 +907,7 @@ IFACEMETHODIMP CStarMftAudioDecoder::SetInputType(DWORD id, IMFMediaType* pType,
     GUID major = GUID_NULL, sub = GUID_NULL;
     if (FAILED(pType->GetGUID(MF_MT_MAJOR_TYPE, &major)) || major != MFMediaType_Audio) return MF_E_INVALIDMEDIATYPE;
     if (FAILED(pType->GetGUID(MF_MT_SUBTYPE, &sub)) || MapSubtypeToCodecId(sub) == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
+    if (!m_familyKey.empty() && !StarMftFamilyAcceptsSubtype(StarMftFamilyByKey(m_familyKey.c_str()), sub)) return MF_E_INVALIDMEDIATYPE;
     if (dwFlags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
 
     if (!OpenDecoderFromInputType(pType)) return MF_E_INVALIDMEDIATYPE;

@@ -6,14 +6,21 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.7.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261219-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v2.8.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261220-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
-> **What's New in v2.7.0 (Build 20261219) — Replace Media Foundation + WIC Everything:**
+> **What's New in v2.8.0 (Build 20261220) — SVG/PDF WIC Rasterizer + Metadata, Per-Codec MFTs + App-Local MF Shim:**
+> - **SVG/SVGZ/PDF/EPS in WIC**: native dependency-free rasterizer (no external libs) registered as WIC decoder aliases (`.svg/.svgz` image/svg+xml, `.pdf` application/pdf, `.eps/.ps` application/postscript) + Explorer thumbnails. SVG: paths/shapes/groups/use/transforms/fill/stroke/gradients/clip/CSS, alpha preserved. PDF: multi-page = multi-frame WIC, Flate/LZW/ASCII filters, content-stream painting, text (built-in stroke font, ToUnicode), Flate/raw images + SMask; encrypted/object-stream PDFs and DCTDecode/JPX/JBIG2 images are reported/skipped honestly. EPS: basic PostScript path/paint/text subset.
+> - **Metadata embedding + extraction**: WIC encoder `IWICMetadataQueryWriter` (frame + encoder) embeds EXIF/XMP/ICC into JPEG/PNG/WebP/TIFF/GIF on Commit (tags auto-build EXIF/XMP; AVIF/HEIC/JXL tags via FFmpeg container metadata); decoder extracts EXIF/XMP/ICC blobs + embedded JPEG thumbnail (`GetThumbnail`, `GetColorContexts` with real ICC profile) for JPEG/PNG/WebP/TIFF/GIF. TIFF multipage encode implemented (native multi-IFD writer).
+> - **Per-codec MFT split**: decoder MFTs split into per-family CLSIDs (H.264, HEVC, AV1, VP9/VP8, MPEG, VC-1/WMV, ProRes, DNx, CineForm, MJPEG/DV, Theora/Dirac, VVC/EVC/AVS, legacy video; AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3/E-AC-3, DTS, WMA, lossless, DSD, speech audio), runtime-probed against FFmpeg, individually enable/disable (`--mft-list`, `--mft-enable=<family>`, `--mft-disable=<family>`, persisted config), family-restricted `SetInputType`/`GetInputAvailableType`. Generic universal MFTs kept as fallback.
+> - **App-local MF shim pack** (`mf-shim/` in portable + optional installer task): `mfplat.dll`/`mf.dll`/`mfreadwrite.dll` implementing a common Media Foundation API subset over FFmpeg (MFStartup, media types/samples/buffers, MFTEnumEx/RegisterLocal, byte streams, source resolver, IMFSourceReader with decode to NV12/RGB32/PCM, basic sink writer) for Windows **N / LTSC / Server / WinPE** where MF is absent — copy beside the app, **never** into System32. Supported/unsupported API list in `src/MfShim/README-MF-SHIM.md`; media-session/topology/DXVA/DRM are honest `E_NOTIMPL` stubs.
+> - **Honest gaps**: text rendering uses a built-in stroke font (legible, not real font shaping); SVG `<image>`/patterns/filters/masks approximated or skipped; PDF JPEG/JPX/JBIG2/CCITT images skipped with warning; JXL animation encode not implemented; metadata thumbnail extracted but not re-embedded; real-Windows Movies & TV/Photos/Paint behaviour unverified (Wine-tested).
+>
+> **Previously in v2.7.0 (Build 20261219) — Replace Media Foundation + WIC Everything:**
 > - **Media Foundation replacement layer**: `IMFByteStreamHandler` + `IMFMediaSource`/`IMFMediaStream` (compressed samples, seeking, rate control) registered for 60+ containers stock MF can't open (MKV, WebM, AVI, MOV, FLV/F4V, TS/M2TS, OGG/OGV, RM/RMVB, VOB, MXF, GXF, ASF/WMV, MP4/M4V/M4A, FLAC, Opus, APE, WavPack, TTA, MPC, SHN, OFR, MKA, AC3/DTS/EAC3, AIFF, CAF, DSD DSF/DFF...), so Media Foundation apps (Movies & TV, new WMP, UWP MediaPlayer) can open them through StarPlayer's FFmpeg engine. `IMFSchemeHandler` for http/https/hls/dash/rtsp/rtmp/mms. x64 + x86 (Wow6432Node), reversible.
 > - **Encoder + processor MFTs**: H.264/HEVC/AV1/VP9 video and AAC/Opus/FLAC audio encoders (`MFT_CATEGORY_VIDEO_ENCODER`/`AUDIO_ENCODER`, registered only when the FFmpeg encoder exists at runtime) and a video-processor MFT (scale/color-convert/rotate via swscale).
 > - **Replace modes** in Codec Manager + CLI (`--replace-mode=stock|star-preferred|star-only`, `--restore-stock-codecs`, `--test-mf`): *Star Preferred* registers everything with stock fallback; *Star Only* additionally backs up then disables stock MF byte-stream/scheme handlers for claimed formats (backup in `%ProgramData%\StarPlayer\stock-codecs-backup.txt`, one-click restore). Stock decoder MFTs are reported, not unregistered (no safely reversible documented disable). System32 `mfplat.dll`/`mf.dll`/`windowscodecs.dll` are never touched; PlayReady/Widevine/HDCP DRM playback is **not** replaced.
@@ -502,14 +509,14 @@ C:\StarPlayer\
 StarPlayer is released under the **MIT License**. FFmpeg libraries are subject to LGPL v2.1+ / GPL v2+.
 
 <!-- latest-release:start -->
-## Latest release: StarPlayer v2.7.0 — Media Foundation replacement + WIC everything
+## Latest release: StarPlayer v2.6.1 (Build 20261213) — 'starplayer' & Reversible 'wmplayer' (WMP Replacement) Aliases
 
-Released 2026-12-20. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v2.7.0)
+Released 2026-12-14. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v2.6.1)
 
 Downloads:
-- [SHA256SUMS.txt](https://gitlab.com/-/project/89931065/uploads/514851230ad1b2e3dce7eb02cb47b7c3/SHA256SUMS.txt)
-- [StarPlayer_v2.7.0_Portable.zip](https://gitlab.com/-/project/89931065/uploads/ceb772fd7d4fd8a855e34b5474ded747/StarPlayer_v2.7.0_Portable.zip)
-- [StarPlayer_v2.7.0_x86_Setup.exe](https://gitlab.com/-/project/89931065/uploads/764c5051ff112ade6bc1a413ec635018/StarPlayer_v2.7.0_x86_Setup.exe)
-- [StarPlayer_v2.7.0_Setup.exe](https://gitlab.com/-/project/89931065/uploads/ce883396575b25fd6887f00b55ca43c7/StarPlayer_v2.7.0_Setup.exe)
+- [StarPlayer v2.6.1 Standalone Portable ZIP (x64 + x86 + WinXP)](https://gitlab.com/-/project/89931065/uploads/8be85d1bff0c859d952110a45d7c81d1/StarPlayer_v2.6.1_Standalone_Portable.zip)
+- [StarPlayer v2.6.1 Windows XP SP3 Installer (WinXP_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/bb7d4a10452ee5fbc21bb351f0c738a5/StarPlayer_v2.6.1_WinXP_Setup.exe)
+- [StarPlayer v2.6.1 Windows 32-bit x86 Installer (x86_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/a3693d6585d140b03e4f098aa9b4e3d7/StarPlayer_v2.6.1_x86_Setup.exe)
+- [StarPlayer v2.6.1 Windows x64 Installer (Setup.exe)](https://gitlab.com/-/project/89931065/uploads/0d2ecf03c08a9d57549a91630c2e40c9/StarPlayer_v2.6.1_Setup.exe)
 
 <!-- latest-release:end -->

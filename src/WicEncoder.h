@@ -1,6 +1,7 @@
 #pragma once
 #include "Common.h"
 #include <wincodec.h>
+#include "WicMetadataEmbed.h"
 
 // ============================================================================
 // StarPlayer Native Windows Imaging Component (WIC) FFmpeg Bitmap Encoder
@@ -107,6 +108,10 @@ private:
     std::vector<uint8_t> m_pixels; // top-down, packed rows in m_pixelFormat
     ComPtr<IPropertyBag2> m_optionsBag;
     StarWicEncodeOptions m_options;
+    StarMetadataBlobs m_metadata; // v2.8.0 via GetMetadataQueryWriter
+public:
+    StarMetadataBlobs& MetadataBlobs() { return m_metadata; }
+private:
 
     HRESULT ReadOptionsBag();
 
@@ -156,6 +161,10 @@ private:
     GUID m_containerFormat = GUID_ContainerFormatStarFFmpeg; // encodes PNG
     bool m_committed = false;
     std::vector<ComPtr<CStarWicFrameEncode>> m_frames;
+    StarMetadataBlobs m_metadata; // v2.8.0 via GetMetadataQueryWriter
+public:
+    StarMetadataBlobs& MetadataBlobs() { return m_metadata; }
+private:
 
     HRESULT EncodeToMemory(std::vector<uint8_t>* pOut);
 

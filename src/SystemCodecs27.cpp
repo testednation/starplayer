@@ -11,6 +11,7 @@
 // backup file) and disabled, and RestoreStockCodecs() puts them back.
 #include "SystemCodecs.h"
 #include "MftEncoder.h"
+#include "MftPerCodec.h"
 #include "Version.h"
 #include <wincodec.h>
 #include <mfapi.h>
@@ -411,6 +412,7 @@ bool TestMfLive(std::wstring& reportOut) {
     }
     ss << L"Byte-stream handler extensions registered: " << handlers << L"/" << _countof(g_byteStreamHandlers) << L"\r\n";
     if (handlers > 0) any = true;
+    ss << L"Per-codec MFT families (v2.8.0):\r\n" << StarPerCodecReport();
     if (SUCCEEDED(hrInit)) MFShutdown();
     ss << (any ? L"MF TEST: StarPlayer MF components found (registered; live playback in Movies & TV/Photos not proven by this test)."
                : L"MF TEST: no StarPlayer MF components found. Install codecs first (admin).");

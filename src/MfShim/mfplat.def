@@ -1,0 +1,36 @@
+; StarPlayer app-local mfplat.dll replacement -- exports implemented in
+; mfplat_shim.cpp + mfshim_common.cpp (+ ../MftPerCodec.cpp family table).
+; Keep in sync with README-MF-SHIM.md. MFCreateDXGISurfaceBuffer is an
+; honest E_NOTIMPL stub (no D3D/DXVA in the shim).
+LIBRARY mfplat
+EXPORTS
+    MFStartup
+    MFShutdown
+    MFLockPlatform
+    MFUnlockPlatform
+    MFCreateAttributes
+    MFCreateMediaType
+    MFCreateSample
+    MFCreateMemoryBuffer
+    MFCreateAlignedMemoryBuffer
+    MFCreateMediaBufferFromMediaType
+    MFCreate2DMediaBuffer
+    MFCreateDXGISurfaceBuffer
+    MFCreateMediaEventQueue
+    MFCreateAsyncResult
+    MFInvokeCallback
+    MFCreateMFByteStreamOnStream
+    MFCreateMFByteStreamOnStreamEx
+    MFCreateMFByteStreamWrapper
+    MFCreateFile
+    MFCreateTempFile
+    MFGetStrideForBitmapInfoHeader
+    MFCalculateImageSize
+    MFTRegister
+    MFTUnregister
+    MFTRegisterLocal
+    MFTRegisterLocalByCLSID
+    MFTUnregisterLocal
+    MFTUnregisterLocalByCLSID
+    MFTEnumEx
+    MFGetMFTMerit

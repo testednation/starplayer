@@ -1,0 +1,11 @@
+; StarPlayer app-local mfreadwrite.dll replacement -- exports implemented in
+; mfreadwrite_shim.cpp + mfshim_common.cpp.
+; MFCreateSinkWriterFromMediaSink is an honest E_NOTIMPL stub (no media
+; sinks in the shim). Keep in sync with README-MF-SHIM.md.
+LIBRARY mfreadwrite
+EXPORTS
+    MFCreateSourceReaderFromURL
+    MFCreateSourceReaderFromByteStream
+    MFCreateSourceReaderFromMediaSource
+    MFCreateSinkWriterFromURL
+    MFCreateSinkWriterFromMediaSink

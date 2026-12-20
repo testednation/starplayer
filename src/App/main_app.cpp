@@ -3,6 +3,8 @@
 #include "CodecManagerDialog.h"
 #include "BatchTranscoderDialog.h"
 #include "../SystemCodecs.h"
+#include "../MftPerCodec.h"
+#include <algorithm>
 
 LONG g_cDllRef = 0;
 HMODULE g_hModule = NULL;
@@ -156,9 +158,34 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--mft-list") == 0) {
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                  printf("%ls\n", StarPerCodecReport().c_str()); fflush(stdout); }
+                LocalFree(pArgs); CoUninitialize(); return 0;
+            } else if (_wcsnicmp(pArgs[i], L"--mft-disable=", 14) == 0 || _wcsnicmp(pArgs[i], L"--mft-enable=", 13) == 0) {
+                bool disable = _wcsnicmp(pArgs[i], L"--mft-disable=", 14) == 0;
+                std::wstring key = pArgs[i] + (disable ? 14 : 13);
+                for (auto& c : key) c = towlower(c);
+                if (!StarMftFamilyByKey(key.c_str())) {
+                    if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                    printf("Unknown MFT family '%ls' (see --mft-list)\n", key.c_str());
+                    LocalFree(pArgs); CoUninitialize(); return 1;
+                }
+                auto disabled = StarLoadDisabledMftKeys();
+                disabled.erase(std::remove(disabled.begin(), disabled.end(), key), disabled.end());
+                if (disable) disabled.push_back(key);
+                bool ok = StarSaveDisabledMftKeys(disabled);
+                std::wstring err;
+                if (ok) { // re-register so change takes effect now (needs admin)
+                    std::wstring report;
+                    StarRegisterPerCodecMfts(SystemCodecs::GetShellExtDllPath().c_str(), disabled, report);
+                    if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                    printf("%ls %ls\n%ls\n", disable ? L"Disabled" : L"Enabled", key.c_str(), report.c_str());
+                }
+                LocalFree(pArgs); CoUninitialize(); return ok ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--version") == 0 || _wcsicmp(pArgs[i], L"--help") == 0) {
                 { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
-                    printf("StarPlayer v2.7.0 (Build 20261219)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --register-alias --register-wmplayer\n"); }
+                    printf("StarPlayer v2.8.0 (Build 20261220)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --register-alias --register-wmplayer\n"); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;

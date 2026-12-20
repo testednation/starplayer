@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.7.0 (Build 20261219)
+;  StarPlayer Inno Setup installer (32-bit x86)  –  v2.8.0 (Build 20261220)
 ; ============================================================================
 ;  Runs on both 32-bit (x86) and 64-bit Windows.
 ;  Bundles the 32-bit LAV FFmpeg runtime so no download prompt appears on
@@ -10,8 +10,8 @@
 
 #define MyAppName "StarPlayer (32-bit)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "2.7.0"
-#define MyAppBuild "20261219"
+#define MyAppVersion "2.8.0"
+#define MyAppBuild "20261220"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -47,9 +47,10 @@ Name: "shellnamespace"; Description: "Add 'StarPlayer' virtual folder to Windows
 Name: "clialias"; Description: "Register '&starplayer' command alias (Win+R, Command Prompt && PowerShell)"; GroupDescription: "Windows Shell && Open With integration:"
 Name: "wmplayeralias"; Description: "Replace Windows Media Player: Register '&wmplayer' alias && redirect wmplayer.exe to StarPlayer (reversible)"; GroupDescription: "Windows Shell && Open With integration:"; Flags: unchecked
 Name: "openwithmedia"; Description: "Register StarPlayer as a Media Player in Windows '&Open With' && Default Apps"; GroupDescription: "Windows Shell && Open With integration:"
-Name: "wiccodecs"; Description: "Install Windows Imaging Component (&WIC) everything: decoder + encoder, 80+ formats (PNG/JPEG/WebP/AVIF/HEIC/JXL/EXR/PSD/DDS/KTX2/XCF/DICOM + full Camera RAW)"; GroupDescription: "System-wide codecs (for other Windows apps):"
-Name: "mftcodecs"; Description: "Replace Windows &Media Foundation: decoders + encoders + container/scheme handlers (MKV/WebM/AVI/MOV/FLV/TS/HLS/DASH in MF apps)"; GroupDescription: "System-wide codecs (for other Windows apps):"
+Name: "wiccodecs"; Description: "Install Windows Imaging Component (&WIC) everything: decoder + encoder, 85+ formats incl. SVG/PDF/EPS rasterizer + EXIF/XMP/ICC metadata"; GroupDescription: "System-wide codecs (for other Windows apps):"
+Name: "mftcodecs"; Description: "Replace Windows &Media Foundation: per-codec + generic decoders, encoders + container/scheme handlers (MKV/WebM/AVI/MOV/FLV/TS/HLS/DASH in MF apps)"; GroupDescription: "System-wide codecs (for other Windows apps):"
 Name: "replacemf"; Description: "Star Only: back up && disable stock MF handlers so StarPlayer replaces Media Foundation (reversible, Restore Stock Codecs)"; GroupDescription: "System-wide codecs (for other Windows apps):"; Flags: unchecked
+Name: "mfshim"; Description: "Install app-local Media Foundation shim pack (mfplat/mf/mfreadwrite for Windows N/LTSC/WinPE, copy beside apps - never System32)"; GroupDescription: "System-wide codecs (for other Windows apps):"; Flags: unchecked
 Name: "ffmpegpath"; Description: "Expose StarPlayer FFmpeg shared libraries to System &PATH"; GroupDescription: "System-wide codecs (for other Windows apps):"; Flags: unchecked
 
 [Files]
@@ -58,6 +59,10 @@ Source: "..\build32_ninja\StarPlayer.exe"; DestDir: "{app}"; Flags: ignoreversio
 Source: "..\build32_ninja\StarPlayerShellExt.dll"; DestDir: "{app}"; DestName: "StarPlayerShellExt.dll"; Flags: 32bit restartreplace uninsrestartdelete ignoreversion uninsremovereadonly
 Source: "..\build32_ninja\StarPlayerSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\src\starplayer.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build32_ninja\mfplat.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
+Source: "..\build32_ninja\mf.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
+Source: "..\build32_ninja\mfreadwrite.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
+Source: "..\src\MfShim\README-MF-SHIM.md"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 ; --- Bundled 32-bit FFmpeg runtime (LAVFilters x86 shared DLLs) ---
 Source: "..\deps\ffmpeg_x86\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg_x86\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion

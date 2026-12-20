@@ -1,5 +1,7 @@
 #include "WicDecoder.h"
 #include "WicMetadata.h"
+#include "WicSvgPdf.h"
+#include "WicMetadataEmbed.h"
 #include <cstring>
 
 // ============================================================================
@@ -132,9 +134,17 @@ IFACEMETHODIMP CStarWicFrameDecode::GetMetadataQueryReader(IWICMetadataQueryRead
     return *ppIMetadataQueryReader ? S_OK : E_OUTOFMEMORY;
 }
 
-IFACEMETHODIMP CStarWicFrameDecode::GetColorContexts(UINT, IWICColorContext**, UINT* pcActualCount) {
+IFACEMETHODIMP CStarWicFrameDecode::GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount) {
     if (!pcActualCount) return E_INVALIDARG;
-    *pcActualCount = 0;
+    *pcActualCount = m_icc.empty() ? 0 : 1;
+    if (m_icc.empty() || cCount == 0 || !ppIColorContexts) return S_OK;
+    ppIColorContexts[0] = nullptr;
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return S_OK;
+    ComPtr<IWICColorContext> ctx;
+    if (FAILED(factory->CreateColorContext(&ctx)) || !ctx) return S_OK;
+    if (FAILED(ctx->InitializeFromMemory(m_icc.data(), (UINT)m_icc.size()))) { *pcActualCount = 0; return S_OK; }
+    ppIColorContexts[0] = ctx.Detach();
     return S_OK;
 }
 
@@ -263,6 +273,9 @@ bool CStarWicDecoder::MatchesSupportedMagic(const uint8_t* h, size_t len) {
     if (memcmp(h, "\0MRM", 4) == 0) return true;
     // JPEG XR / HDP: "II\xbc\0"
     if (h[0] == 'I' && h[1] == 'I' && h[2] == 0xBC && h[3] == 0x00) return true;
+    // v2.8.0 SVG / PDF / EPS / SVGZ
+    if (StarIsPdf(h, len) || StarIsSvg(h, len) || StarIsSvgz(h, len)) return true;
+    if (len >= 4 && memcmp(h, "%!PS", 4) == 0) return true;
     // FLIF: "FLIF" (FFmpeg has no FLIF decoder in most builds; QueryCapability only, decode may fail cleanly)
     // TGA plausible header (no magic): colormap type 0/1, image type, bpp 8/16/24/32
     if (len >= 18 && (h[1] == 0 || h[1] == 1) &&
@@ -283,7 +296,7 @@ IFACEMETHODIMP CStarWicDecoder::QueryCapability(IStream* pIStream, DWORD* pdwCap
     if (FAILED(hr)) return hr;
 
     pIStream->Seek(zero, STREAM_SEEK_SET, nullptr);
-    uint8_t hdr[160] = {};
+    static uint8_t hdr[8192];
     ULONG cbRead = 0;
     pIStream->Read(hdr, sizeof(hdr), &cbRead);
 
@@ -377,6 +390,83 @@ static bool TryDecodeTga(const std::vector<uint8_t>& d,
     frame.Attach(new (std::nothrow) CStarWicFrameDecode(w, h, std::move(bgra)));
     if (!frame) return false;
     frames.push_back(frame);
+    return true;
+}
+
+
+// v2.8.0 native multipage TIFF decode (FFmpeg tiff_pipe reads only IFD0).
+// Handles uncompressed 8bpc gray/RGB/RGBA pages; returns false otherwise so
+// the FFmpeg path still handles compressed/single-page TIFF.
+static bool TryDecodeTiffMultipage(const std::vector<uint8_t>& d,
+                                   std::vector<ComPtr<CStarWicFrameDecode>>& frames) {
+    if (d.size() < 8) return false;
+    bool le;
+    if (d[0]=='I' && d[1]=='I' && d[2]==42 && d[3]==0) le = true;
+    else if (d[0]=='M' && d[1]=='M' && d[2]==0 && d[3]==42) le = false;
+    else return false;
+    auto rd16 = [&](size_t o)->uint32_t{ return le ? (d[o]|(d[o+1]<<8)) : ((d[o]<<8)|d[o+1]); };
+    auto rd32 = [&](size_t o)->uint32_t{ return le ? (d[o]|(d[o+1]<<8)|(d[o+2]<<16)|((uint32_t)d[o+3]<<24))
+                                                   : (((uint32_t)d[o]<<24)|(d[o+1]<<16)|(d[o+2]<<8)|d[o+3]); };
+    uint32_t ifdOff = rd32(4);
+    std::vector<ComPtr<CStarWicFrameDecode>> out;
+    for (int page = 0; page < 64 && ifdOff && ifdOff + 2 <= d.size(); page++) {
+        uint32_t n = rd16(ifdOff);
+        if (ifdOff + 2 + (size_t)n * 12 + 4 > d.size()) return false;
+        uint32_t W=0,H=0,comp=1,spp=1,rowsPerStrip=0xFFFFFFFF;
+        std::vector<uint32_t> stripOff, stripBytes, bits;
+        for (uint32_t i = 0; i < n; i++) {
+            size_t e = ifdOff + 2 + (size_t)i * 12;
+            uint32_t tag = rd16(e), type = rd16(e+2), count = rd32(e+4);
+            size_t valOff = e + 8;
+            uint32_t typeSize = (type==3?2:(type==4?4:(type==5?8:1)));
+            if ((uint64_t)count * typeSize > 4) { valOff = rd32(e+8); if (valOff + (size_t)count*typeSize > d.size()) return false; }
+            auto vals = [&]{
+                std::vector<uint32_t> v;
+                for (uint32_t j = 0; j < count; j++)
+                    v.push_back(type==3 ? rd16(valOff + j*2) : type==4 ? rd32(valOff + j*4) : d[valOff+j]);
+                return v;
+            };
+            switch (tag) {
+                case 256: W = vals()[0]; break;
+                case 257: H = vals()[0]; break;
+                case 258: bits = vals(); break;
+                case 259: comp = vals()[0]; break;
+                case 273: stripOff = vals(); break;
+                case 277: spp = vals()[0]; break;
+                case 278: rowsPerStrip = vals()[0]; break;
+                case 279: stripBytes = vals(); break;
+            }
+        }
+        if (!W || !H || W > 16384 || H > 16384 || comp != 1 || stripOff.empty()) return false;
+        if (bits.empty()) bits = {8};
+        for (uint32_t b : bits) if (b != 8) return false;
+        if (!(spp==1 || spp==3 || spp==4)) return false;
+        std::vector<uint8_t> bgra((size_t)W*H*4, 255);
+        uint32_t row = 0;
+        for (size_t s = 0; s < stripOff.size() && row < H; s++) {
+            uint32_t rows = (rowsPerStrip==0xFFFFFFFF) ? H : rowsPerStrip;
+            if (row + rows > H) rows = H - row;
+            size_t need = (size_t)W * rows * spp;
+            if (stripOff[s] + need > d.size()) return false;
+            const uint8_t* src = d.data() + stripOff[s];
+            for (uint32_t y = 0; y < rows; y++)
+                for (uint32_t x = 0; x < W; x++) {
+                    const uint8_t* px = src + ((size_t)y*W + x) * spp;
+                    uint8_t* o = &bgra[((size_t)(row+y)*W + x) * 4];
+                    if (spp == 1) { o[0]=o[1]=o[2]=px[0]; o[3]=255; }
+                    else { o[0]=px[2]; o[1]=px[1]; o[2]=px[0]; o[3]= spp==4 ? px[3] : 255; }
+                }
+            row += rows;
+        }
+        if (row < H) return false;
+        ComPtr<CStarWicFrameDecode> fr;
+        fr.Attach(new (std::nothrow) CStarWicFrameDecode(W, H, std::move(bgra)));
+        if (!fr) return false;
+        out.push_back(fr);
+        ifdOff = rd32(ifdOff + 2 + (size_t)n * 12);
+    }
+    if (out.size() < 2) return false; // single page: FFmpeg path is richer
+    frames = out;
     return true;
 }
 
@@ -554,6 +644,53 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
     return ok;
 }
 
+bool CStarWicDecoder::DecodeSvgPdfEps(const std::vector<uint8_t>& data) {
+    m_frames.clear(); m_metadata.clear(); m_exif.clear(); m_xmp.clear(); m_icc.clear();
+    auto pushImg = [&](StarRasterImage& img) -> bool {
+        if (img.width <= 0 || img.height <= 0 || img.bgra.size() != (size_t)img.width * img.height * 4) return false;
+        ComPtr<CStarWicFrameDecode> fr;
+        fr.Attach(new (std::nothrow) CStarWicFrameDecode((UINT)img.width, (UINT)img.height, std::move(img.bgra)));
+        if (!fr) return false;
+        m_frames.push_back(fr); return true;
+    };
+    if (StarIsPdf(data.data(), data.size())) {
+        m_containerFormat = GUID_ContainerFormatStarPdf;
+        std::string err; int pages = StarPdfPageCount(data.data(), data.size(), err);
+        if (pages <= 0) return false;
+        if (pages > 64) pages = 64; // memory cap; page count beyond is a documented gap
+        for (int i = 0; i < pages; i++) {
+            StarRasterImage img;
+            if (!StarRenderPdfPage(data.data(), data.size(), i, 0, 0, img)) return i > 0;
+            if (!pushImg(img)) return i > 0;
+        }
+        m_metadata.push_back({L"Format", L"PDF"});
+        return !m_frames.empty();
+    }
+    if (StarIsSvg(data.data(), data.size()) || StarIsSvgz(data.data(), data.size())) {
+        m_containerFormat = GUID_ContainerFormatStarSvg;
+        StarRasterImage img;
+        if (!StarRenderSvg(data.data(), data.size(), 0, 0, img)) return false;
+        m_metadata.push_back({L"Format", L"SVG"});
+        return pushImg(img);
+    }
+    if (data.size() >= 4 && memcmp(data.data(), "%!PS", 4) == 0) {
+        m_containerFormat = GUID_ContainerFormatStarEps;
+        StarRasterImage img;
+        if (!StarRenderEps(data.data(), data.size(), 0, 0, img)) return false;
+        m_metadata.push_back({L"Format", L"EPS"});
+        return pushImg(img);
+    }
+    return false;
+}
+
+// v2.8.0: extract EXIF/XMP/ICC/thumbnail blobs from the encoded bytes and
+// attach to decoder + frames (JPEG/PNG/WebP/TIFF/GIF).
+static void AttachExtractedMetadata(CStarWicDecoder* self,
+    std::vector<std::pair<std::wstring,std::wstring>>& metadata,
+    std::vector<uint8_t>& exif, std::vector<uint8_t>& xmp, std::vector<uint8_t>& icc,
+    std::vector<ComPtr<CStarWicFrameDecode>>& frames,
+    const std::vector<uint8_t>& data);
+
 IFACEMETHODIMP CStarWicDecoder::Initialize(IStream* pIStream, WICDecodeOptions) {
     if (!pIStream) return E_INVALIDARG;
     std::lock_guard<std::mutex> lock(m_lock);
@@ -573,13 +710,19 @@ IFACEMETHODIMP CStarWicDecoder::Initialize(IStream* pIStream, WICDecodeOptions) 
     }
 
     if (data.empty()) return WINCODEC_ERR_BADHEADER;
+    if (DecodeSvgPdfEps(data)) return S_OK;
+    if (TryDecodeTiffMultipage(data, m_frames)) {
+        AttachExtractedMetadata(this, m_metadata, m_exif, m_xmp, m_icc, m_frames, data);
+        return S_OK;
+    }
     if (!DecodeMemoryBuffer(data) && !TryDecodeTga(data, m_frames)) return WINCODEC_ERR_COMPONENTINITIALIZEFAILURE;
+    AttachExtractedMetadata(this, m_metadata, m_exif, m_xmp, m_icc, m_frames, data);
     return S_OK;
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetContainerFormat(GUID* pguidContainerFormat) {
     if (!pguidContainerFormat) return E_INVALIDARG;
-    *pguidContainerFormat = GUID_ContainerFormatStarFFmpeg;
+    *pguidContainerFormat = m_containerFormat;
     return S_OK;
 }
 
@@ -616,10 +759,11 @@ IFACEMETHODIMP CStarWicDecoder::GetPreview(IWICBitmapSource** ppIBitmapSource) {
     return m_frames[0]->QueryInterface(IID_PPV_ARGS(ppIBitmapSource));
 }
 
-IFACEMETHODIMP CStarWicDecoder::GetColorContexts(UINT, IWICColorContext**, UINT* pcActualCount) {
+IFACEMETHODIMP CStarWicDecoder::GetColorContexts(UINT cCount, IWICColorContext** pp, UINT* pcActualCount) {
     if (!pcActualCount) return E_INVALIDARG;
-    *pcActualCount = 0;
-    return S_OK;
+    std::lock_guard<std::mutex> lock(m_lock);
+    if (m_frames.empty()) { *pcActualCount = 0; return S_OK; }
+    return m_frames[0]->GetColorContexts(cCount, pp, pcActualCount);
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetThumbnail(IWICBitmapSource** ppIThumbnail) {
@@ -643,4 +787,46 @@ IFACEMETHODIMP CStarWicDecoder::GetFrame(UINT index, IWICBitmapFrameDecode** ppI
     std::lock_guard<std::mutex> lock(m_lock);
     if (index >= m_frames.size()) return WINCODEC_ERR_FRAMEMISSING;
     return m_frames[index]->QueryInterface(IID_PPV_ARGS(ppIBitmapFrame));
+}
+
+static void AttachExtractedMetadata(CStarWicDecoder*,
+    std::vector<std::pair<std::wstring,std::wstring>>& metadata,
+    std::vector<uint8_t>& exif, std::vector<uint8_t>& xmp, std::vector<uint8_t>& icc,
+    std::vector<ComPtr<CStarWicFrameDecode>>& frames,
+    const std::vector<uint8_t>& data) {
+    StarMetadataBlobs blobs;
+    if (!StarExtractMetadata(data.data(), data.size(), blobs)) return;
+    if (!blobs.exif.empty()) exif = blobs.exif;
+    if (!blobs.xmp.empty()) xmp = blobs.xmp;
+    if (!blobs.icc.empty()) icc = blobs.icc;
+    for (auto& kv : blobs.tags) {
+        std::wstring k = Utf8ToWide(kv.first), v = Utf8ToWide(kv.second);
+        bool dup = false;
+        for (auto& e : metadata) if (e.first == k) { dup = true; break; }
+        if (!dup) metadata.push_back({k, v});
+    }
+    // Embedded JPEG thumbnail -> decode via a nested Star decoder (no recursion:
+    // thumbnail JPEGs carry no further thumbnail in practice).
+    ComPtr<CStarWicFrameDecode> thumbFrame;
+    static thread_local int thumbDepth = 0;
+    if (!blobs.thumbnailJpeg.empty() && thumbDepth == 0) {
+        thumbDepth++;
+        CStarWicDecoder nested;
+        IStream* s = SHCreateMemStream(blobs.thumbnailJpeg.data(), (UINT)blobs.thumbnailJpeg.size());
+        if (s) {
+            if (SUCCEEDED(nested.Initialize(s, WICDecodeMetadataCacheOnDemand))) {
+                IWICBitmapFrameDecode* f = nullptr;
+                if (SUCCEEDED(nested.GetFrame(0, &f)) && f) {
+                    thumbFrame = static_cast<CStarWicFrameDecode*>(f);
+                    f->Release();
+                }
+            }
+            s->Release();
+        }
+        thumbDepth--;
+    }
+    for (auto& fr : frames) {
+        fr->SetMetadata(metadata, exif, xmp, icc);
+        if (thumbFrame) fr->SetThumbnail(thumbFrame);
+    }
 }

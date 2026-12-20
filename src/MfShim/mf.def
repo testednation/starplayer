@@ -1,0 +1,16 @@
+; StarPlayer app-local mf.dll replacement -- exports implemented in
+; mf_shim.cpp + mfshim_common.cpp. MFCreateMediaSession / MFCreateTopology /
+; MFCreateTopologyNode / MFCreateTopoLoader are honest E_NOTIMPL stubs (no
+; media-session pipeline in the shim) exported so importers still load.
+; Keep in sync with README-MF-SHIM.md.
+LIBRARY mf
+EXPORTS
+    MFCreateSourceResolver
+    MFCreatePresentationDescriptor
+    MFCreateStreamDescriptor
+    MFCreateSampleCopierMFT
+    MFShutdownObject
+    MFCreateMediaSession
+    MFCreateTopology
+    MFCreateTopologyNode
+    MFCreateTopoLoader

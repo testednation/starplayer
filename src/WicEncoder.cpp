@@ -4,6 +4,7 @@
 #include <cctype>
 #include <map>
 #include <unordered_map>
+#include "WicMetadataEmbed.h"
 
 // ============================================================================
 // Encoder-options property bag (returned by CreateNewFrame)
@@ -358,10 +359,102 @@ IFACEMETHODIMP CStarWicFrameEncode::Commit() {
     return S_OK;
 }
 
+
+// v2.8.0 IWICMetadataQueryWriter: collects tags/blobs into StarMetadataBlobs,
+// embedded at encoder Commit (JPEG/PNG/WebP/TIFF/GIF via StarEmbedMetadata,
+// AVIF/HEIC/JXL tags via FFmpeg container metadata).
+namespace {
+class CStarWicMetadataWriter : public IWICMetadataQueryWriter {
+    LONG m_cRef; StarMetadataBlobs* m_blobs; IUnknown* m_owner; GUID m_container;
+public:
+    CStarWicMetadataWriter(StarMetadataBlobs* b, IUnknown* owner, const GUID& c)
+        : m_cRef(1), m_blobs(b), m_owner(owner), m_container(c) { DllAddRef(); if (m_owner) m_owner->AddRef(); }
+    ~CStarWicMetadataWriter() { if (m_owner) m_owner->Release(); DllRelease(); }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER; *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IWICMetadataQueryWriter) || riid == __uuidof(IWICMetadataQueryReader)) {
+            *ppv = static_cast<IWICMetadataQueryWriter*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
+    IFACEMETHODIMP_(ULONG) Release() override { LONG c = InterlockedDecrement(&m_cRef); if (!c) delete this; return c; }
+    IFACEMETHODIMP GetContainerFormat(GUID* g) override { if (!g) return E_INVALIDARG; *g = m_container; return S_OK; }
+    IFACEMETHODIMP GetLocation(UINT cch, WCHAR* wz, UINT* actual) override {
+        if (actual) *actual = 1; if (wz && cch) wz[0] = 0; return S_OK;
+    }
+    static std::string KeyName(LPCWSTR wz) {
+        std::string k = WideToUtf8(wz ? wz : L"");
+        while (!k.empty() && k[0] == '/') k.erase(k.begin());
+        return k;
+    }
+    IFACEMETHODIMP GetMetadataByName(LPCWSTR wzName, PROPVARIANT* pvar) override {
+        if (!wzName || !pvar) return E_INVALIDARG;
+        PropVariantInit(pvar);
+        std::string k = KeyName(wzName);
+        auto it = m_blobs->tags.find(k);
+        if (it != m_blobs->tags.end()) {
+            std::wstring v = Utf8ToWide(it->second);
+            pvar->vt = VT_LPWSTR;
+            pvar->pwszVal = (LPWSTR)CoTaskMemAlloc((v.size() + 1) * sizeof(WCHAR));
+            if (!pvar->pwszVal) return E_OUTOFMEMORY;
+            wcscpy(pvar->pwszVal, v.c_str()); return S_OK;
+        }
+        const std::vector<uint8_t>* blob = nullptr;
+        if (k == "exif" || k.find("exif") != std::string::npos) blob = &m_blobs->exif;
+        else if (k == "xmp" || k.find("xmp") != std::string::npos) blob = &m_blobs->xmp;
+        else if (k == "icc" || k.find("icc") != std::string::npos) blob = &m_blobs->icc;
+        if (blob && !blob->empty()) {
+            pvar->vt = VT_BLOB; pvar->blob.cbSize = (ULONG)blob->size();
+            pvar->blob.pBlobData = (BYTE*)CoTaskMemAlloc(blob->size());
+            if (!pvar->blob.pBlobData) return E_OUTOFMEMORY;
+            memcpy(pvar->blob.pBlobData, blob->data(), blob->size()); return S_OK;
+        }
+        return WINCODEC_ERR_PROPERTYNOTFOUND;
+    }
+    IFACEMETHODIMP GetEnumerator(IEnumString** pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    IFACEMETHODIMP SetMetadataByName(LPCWSTR wzName, const PROPVARIANT* pvar) override {
+        if (!wzName || !pvar) return E_INVALIDARG;
+        std::string k = KeyName(wzName);
+        // Normalise common WIC query paths to friendly tag names.
+        if (k.find("271") != std::string::npos) k = "Make";
+        else if (k.find("272") != std::string::npos) k = "Model";
+        else if (k.find("315") != std::string::npos) k = "Artist";
+        else if (k.find("33432") != std::string::npos) k = "Copyright";
+        else if (k.find("270") != std::string::npos) k = "ImageDescription";
+        else if (k.find("305") != std::string::npos) k = "Software";
+        else if (k.find("36867") != std::string::npos || k.find("306") != std::string::npos) k = "DateTime";
+        if (pvar->vt == VT_BLOB && pvar->blob.pBlobData) {
+            std::vector<uint8_t> data(pvar->blob.pBlobData, pvar->blob.pBlobData + pvar->blob.cbSize);
+            std::string lk = k; for (auto& c : lk) c = (char)tolower((unsigned char)c);
+            if (lk.find("exif") != std::string::npos) m_blobs->exif = std::move(data);
+            else if (lk.find("xmp") != std::string::npos) m_blobs->xmp = std::move(data);
+            else if (lk.find("icc") != std::string::npos) m_blobs->icc = std::move(data);
+            else return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            return S_OK;
+        }
+        std::wstring v;
+        if (pvar->vt == VT_LPWSTR && pvar->pwszVal) v = pvar->pwszVal;
+        else if (pvar->vt == VT_BSTR && pvar->bstrVal) v = pvar->bstrVal;
+        else if (pvar->vt == VT_UI2) v = std::to_wstring(pvar->uiVal);
+        else if (pvar->vt == VT_UI4) v = std::to_wstring(pvar->ulVal);
+        else if (pvar->vt == VT_I4) v = std::to_wstring(pvar->lVal);
+        else return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        m_blobs->tags[k] = WideToUtf8(v);
+        return S_OK;
+    }
+    IFACEMETHODIMP RemoveMetadataByName(LPCWSTR wzName) override {
+        if (!wzName) return E_INVALIDARG;
+        m_blobs->tags.erase(KeyName(wzName)); return S_OK;
+    }
+};
+} // namespace
+
 IFACEMETHODIMP CStarWicFrameEncode::GetMetadataQueryWriter(
     IWICMetadataQueryWriter** ppIMetadataQueryWriter) {
-    if (ppIMetadataQueryWriter) *ppIMetadataQueryWriter = nullptr;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!ppIMetadataQueryWriter) return E_INVALIDARG;
+    *ppIMetadataQueryWriter = new (std::nothrow) CStarWicMetadataWriter(&m_metadata, this, GUID_ContainerFormatStarFFmpeg);
+    return *ppIMetadataQueryWriter ? S_OK : E_OUTOFMEMORY;
 }
 
 bool CStarWicFrameEncode::CopyBgra(std::vector<uint8_t>* pBgra) const {
@@ -432,7 +525,7 @@ const FormatDesc kFormats[] = {
      nullptr, {"bmp", nullptr}, {nullptr}, AV_CODEC_ID_BMP, true, true},
     {{"gif",  GUID_ContainerFormatGif,  "gif",  "gif",    "gif",      true},
      "image2pipe", {"gif", nullptr}, {"gif", nullptr}, AV_CODEC_ID_GIF, true, true},
-    {{"tiff", GUID_ContainerFormatTiff, "tif",  "image2pipe", "tiff",     false},
+    {{"tiff", GUID_ContainerFormatTiff, "tif",  "image2pipe", "tiff",     true},
      nullptr, {"tiff", nullptr}, {nullptr}, AV_CODEC_ID_TIFF, true, true},
     {{"webp", GUID_ContainerFormatStarWebP, "webp", "webp", "libwebp", true},
      "image2pipe", {"libwebp", "webp", nullptr}, {"libwebp_anim", "libwebp", nullptr},
@@ -930,8 +1023,9 @@ IFACEMETHODIMP CStarWicEncoder::CreateNewFrame(IWICBitmapFrameEncode** ppIFrameE
 
 IFACEMETHODIMP CStarWicEncoder::GetMetadataQueryWriter(
     IWICMetadataQueryWriter** ppIMetadataQueryWriter) {
-    if (ppIMetadataQueryWriter) *ppIMetadataQueryWriter = nullptr;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!ppIMetadataQueryWriter) return E_INVALIDARG;
+    *ppIMetadataQueryWriter = new (std::nothrow) CStarWicMetadataWriter(&m_metadata, this, m_containerFormat);
+    return *ppIMetadataQueryWriter ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
@@ -1054,6 +1148,11 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
     stream->avg_frame_rate = codecCtx->framerate;
     stream->r_frame_rate = codecCtx->framerate;
 
+    {   // v2.8.0 metadata tags -> FFmpeg container metadata (AVIF/HEIC/JXL/...)
+        StarMetadataBlobs merged = m_metadata;
+        if (!m_frames.empty()) for (auto& kv : m_frames[0]->MetadataBlobs().tags) merged.tags[kv.first] = kv.second;
+        for (auto& kv : merged.tags) av_dict_set(&fmtCtx->metadata, kv.first.c_str(), kv.second.c_str(), 0);
+    }
     ret = avformat_write_header(fmtCtx, nullptr);
     if (ret < 0) { LogAvError("avformat_write_header", ret); cleanup(); return E_FAIL; }
 
@@ -1145,8 +1244,66 @@ IFACEMETHODIMP CStarWicEncoder::Commit() {
     }
 
     std::vector<uint8_t> encoded;
-    HRESULT hr = EncodeToMemory(&encoded);
-    if (FAILED(hr)) return hr;
+    HRESULT hr = S_OK;
+    const StarWicFormatInfo* fmtInfo = StarWicFormatForContainer(m_containerFormat);
+    if (fmtInfo && std::string(fmtInfo->name) == "tiff" && m_frames.size() > 1) {
+        // v2.8.0 multipage TIFF: native uncompressed multi-IFD writer
+        // (FFmpeg image2pipe would concatenate single-page TIFFs).
+        auto put16 = [&](std::vector<uint8_t>& o, uint16_t v){ o.push_back(v & 0xFF); o.push_back(v >> 8); };
+        auto put32 = [&](std::vector<uint8_t>& o, uint32_t v){ for (int i=0;i<4;i++) o.push_back((v >> (8*i)) & 0xFF); };
+        auto set32 = [&](std::vector<uint8_t>& o, size_t pos, uint32_t v){ for (int i=0;i<4;i++) o[pos+i] = (v >> (8*i)) & 0xFF; };
+        encoded = {'I','I',42,0, 8,0,0,0};
+        size_t prevIfdNextPos = 4;
+        for (auto& frame : m_frames) {
+            std::vector<uint8_t> bgra;
+            if (!frame->CopyBgra(&bgra)) return E_FAIL;
+            UINT W = frame->Width(), H = frame->Height();
+            while (encoded.size() % 2) encoded.push_back(0);
+            size_t ifdPos = encoded.size();
+            set32(encoded, prevIfdNextPos, (uint32_t)ifdPos);
+            const int kTags = 10;
+            size_t stripPos = ifdPos + 2 + kTags * 12 + 4 + 8; // + BitsPerSample array
+            put16(encoded, kTags);
+            auto tag = [&](uint16_t id, uint16_t type, uint32_t count, uint32_t val){
+                put16(encoded, id); put16(encoded, type); put32(encoded, count); put32(encoded, val);
+            };
+            tag(256, 4, 1, W);                 // ImageWidth
+            tag(257, 4, 1, H);                 // ImageLength
+            tag(258, 3, 4, (uint32_t)(ifdPos + 2 + kTags * 12 + 4)); // BitsPerSample -> array
+            tag(259, 3, 1, 1);                 // Compression none
+            tag(262, 3, 1, 2);                 // Photometric RGB
+            tag(273, 4, 1, (uint32_t)stripPos);// StripOffsets
+            tag(277, 3, 1, 4);                 // SamplesPerPixel
+            tag(278, 4, 1, H);                 // RowsPerStrip
+            tag(279, 4, 1, W * H * 4);         // StripByteCounts
+            tag(338, 3, 1, 2);                 // ExtraSamples unassociated alpha
+            prevIfdNextPos = encoded.size();
+            put32(encoded, 0);                 // next IFD (patched)
+            for (int i = 0; i < 4; i++) put16(encoded, 8);
+            for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+                encoded.push_back(bgra[i+2]); encoded.push_back(bgra[i+1]);
+                encoded.push_back(bgra[i+0]); encoded.push_back(bgra[i+3]);
+            }
+        }
+    } else {
+        hr = EncodeToMemory(&encoded);
+        if (FAILED(hr)) return hr;
+    }
+    {   // v2.8.0 embed EXIF/XMP/ICC (best effort; image still commits)
+        StarMetadataBlobs merged = m_metadata;
+        if (!m_frames.empty()) {
+            auto& fb = m_frames[0]->MetadataBlobs();
+            for (auto& kv : fb.tags) merged.tags[kv.first] = kv.second;
+            if (merged.exif.empty()) merged.exif = fb.exif;
+            if (merged.xmp.empty()) merged.xmp = fb.xmp;
+            if (merged.icc.empty()) merged.icc = fb.icc;
+        }
+        if (fmtInfo && (!merged.tags.empty() || !merged.exif.empty() || !merged.xmp.empty() || !merged.icc.empty())) {
+            std::string err;
+            if (!StarEmbedMetadata(fmtInfo->name, encoded, merged, err))
+                LogDebug(L"WicEncoder: metadata embed skipped for %hs: %hs", fmtInfo->name, err.c_str());
+        }
+    }
 
     size_t offset = 0;
     while (offset < encoded.size()) {

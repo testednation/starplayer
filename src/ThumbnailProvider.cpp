@@ -1,4 +1,7 @@
 #include "ThumbnailProvider.h"
+#include "WicSvgPdf.h"
+#include <fstream>
+#include <filesystem>
 extern "C" {
 #include <libavutil/pixdesc.h>
 }
@@ -86,6 +89,41 @@ IFACEMETHODIMP CStarPlayerThumbnailProvider::GetThumbnail(UINT cx, HBITMAP *phbm
     *phbmp = NULL;
     *pdwAlpha = WTSAT_UNKNOWN;
 
+    {   // v2.8.0 SVG/PDF/EPS thumbnails via native rasterizer
+        std::ifstream in(std::filesystem::path(m_filePath), std::ios::binary);
+        if (in) {
+            std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (data.size() <= 64 * 1024 * 1024 &&
+                (StarIsSvg(data.data(), data.size()) || StarIsSvgz(data.data(), data.size()) ||
+                 StarIsPdf(data.data(), data.size()) ||
+                 (data.size() >= 4 && memcmp(data.data(), "%!PS", 4) == 0))) {
+                StarRasterImage img;
+                bool ok = StarIsPdf(data.data(), data.size())
+                    ? StarRenderPdfPage(data.data(), data.size(), 0, (int)cx, 0, img)
+                    : (data.size() >= 4 && memcmp(data.data(), "%!PS", 4) == 0 && !StarIsSvg(data.data(), data.size()))
+                    ? StarRenderEps(data.data(), data.size(), (int)cx, 0, img)
+                    : StarRenderSvg(data.data(), data.size(), (int)cx, 0, img);
+                if (ok && img.width > 0 && img.height > 0) {
+                    BITMAPINFO bmi = {};
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = img.width;
+                    bmi.bmiHeader.biHeight = -img.height;
+                    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    void* pBits = nullptr; HDC hdc = GetDC(nullptr);
+                    HBITMAP hBmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+                    ReleaseDC(nullptr, hdc);
+                    if (hBmp && pBits) {
+                        memcpy(pBits, img.bgra.data(), img.bgra.size());
+                        *phbmp = hBmp; *pdwAlpha = WTSAT_ARGB;
+                        return S_OK;
+                    }
+                    if (hBmp) DeleteObject(hBmp);
+                }
+                return E_FAIL;
+            }
+        }
+    }
     std::string utf8Path = WideToUtf8(m_filePath);
     AVFormatContext* fmtCtx = nullptr;
     if (avformat_open_input(&fmtCtx, utf8Path.c_str(), nullptr, nullptr) < 0) {

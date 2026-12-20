@@ -1,5 +1,6 @@
 #include "SystemCodecs.h"
 #include "MftDecoder.h"
+#include "MftPerCodec.h"
 #include "Version.h"
 #include <wincodec.h>
 #include <mfapi.h>
@@ -241,7 +242,8 @@ static const wchar_t* g_wicExtensions[] = {
     L".gif", L".tif", L".tiff", L".ico", L".cur", L".ktx2", L".mng", L".jng", L".xcf",
     L".ora", L".dcm", L".dicom", L".xbm", L".wbmp", L".jxr", L".hdp", L".wdp",
     L".crw", L".mrw", L".erf", L".kdc", L".dcr", L".mos", L".iiq", L".3fr", L".fff",
-    L".rwl", L".nrw", L".bay", L".jpx", L".jpm", L".mj2", L".pbm", L".pgm"
+    L".rwl", L".nrw", L".bay", L".jpx", L".jpm", L".mj2", L".pbm", L".pgm",
+    L".svg", L".svgz", L".pdf", L".eps", L".ps" // v2.8.0 rasterizer
 };
 
 bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
@@ -266,9 +268,9 @@ bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     SetRegStr(hBase, clsidKey, L"SpecVersion", L"1.0.0.0");
     SetRegStr(hBase, clsidKey, L"ContainerFormat", SZ_CONTAINER_STAR_FFMPEG);
     SetRegStr(hBase, clsidKey, L"FileExtensions",
-              L".webp,.avif,.heic,.heif,.hif,.jxl,.apng,.exr,.dpx,.cin,.qoi,.psd,.psb,.dds,.ktx,.ktx2,.hdr,.pic,.ppm,.pgm,.pbm,.pam,.pfm,.jp2,.j2k,.j2c,.jpc,.jpx,.tga,.pcx,.sgi,.rgb,.ras,.sun,.fits,.fit,.iff,.lbm,.xpm,.xbm,.dng,.cr2,.cr3,.crw,.nef,.nrw,.arw,.orf,.rw2,.raf,.pef,.srw,.x3f,.mrw,.erf,.kdc,.dcr,.mos,.iiq,.3fr,.fff,.rwl,.bay,.png,.jpg,.jpeg,.jpe,.jfif,.mpo,.jls,.bmp,.dib,.gif,.tif,.tiff,.ico,.cur,.mng,.jng,.xcf,.ora,.dcm,.dicom,.wbmp,.jxr,.hdp,.wdp");
+              L".webp,.avif,.heic,.heif,.hif,.jxl,.apng,.exr,.dpx,.cin,.qoi,.psd,.psb,.dds,.ktx,.ktx2,.hdr,.pic,.ppm,.pgm,.pbm,.pam,.pfm,.jp2,.j2k,.j2c,.jpc,.jpx,.tga,.pcx,.sgi,.rgb,.ras,.sun,.fits,.fit,.iff,.lbm,.xpm,.xbm,.dng,.cr2,.cr3,.crw,.nef,.nrw,.arw,.orf,.rw2,.raf,.pef,.srw,.x3f,.mrw,.erf,.kdc,.dcr,.mos,.iiq,.3fr,.fff,.rwl,.bay,.png,.jpg,.jpeg,.jpe,.jfif,.mpo,.jls,.bmp,.dib,.gif,.tif,.tiff,.ico,.cur,.mng,.jng,.xcf,.ora,.dcm,.dicom,.wbmp,.jxr,.hdp,.wdp,.svg,.svgz,.pdf,.eps,.ps");
     SetRegStr(hBase, clsidKey, L"MimeTypes",
-              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/apng,image/x-exr,image/x-dpx,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/ktx,image/ktx2,image/vnd.radiance,image/jp2,image/x-portable-pixmap,image/x-tga,image/x-pcx,image/x-sgi,image/fits,image/x-canon-cr3,image/x-adobe-dng,image/x-olympus-orf,image/x-panasonic-rw2,image/x-fuji-raf,image/png,image/jpeg,image/bmp,image/gif,image/tiff,image/x-icon,image/x-xcf,image/dicom,image/jls,image/vnd.ms-photo");
+              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/apng,image/x-exr,image/x-dpx,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/ktx,image/ktx2,image/vnd.radiance,image/jp2,image/x-portable-pixmap,image/x-tga,image/x-pcx,image/x-sgi,image/fits,image/x-canon-cr3,image/x-adobe-dng,image/x-olympus-orf,image/x-panasonic-rw2,image/x-fuji-raf,image/png,image/jpeg,image/bmp,image/gif,image/tiff,image/x-icon,image/x-xcf,image/dicom,image/jls,image/vnd.ms-photo,image/svg+xml,application/pdf,application/postscript");
     SetRegDword(hBase, clsidKey, L"SupportsAnimation", 1);
     SetRegDword(hBase, clsidKey, L"SupportMultiframe", 1);
     SetRegDword(hBase, clsidKey, L"SupportChromaKey", 0);
@@ -296,6 +298,52 @@ bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     SetRegStr(hBase, catKey, L"CLSID", SZ_CLSID_WIC_DECODER);
     SetRegStr(hBase, catKey, L"FriendlyName", L"StarPlayer FFmpeg WIC Image Decoder");
 
+    // v2.8.0 SVG/PDF/EPS alias decoder CLSIDs (own container/patterns/extensions)
+    {
+        struct Alias { const wchar_t* clsid; const wchar_t* container; const wchar_t* name;
+                       const wchar_t* exts; const wchar_t* mime;
+                       const char* pat; int patLen; };
+        const Alias aliases[] = {
+            { SZ_CLSID_WIC_DECODER_SVG, SZ_CONTAINER_STAR_SVG, L"StarPlayer SVG WIC Decoder",
+              L".svg,.svgz", L"image/svg+xml", "<svg", 4 },
+            { SZ_CLSID_WIC_DECODER_PDF, SZ_CONTAINER_STAR_PDF, L"StarPlayer PDF WIC Decoder",
+              L".pdf", L"application/pdf", "%PDF-", 5 },
+            { SZ_CLSID_WIC_DECODER_EPS, SZ_CONTAINER_STAR_EPS, L"StarPlayer EPS WIC Decoder",
+              L".eps,.ps", L"application/postscript", "%!PS", 4 },
+        };
+        for (const auto& a : aliases) {
+            std::wstring k = prefix + L"CLSID\\" + a.clsid;
+            SetRegStr(hBase, k, nullptr, a.name);
+            SetRegStr(hBase, k, L"Author", L"StarPlayer Project");
+            SetRegStr(hBase, k, L"FriendlyName", a.name);
+            SetRegStr(hBase, k, L"Version", STARPLAYER_VERSION_WSTR);
+            SetRegStr(hBase, k, L"SpecVersion", L"1.0.0.0");
+            SetRegStr(hBase, k, L"ContainerFormat", a.container);
+            SetRegStr(hBase, k, L"FileExtensions", a.exts);
+            SetRegStr(hBase, k, L"MimeTypes", a.mime);
+            SetRegDword(hBase, k, L"SupportMultiframe", 1);
+            SetRegDword(hBase, k, L"ArbitrationPriority", 1);
+            SetRegStr(hBase, k + L"\\InProcServer32", nullptr, dllPath);
+            SetRegStr(hBase, k + L"\\InProcServer32", L"ThreadingModel", L"Both");
+            SetRegStr(hBase, k + L"\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}", nullptr, L"");
+            std::wstring patKey = k + L"\\Patterns\\0";
+            SetRegDword(hBase, patKey, L"Position", 0);
+            SetRegDword(hBase, patKey, L"Length", (DWORD)a.patLen);
+            SetRegBin(hBase, patKey, L"Pattern", (const uint8_t*)a.pat, (DWORD)a.patLen);
+            uint8_t mask[8]; memset(mask, 0xFF, sizeof(mask));
+            SetRegBin(hBase, patKey, L"Mask", mask, (DWORD)a.patLen);
+            std::wstring cat = prefix + L"CLSID\\" + SZ_CATID_WIC_DECODERS + L"\\Instance\\" + a.clsid;
+            SetRegStr(hBase, cat, L"CLSID", a.clsid);
+            SetRegStr(hBase, cat, L"FriendlyName", a.name);
+        }
+        // Explorer thumbnails for svg/pdf/eps via Star thumbnail provider
+        for (const wchar_t* ext : { L".svg", L".svgz", L".pdf", L".eps", L".ps" }) {
+            std::wstring extKey = prefix + ext;
+            SetRegStr(hBase, extKey + L"\\ShellEx\\" + SZ_IID_ITHUMBNAIL_PROVIDER,
+                      nullptr, L"{E72C3B14-98C1-4D6F-B9D0-2C5E7A8B9F02}");
+        }
+    }
+
     // Enable Windows Explorer WIC thumbnail extraction + PerceivedType=image for next-gen image formats
     for (const wchar_t* ext : g_wicExtensions) {
         std::wstring extKey = prefix + ext;
@@ -313,6 +361,10 @@ bool UnregisterWicCodecs() {
     for (HKEY r : roots) {
         RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CATID_WIC_DECODERS + L"\\Instance\\" + SZ_CLSID_WIC_DECODER).c_str());
         RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_WIC_DECODER).c_str());
+        for (const wchar_t* a : { SZ_CLSID_WIC_DECODER_SVG, SZ_CLSID_WIC_DECODER_PDF, SZ_CLSID_WIC_DECODER_EPS }) {
+            RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CATID_WIC_DECODERS + L"\\Instance\\" + a).c_str());
+            RegDeleteTreeW(r, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + a).c_str());
+        }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
@@ -371,6 +423,12 @@ bool RegisterMftCodecs(const std::wstring& dllPath, std::wstring& errOut) {
         (UINT32)audOut.size(), audOut.data(),
         nullptr);
 
+    // v2.8.0 per-codec-family MFTs (individually enable/disable; generic kept as fallback)
+    {
+        std::wstring report;
+        HRESULT hrP = StarRegisterPerCodecMfts(dllPath.c_str(), StarLoadDisabledMftKeys(), report);
+        LogDebug(L"Per-codec MFT registration hr=0x%08X\n%ls", (unsigned)hrP, report.c_str());
+    }
     if (FAILED(hrV) || FAILED(hrA)) {
         wchar_t buf[128];
         swprintf_s(buf, L"MFTRegister failed (Video=0x%08X, Audio=0x%08X).", (unsigned)hrV, (unsigned)hrA);
@@ -385,6 +443,7 @@ bool UnregisterMftCodecs() {
 #ifndef STARPLAYER_XP
     MFTUnregister(CLSID_StarPlayerMftVideoDecoder);
     MFTUnregister(CLSID_StarPlayerMftAudioDecoder);
+    StarUnregisterPerCodecMfts();
 #endif
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_VIDEO_DECODER).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + SZ_CLSID_MFT_AUDIO_DECODER).c_str());

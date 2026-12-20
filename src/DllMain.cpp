@@ -28,7 +28,8 @@ static const wchar_t* SUPPORTED_EXTS[] = {
     L".jp2", L".j2k", L".j2c", L".jpc", L".tga", L".pcx", L".sgi", L".rgb",
     L".ras", L".sun", L".fits", L".fit", L".iff", L".lbm", L".xpm",
     L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf", L".rw2", L".raf",
-    L".pef", L".srw", L".x3f"
+    L".pef", L".srw", L".x3f",
+    L".svg", L".svgz", L".pdf", L".eps", L".ps" // v2.8.0
 };
 
 static const wchar_t* KNOWN_PROGIDS[] = {
@@ -79,7 +80,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv) {
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftAudioEncoder) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoProcessor) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerWicEncoder) ||
-        (rclsid.Data1 == 0x9b4e2a11 && rclsid.Data4[7] >= 0x20 && rclsid.Data4[7] <= 0x2c) ||
+        (rclsid.Data1 == 0x9b4e2a11 && rclsid.Data4[7] >= 0x20) ||
         IsEqualCLSID(rclsid, CLSID_WMPRichPreviewHandler)) {
         CClassFactory *pFactory = new (std::nothrow) CClassFactory(rclsid);
         if (!pFactory) return E_OUTOFMEMORY;

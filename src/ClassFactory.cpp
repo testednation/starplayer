@@ -8,6 +8,7 @@
 #include "MfMediaSource.h"
 #include "MftEncoder.h"
 #include "WicEncoder.h"
+#include "MftPerCodec.h"
 
 CClassFactory::CClassFactory(REFCLSID rclsid) : m_cRef(1), m_clsid(rclsid) {
     DllAddRef();
@@ -67,8 +68,12 @@ IFACEMETHODIMP CClassFactory::CreateInstance(IUnknown *pUnkOuter, REFIID riid, v
         pMenu->Release();
         return hr;
     }
-    else if (m_clsid == CLSID_StarPlayerWicDecoder) {
+    else if (m_clsid == CLSID_StarPlayerWicDecoder || m_clsid == CLSID_StarPlayerWicDecoderSvg ||
+             m_clsid == CLSID_StarPlayerWicDecoderPdf || m_clsid == CLSID_StarPlayerWicDecoderEps) {
         CStarWicDecoder *pWic = new (std::nothrow) CStarWicDecoder();
+        if (pWic && m_clsid == CLSID_StarPlayerWicDecoderSvg) pWic->SetContainerFormatPreset(GUID_ContainerFormatStarSvg);
+        if (pWic && m_clsid == CLSID_StarPlayerWicDecoderPdf) pWic->SetContainerFormatPreset(GUID_ContainerFormatStarPdf);
+        if (pWic && m_clsid == CLSID_StarPlayerWicDecoderEps) pWic->SetContainerFormatPreset(GUID_ContainerFormatStarEps);
         if (!pWic) return E_OUTOFMEMORY;
         HRESULT hr = pWic->QueryInterface(riid, ppv);
         pWic->Release();
@@ -149,6 +154,14 @@ IFACEMETHODIMP CClassFactory::CreateInstance(IUnknown *pUnkOuter, REFIID riid, v
         return hr;
     }
 
+    else if (const StarMftFamily* fam = StarMftFamilyByClsid(m_clsid)) {
+        StarMftSetPendingFamily(fam->key);
+        IMFTransform* o = fam->video ? (IMFTransform*)new (std::nothrow) CStarMftVideoDecoder()
+                                     : (IMFTransform*)new (std::nothrow) CStarMftAudioDecoder();
+        StarMftSetPendingFamily(nullptr);
+        if (!o) return E_OUTOFMEMORY;
+        HRESULT hr = o->QueryInterface(riid, ppv); o->Release(); return hr;
+    }
     return E_NOINTERFACE;
 }
 

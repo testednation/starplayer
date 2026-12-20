@@ -29,6 +29,7 @@ private:
     UINT32 m_fpsNum;
     UINT32 m_fpsDen;
     bool m_outputRGB32;
+    std::wstring m_familyKey; // v2.8.0 per-codec family (empty=generic)
 
     struct DecodedVideo {
         AVFrame* frame;
@@ -92,6 +93,7 @@ private:
     int m_sampleRate;
     int m_channels;
     bool m_outputFloat;
+    std::wstring m_familyKey;
 
     struct DecodedAudio {
         std::vector<uint8_t> pcm;

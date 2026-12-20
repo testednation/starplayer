@@ -54,11 +54,14 @@ private:
     std::vector<std::pair<std::wstring,std::wstring>> m_metadata;
     std::vector<uint8_t> m_exif, m_xmp, m_icc;
 
+    GUID m_containerFormat = GUID_ContainerFormatStarFFmpeg;
     bool DecodeMemoryBuffer(const std::vector<uint8_t>& data);
+    bool DecodeSvgPdfEps(const std::vector<uint8_t>& data);
     static bool MatchesSupportedMagic(const uint8_t* hdr, size_t len);
 
 public:
     CStarWicDecoder();
+    void SetContainerFormatPreset(const GUID& g) { m_containerFormat = g; }
     ~CStarWicDecoder();
 
     // IUnknown
