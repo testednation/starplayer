@@ -509,14 +509,14 @@ C:\StarPlayer\
 StarPlayer is released under the **MIT License**. FFmpeg libraries are subject to LGPL v2.1+ / GPL v2+.
 
 <!-- latest-release:start -->
-## Latest release: StarPlayer v2.6.1 (Build 20261213) — 'starplayer' & Reversible 'wmplayer' (WMP Replacement) Aliases
+## Latest release: StarPlayer v2.8.0 — SVG/PDF in WIC, EXIF/XMP/ICC metadata, per-codec MFTs, app-local MF shim
 
-Released 2026-12-14. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v2.6.1)
+Released 2026-12-20. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v2.8.0)
 
 Downloads:
-- [StarPlayer v2.6.1 Standalone Portable ZIP (x64 + x86 + WinXP)](https://gitlab.com/-/project/89931065/uploads/8be85d1bff0c859d952110a45d7c81d1/StarPlayer_v2.6.1_Standalone_Portable.zip)
-- [StarPlayer v2.6.1 Windows XP SP3 Installer (WinXP_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/bb7d4a10452ee5fbc21bb351f0c738a5/StarPlayer_v2.6.1_WinXP_Setup.exe)
-- [StarPlayer v2.6.1 Windows 32-bit x86 Installer (x86_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/a3693d6585d140b03e4f098aa9b4e3d7/StarPlayer_v2.6.1_x86_Setup.exe)
-- [StarPlayer v2.6.1 Windows x64 Installer (Setup.exe)](https://gitlab.com/-/project/89931065/uploads/0d2ecf03c08a9d57549a91630c2e40c9/StarPlayer_v2.6.1_Setup.exe)
+- [SHA256SUMS.txt](https://gitlab.com/-/project/89931065/uploads/d6810c6edb09d185d396d1946748769a/SHA256SUMS.txt)
+- [StarPlayer_v2.8.0_Portable.zip](https://gitlab.com/-/project/89931065/uploads/3b3bed5c7b1af56263d4c9ff22db2daf/StarPlayer_v2.8.0_Portable.zip)
+- [StarPlayer_v2.8.0_x86_Setup.exe](https://gitlab.com/-/project/89931065/uploads/bbdc7f388449f6f43e5648179f4ab89d/StarPlayer_v2.8.0_x86_Setup.exe)
+- [StarPlayer_v2.8.0_Setup.exe](https://gitlab.com/-/project/89931065/uploads/20002e10d5959a5642b65bb02ab7f543/StarPlayer_v2.8.0_Setup.exe)
 
 <!-- latest-release:end -->
