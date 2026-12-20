@@ -4,6 +4,9 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <atomic>
 
 enum EQPreset {
     EQ_FLAT = 0,

@@ -73,6 +73,13 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv) {
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoDecoder) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerMftAudioDecoder) ||
         IsEqualCLSID(rclsid, CLSID_StarPlayerNamespace) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerByteStreamHandler) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerSchemeHandler) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoEncoder) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerMftAudioEncoder) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerMftVideoProcessor) ||
+        IsEqualCLSID(rclsid, CLSID_StarPlayerWicEncoder) ||
+        (rclsid.Data1 == 0x9b4e2a11 && rclsid.Data4[7] >= 0x20 && rclsid.Data4[7] <= 0x2c) ||
         IsEqualCLSID(rclsid, CLSID_WMPRichPreviewHandler)) {
         CClassFactory *pFactory = new (std::nothrow) CClassFactory(rclsid);
         if (!pFactory) return E_OUTOFMEMORY;
@@ -226,6 +233,9 @@ STDAPI DllUnregisterServer() {
     SystemCodecs::UnregisterWicCodecs();
     SystemCodecs::UnregisterMftCodecs();
     SystemCodecs::UnregisterShellNamespace();
+    SystemCodecs::UnregisterMfHandlers();
+    SystemCodecs::UnregisterMftEncoders();
+    SystemCodecs::UnregisterWicEncoder();
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return S_OK;
@@ -256,11 +266,13 @@ STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine) {
     std::wstring err;
     if (bInstall) {
         if (wantWic && !SystemCodecs::RegisterWicCodecs(dllPath, err)) return E_FAIL;
+        if (wantWic) SystemCodecs::RegisterWicEncoder(dllPath, err);
         if (wantMft && !SystemCodecs::RegisterMftCodecs(dllPath, err)) return E_FAIL;
+        if (wantMft) { SystemCodecs::RegisterMfHandlers(dllPath, err); SystemCodecs::RegisterMftEncoders(dllPath, err); }
         if (wantNs  && !SystemCodecs::RegisterShellNamespace(dllPath, exePath, err)) return E_FAIL;
     } else {
-        if (wantWic) SystemCodecs::UnregisterWicCodecs();
-        if (wantMft) SystemCodecs::UnregisterMftCodecs();
+        if (wantWic) { SystemCodecs::UnregisterWicCodecs(); SystemCodecs::UnregisterWicEncoder(); }
+        if (wantMft) { SystemCodecs::UnregisterMftCodecs(); SystemCodecs::UnregisterMfHandlers(); SystemCodecs::UnregisterMftEncoders(); }
         if (wantNs)  SystemCodecs::UnregisterShellNamespace();
     }
     return S_OK;

@@ -8,6 +8,12 @@
 #endif
 
 #include <windows.h>
+#ifdef __MINGW32__
+// mingw header-order workaround: mfapi/strmif must precede audioclient/ksmedia
+// or TIMECODE_SAMPLE/DDPIXELFORMAT are redefined.
+#include <mfapi.h>
+#include <mfidl.h>
+#endif
 #include <windowsx.h>
 #include <shobjidl.h>
 #include <shellapi.h>

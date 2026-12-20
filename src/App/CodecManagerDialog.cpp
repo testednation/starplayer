@@ -20,6 +20,9 @@ enum {
     IDC_CM_BTN_UNINSTALL = 3011,
     IDC_CM_BTN_TEST_WIC  = 3012,
     IDC_CM_BTN_CLOSE     = 3013,
+    IDC_CM_BTN_STAR_ONLY = 3014,
+    IDC_CM_BTN_RESTORE_STOCK = 3015,
+    IDC_CM_BTN_TEST_MF   = 3016,
     IDC_CM_EDIT_STATUS   = 3020
 };
 
@@ -105,7 +108,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         RECT rcP;
         GetWindowRect(d->hParent ? d->hParent : GetDesktopWindow(), &rcP);
-        int dw = 690, dh = 720;
+        int dw = 690, dh = 772;
         int dx = rcP.left + ((rcP.right - rcP.left) - dw) / 2;
         int dy = rcP.top + ((rcP.bottom - rcP.top) - dh) / 2;
         SetWindowPos(hwnd, nullptr, dx, dy, dw, dh, SWP_NOZORDER);
@@ -125,12 +128,12 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         };
 
         d->hChkWic = makeChk(IDC_CM_CHK_WIC,
-            L"Windows Imaging Component (WIC) Universal Image && RAW Codecs (48 Formats)",
-            L"WebP, AVIF, HEIC, JXL, EXR, DPX, PSD/PSB, DDS, KTX, HDR, JP2/J2K, TGA, PCX, SGI, FITS && Camera RAW (DNG/CR3/NEF/ARW/ORF/RW2/RAF).");
+            L"Windows Imaging Component (WIC) Everything: Decoder + Encoder (80+ Formats)",
+            L"Decode + encode PNG/JPEG/BMP/GIF/TIFF/WebP/AVIF/HEIC/JXL/QOI/EXR/DPX/TGA + PSD/DDS/KTX2/XCF/DICOM && full Camera RAW. Metadata reader included.");
 
         d->hChkMft = makeChk(IDC_CM_CHK_MFT,
-            L"Windows Media Foundation Universal Video && Audio Decoders (MFT — 79 Codecs)",
-            L"H.264/HEVC/AV1/VVC/VP9/ProRes/DNxHD/CineForm/MPEG/VC-1 + Opus/FLAC/ALAC/AC-3/E-AC-3/TrueHD/DTS/AAC/MP3/WMA/APE/WavPack.");
+            L"Replace Media Foundation: Decoders + Encoders + Container/Scheme Handlers (MFT)",
+            L"MF apps open MKV/WebM/AVI/MOV/FLV/TS/OGG/RM/MXF/ASF + FLAC/APE/DSD... via Star byte-stream/scheme handlers; H264/HEVC/AV1/VP9 + AAC/Opus/FLAC encoders.");
 
         d->hChkShell = makeChk(IDC_CM_CHK_SHELL,
             L"Windows Explorer Thumbnails, Icons, Preview Pane && Context Menu (112+ Formats)",
@@ -176,6 +179,15 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         HWND bClose = CreateWindowExW(0, L"BUTTON", L"Close",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 548, btnY, 109, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_CLOSE, hInst, nullptr);
 
+        HWND bStarOnly = CreateWindowExW(0, L"BUTTON", L"Replace MF: Star Only (backup stock handlers)",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 22, btnY + 40, 300, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_STAR_ONLY, hInst, nullptr);
+        HWND bRestore = CreateWindowExW(0, L"BUTTON", L"Restore Stock Codecs",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 334, btnY + 40, 165, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_RESTORE_STOCK, hInst, nullptr);
+        HWND bTestMf = CreateWindowExW(0, L"BUTTON", L"Test MF Live",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 511, btnY + 40, 146, 32, hwnd, (HMENU)(INT_PTR)IDC_CM_BTN_TEST_MF, hInst, nullptr);
+        SendMessageW(bStarOnly, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
+        SendMessageW(bRestore, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
+        SendMessageW(bTestMf, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bApply, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bTest,  WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
         SendMessageW(bUnin,  WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
@@ -232,6 +244,37 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         if (id == IDC_CM_BTN_TEST_WIC) {
             std::wstring report;
             SystemCodecs::TestWicCodecLive(report);
+            RefreshStatusUI(d, report);
+            return 0;
+        }
+        if (id == IDC_CM_BTN_STAR_ONLY) {
+            if (MessageBoxW(hwnd, L"Star Only backs up then disables stock Media Foundation byte-stream/scheme handlers for formats StarPlayer claims, so MF apps use StarPlayer first. Stock decoder MFTs stay registered. System32 MF/WIC DLLs are never touched and DRM playback is not replaced. Continue?",
+                            L"Replace Media Foundation — Star Only", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                if (SystemCodecs::IsProcessElevated()) {
+                    std::wstring summary;
+                    SystemCodecs::ApplyReplaceMode(SystemCodecs::ReplaceMode::StarOnly, summary);
+                    RefreshStatusUI(d, summary);
+                } else {
+                    bool ok = RunElevatedCodecCommand(hwnd, L"--replace-mode=star-only");
+                    RefreshStatusUI(d, ok ? L"Star Only mode applied (stock handlers backed up)." : L"Elevation was cancelled or registration failed.");
+                }
+            }
+            return 0;
+        }
+        if (id == IDC_CM_BTN_RESTORE_STOCK) {
+            if (SystemCodecs::IsProcessElevated()) {
+                std::wstring summary;
+                SystemCodecs::RestoreStockCodecs(summary);
+                RefreshStatusUI(d, summary);
+            } else {
+                bool ok = RunElevatedCodecCommand(hwnd, L"--restore-stock-codecs");
+                RefreshStatusUI(d, ok ? L"Stock MF handlers restored from backup." : L"Elevation was cancelled or no backup found.");
+            }
+            return 0;
+        }
+        if (id == IDC_CM_BTN_TEST_MF) {
+            std::wstring report;
+            SystemCodecs::TestMfLive(report);
             RefreshStatusUI(d, report);
             return 0;
         }

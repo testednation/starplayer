@@ -35,6 +35,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             } else if (_wcsicmp(pArgs[i], L"--install-codecs") == 0) {
                 std::wstring summary;
                 bool ok = SystemCodecs::ApplySelection(CODEC_ALL_NATIVE, summary);
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", summary.c_str()); fflush(stdout); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
@@ -42,6 +43,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 DWORD flags = (DWORD)_wtoi(pArgs[i] + 15);
                 std::wstring summary;
                 bool ok = SystemCodecs::ApplySelection(flags, summary);
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", summary.c_str()); fflush(stdout); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
@@ -114,6 +116,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             } else if (_wcsicmp(pArgs[i], L"--uninstall-codecs") == 0) {
                 std::wstring summary;
                 SystemCodecs::UninstallAll(summary);
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", summary.c_str()); fflush(stdout); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;
@@ -121,9 +124,44 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 std::wstring report;
                 bool ok = SystemCodecs::TestWicCodecLive(report);
                 OutputDebugStringW((report + L"\n").c_str());
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", report.c_str()); fflush(stdout); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--test-mf") == 0) {
+                std::wstring report;
+                bool ok = SystemCodecs::TestMfLive(report);
+                OutputDebugStringW((report + L"\n").c_str());
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", report.c_str()); fflush(stdout); }
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsnicmp(pArgs[i], L"--replace-mode=", 15) == 0) {
+                const wchar_t* m = pArgs[i] + 15;
+                SystemCodecs::ReplaceMode mode = SystemCodecs::ReplaceMode::StarPreferred;
+                if (_wcsicmp(m, L"stock") == 0) mode = SystemCodecs::ReplaceMode::Stock;
+                else if (_wcsicmp(m, L"star-only") == 0 || _wcsicmp(m, L"staronly") == 0) mode = SystemCodecs::ReplaceMode::StarOnly;
+                std::wstring summary;
+                bool ok = SystemCodecs::ApplyReplaceMode(mode, summary);
+                OutputDebugStringW((summary + L"\n").c_str());
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", summary.c_str()); fflush(stdout); }
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--restore-stock-codecs") == 0) {
+                std::wstring summary;
+                bool ok = SystemCodecs::RestoreStockCodecs(summary);
+                OutputDebugStringW((summary + L"\n").c_str());
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); } printf("%ls\n", summary.c_str()); fflush(stdout); }
+                LocalFree(pArgs);
+                CoUninitialize();
+                return ok ? 0 : 1;
+            } else if (_wcsicmp(pArgs[i], L"--version") == 0 || _wcsicmp(pArgs[i], L"--help") == 0) {
+                { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                    printf("StarPlayer v2.7.0 (Build 20261219)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --register-alias --register-wmplayer\n"); }
+                LocalFree(pArgs);
+                CoUninitialize();
+                return 0;
             }
         }
         LocalFree(pArgs);

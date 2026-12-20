@@ -6,14 +6,23 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.6.1-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261213-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v2.7.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261219-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
-> **What's New in v2.6.1 (Build 20261213) — `starplayer` & Optional `wmplayer` (WMP Replacement) Aliases:**
+> **What's New in v2.7.0 (Build 20261219) — Replace Media Foundation + WIC Everything:**
+> - **Media Foundation replacement layer**: `IMFByteStreamHandler` + `IMFMediaSource`/`IMFMediaStream` (compressed samples, seeking, rate control) registered for 60+ containers stock MF can't open (MKV, WebM, AVI, MOV, FLV/F4V, TS/M2TS, OGG/OGV, RM/RMVB, VOB, MXF, GXF, ASF/WMV, MP4/M4V/M4A, FLAC, Opus, APE, WavPack, TTA, MPC, SHN, OFR, MKA, AC3/DTS/EAC3, AIFF, CAF, DSD DSF/DFF...), so Media Foundation apps (Movies & TV, new WMP, UWP MediaPlayer) can open them through StarPlayer's FFmpeg engine. `IMFSchemeHandler` for http/https/hls/dash/rtsp/rtmp/mms. x64 + x86 (Wow6432Node), reversible.
+> - **Encoder + processor MFTs**: H.264/HEVC/AV1/VP9 video and AAC/Opus/FLAC audio encoders (`MFT_CATEGORY_VIDEO_ENCODER`/`AUDIO_ENCODER`, registered only when the FFmpeg encoder exists at runtime) and a video-processor MFT (scale/color-convert/rotate via swscale).
+> - **Replace modes** in Codec Manager + CLI (`--replace-mode=stock|star-preferred|star-only`, `--restore-stock-codecs`, `--test-mf`): *Star Preferred* registers everything with stock fallback; *Star Only* additionally backs up then disables stock MF byte-stream/scheme handlers for claimed formats (backup in `%ProgramData%\StarPlayer\stock-codecs-backup.txt`, one-click restore). Stock decoder MFTs are reported, not unregistered (no safely reversible documented disable). System32 `mfplat.dll`/`mf.dll`/`windowscodecs.dll` are never touched; PlayReady/Widevine/HDCP DRM playback is **not** replaced.
+> - **More decoder subtypes** (registered only if FFmpeg has the decoder): AVS2/AVS3, EVC, LCEVC, ProRes RAW, WebP/JXL/QOI/AVIF stills, AC-4, MPEG-H, DSD, xHE-AAC.
+> - **WIC everything — decoder**: stock formats too (PNG/APNG, JPEG/JPEG-LS/MPO, BMP/DIB, GIF, TIFF, ICO/CUR) plus KTX2, MNG/JNG, XCF, DICOM, XBM, JPEG XR, and complete Camera RAW (CRW, MRW, ERF, KDC/DCR, MOS, IIQ, 3FR, FFF, RWL, NRW, BAY added to DNG/CR2/CR3/NEF/ARW/ORF/RW2/RAF/PEF/SRW/X3F) — 80+ extensions with magic patterns, multi-frame (GIF/APNG/WebP/TIFF/ICO), metadata query reader (container/stream tags + EXIF/XMP/ICC blobs) and embedded thumbnail access.
+> - **WIC everything — encoder** (new): `IWICBitmapEncoder` with per-container alias CLSIDs so `CreateEncoder(container)` resolves StarPlayer for PNG, JPEG, BMP, GIF, TIFF, WebP, AVIF, HEIC/HEIF, JPEG XL, QOI, TGA, OpenEXR and DPX (only formats whose FFmpeg encoder exists at runtime; ImageQuality/Lossless options honoured). Paint/Photos "Save as" gains these formats.
+> - **Honest gaps**: SVG/PDF/EPS rasterisation not implemented; TIFF multipage *encode* and JXL animation encode not implemented; no metadata embedding on WIC encode; MF/WIC behaviour inside Movies & TV/Photos/Paint on real Windows is unverified (Wine-tested only — see release notes).
+>
+> **Previously in v2.6.1 (Build 20261213) — `starplayer` & Optional `wmplayer` (WMP Replacement) Aliases:**
 > - **`starplayer` Global Command Alias (`--register-alias`)**: Available across Windows 11/10/7 & Windows XP SP3 via Windows App Paths + CLI shim (`%LOCALAPPDATA%\Microsoft\WindowsApps\starplayer.cmd` / `%SystemRoot%\starplayer.cmd`) so typing `starplayer [file]` works from Win+R, CMD, PowerShell, and Terminal.
 > - **Optional `wmplayer` Alias & Reversible Windows Media Player Replacement (`--register-wmplayer` / `--unregister-wmplayer`)**: Opt-in checkbox in both the **Inno Setup Installers** (x64, x86, WinXP) and **Codec Manager** — backs up original WMP App Paths, maps `wmplayer` (Win+R & CLI) and redirects `wmplayer.exe` via Image File Execution Options (IFEO) straight into StarPlayer with full legacy WMP switch parsing (`/play`, `/open`, `/prefetch:*`), cleanly restored on uncheck or uninstall.
 >

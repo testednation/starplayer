@@ -64,7 +64,17 @@ bool IsProcessElevated() {
         }
         CloseHandle(hToken);
     }
-    return elevated != FALSE;
+    if (elevated) return true;
+    // Wine / already-admin contexts report TokenIsElevated=0 but HKLM is
+    // writable; probe the actual key we need instead of trusting the token.
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows Media Foundation",
+                      0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+        RegCloseKey(hKey);
+        return true;
+    }
+    return false;
 }
 
 std::wstring GetAppDirectory() {
@@ -196,7 +206,27 @@ static const WicPatternSpec g_wicPatterns[] = {
              { 0xFF,0xFF,0xFF,0xFF } },
     // 32: Amiga IFF ILBM "FORM....ILBM"
     { 0, 12, { 'F','O','R','M', 0,0,0,0, 'I','L','B','M' },
-             { 0xFF,0xFF,0xFF,0xFF, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF } }
+             { 0xFF,0xFF,0xFF,0xFF, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF } },
+    // v2.7.0 stock + everything patterns
+    { 0, 8, { 0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }, // PNG/APNG
+    { 0, 3, { 0xFF,0xD8,0xFF }, { 0xFF,0xFF,0xFF } }, // JPEG/JPEG-LS/MPO
+    { 0, 2, { 'B','M' }, { 0xFF,0xFF } }, // BMP/DIB
+    { 0, 6, { 'G','I','F','8',0, 'a' }, { 0xFF,0xFF,0xFF,0xFF,0,0xFF } }, // GIF87a/89a
+    { 0, 4, { 'I','I',0x2A,0x00 }, { 0xFF,0xFF,0xFF,0xFF } }, // TIFF LE + TIFF-based RAW
+    { 0, 4, { 'M','M',0x00,0x2A }, { 0xFF,0xFF,0xFF,0xFF } }, // TIFF BE + RAW
+    { 0, 4, { 0x00,0x00,0x01,0x00 }, { 0xFF,0xFF,0xFF,0xFF } }, // ICO
+    { 0, 4, { 0x00,0x00,0x02,0x00 }, { 0xFF,0xFF,0xFF,0xFF } }, // CUR
+    { 0, 6, { 0xAB,'K','T','X',' ','2' }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }, // KTX2
+    { 0, 4, { 0x8A,'M','N','G' }, { 0xFF,0xFF,0xFF,0xFF } }, // MNG
+    { 0, 8, { 'g','i','m','p',' ','x','c','f' }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }, // XCF
+    { 128, 4, { 'D','I','C','M' }, { 0xFF,0xFF,0xFF,0xFF } }, // DICOM
+    { 0, 7, { '#','d','e','f','i','n','e' }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }, // XBM
+    { 0, 4, { 'I','I',0x1A,0x00 }, { 0xFF,0xFF,0xFF,0xFF } }, // Canon CRW
+    { 0, 4, { 0x00,'M','R','M' }, { 0xFF,0xFF,0xFF,0xFF } }, // Minolta MRW
+    { 0, 4, { 'I','I',0xBC,0x00 }, { 0xFF,0xFF,0xFF,0xFF } }, // JPEG XR/HDP
+    { 0, 4, { 'I','I','R','S' }, { 0xFF,0xFF,0xFF,0xFF } }, // Olympus ORF variant
+    { 4, 8, { 'f','t','y','p','h','e','v','c' }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }, // HEVC still
+    { 4, 8, { 'f','t','y','p','h','e','v','x' }, { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF } }
 };
 
 static const wchar_t* g_wicExtensions[] = {
@@ -205,7 +235,13 @@ static const wchar_t* g_wicExtensions[] = {
     L".hdr", L".pic", L".ppm", L".pgm", L".pbm", L".pam", L".pfm",
     L".jp2", L".j2k", L".j2c", L".jpc", L".tga", L".pcx", L".sgi", L".rgb",
     L".ras", L".sun", L".fits", L".fit", L".iff", L".lbm", L".xpm",
-    L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf", L".rw2", L".raf", L".pef", L".srw", L".x3f"
+    L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf", L".rw2", L".raf", L".pef", L".srw", L".x3f",
+    // v2.7.0 stock + everything
+    L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".mpo", L".jls", L".bmp", L".dib",
+    L".gif", L".tif", L".tiff", L".ico", L".cur", L".ktx2", L".mng", L".jng", L".xcf",
+    L".ora", L".dcm", L".dicom", L".xbm", L".wbmp", L".jxr", L".hdp", L".wdp",
+    L".crw", L".mrw", L".erf", L".kdc", L".dcr", L".mos", L".iiq", L".3fr", L".fff",
+    L".rwl", L".nrw", L".bay", L".jpx", L".jpm", L".mj2", L".pbm", L".pgm"
 };
 
 bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
@@ -230,9 +266,9 @@ bool RegisterWicCodecs(const std::wstring& dllPath, std::wstring& errOut) {
     SetRegStr(hBase, clsidKey, L"SpecVersion", L"1.0.0.0");
     SetRegStr(hBase, clsidKey, L"ContainerFormat", SZ_CONTAINER_STAR_FFMPEG);
     SetRegStr(hBase, clsidKey, L"FileExtensions",
-              L".webp,.avif,.heic,.heif,.hif,.jxl,.apng,.exr,.dpx,.cin,.qoi,.psd,.psb,.dds,.ktx,.hdr,.pic,.ppm,.pgm,.pbm,.pam,.pfm,.jp2,.j2k,.j2c,.jpc,.tga,.pcx,.sgi,.rgb,.ras,.sun,.fits,.fit,.iff,.lbm,.xpm,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.pef,.srw,.x3f");
+              L".webp,.avif,.heic,.heif,.hif,.jxl,.apng,.exr,.dpx,.cin,.qoi,.psd,.psb,.dds,.ktx,.ktx2,.hdr,.pic,.ppm,.pgm,.pbm,.pam,.pfm,.jp2,.j2k,.j2c,.jpc,.jpx,.tga,.pcx,.sgi,.rgb,.ras,.sun,.fits,.fit,.iff,.lbm,.xpm,.xbm,.dng,.cr2,.cr3,.crw,.nef,.nrw,.arw,.orf,.rw2,.raf,.pef,.srw,.x3f,.mrw,.erf,.kdc,.dcr,.mos,.iiq,.3fr,.fff,.rwl,.bay,.png,.jpg,.jpeg,.jpe,.jfif,.mpo,.jls,.bmp,.dib,.gif,.tif,.tiff,.ico,.cur,.mng,.jng,.xcf,.ora,.dcm,.dicom,.wbmp,.jxr,.hdp,.wdp");
     SetRegStr(hBase, clsidKey, L"MimeTypes",
-              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/apng,image/x-exr,image/x-dpx,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/ktx,image/vnd.radiance,image/jp2,image/x-portable-pixmap,image/x-tga,image/x-pcx,image/x-sgi,image/fits,image/x-canon-cr3,image/x-adobe-dng,image/x-olympus-orf,image/x-panasonic-rw2,image/x-fuji-raf");
+              L"image/webp,image/avif,image/heic,image/heif,image/jxl,image/apng,image/x-exr,image/x-dpx,image/qoi,image/vnd.adobe.photoshop,image/vnd.ms-dds,image/ktx,image/ktx2,image/vnd.radiance,image/jp2,image/x-portable-pixmap,image/x-tga,image/x-pcx,image/x-sgi,image/fits,image/x-canon-cr3,image/x-adobe-dng,image/x-olympus-orf,image/x-panasonic-rw2,image/x-fuji-raf,image/png,image/jpeg,image/bmp,image/gif,image/tiff,image/x-icon,image/x-xcf,image/dicom,image/jls,image/vnd.ms-photo");
     SetRegDword(hBase, clsidKey, L"SupportsAnimation", 1);
     SetRegDword(hBase, clsidKey, L"SupportMultiframe", 1);
     SetRegDword(hBase, clsidKey, L"SupportChromaKey", 0);
@@ -1036,80 +1072,95 @@ bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
 
     if (desiredFlags & CODEC_WIC) {
         std::wstring err;
-        if (RegisterWicCodecs(dllPath, err)) ss << L"• Windows Imaging Component (WIC): INSTALLED (WebP, AVIF, HEIC, JXL, EXR, QOI, PSD, DDS, HDR, PNM)\r\n";
-        else { ss << L"• WIC: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterWicCodecs(dllPath, err)) ss << L"- Windows Imaging Component (WIC): INSTALLED (WebP, AVIF, HEIC, JXL, EXR, QOI, PSD, DDS, HDR, PNM)\r\n";
+        else { ss << L"- WIC: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterWicCodecs();
-        ss << L"• Windows Imaging Component (WIC): Unregistered\r\n";
+        ss << L"- Windows Imaging Component (WIC): Unregistered\r\n";
     }
 
     if (desiredFlags & CODEC_MFT) {
         std::wstring err;
-        if (RegisterMftCodecs(dllPath, err)) ss << L"• Media Foundation Decoders (MFT): INSTALLED (HEVC, AV1, VP9, VP8, MPEG2/4, Opus, FLAC, Vorbis, AC3, ALAC)\r\n";
-        else { ss << L"• Media Foundation (MFT): FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterMftCodecs(dllPath, err)) ss << L"- Media Foundation Decoders (MFT): INSTALLED (HEVC, AV1, VP9, VP8, MPEG2/4, Opus, FLAC, Vorbis, AC3, ALAC)\r\n";
+        else { ss << L"- Media Foundation (MFT): FAILED (" << err << L")\r\n"; allOk = false; }
+        err.clear();
+        if (RegisterMfHandlers(dllPath, err)) ss << L"- Media Foundation Replacement (byte-stream + scheme handlers): INSTALLED\r\n";
+        else { ss << L"- MF handlers: FAILED (" << err << L")\r\n"; allOk = false; }
+        err.clear();
+        if (RegisterMftEncoders(dllPath, err)) ss << L"- Media Foundation Encoders + Video Processor (MFT): INSTALLED\r\n";
+        else { ss << L"- MF encoders: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterMftCodecs();
-        ss << L"• Media Foundation Decoders (MFT): Unregistered\r\n";
+        UnregisterMfHandlers();
+        UnregisterMftEncoders();
+        ss << L"- Media Foundation Decoders (MFT): Unregistered\r\n";
+    }
+    if (desiredFlags & (CODEC_WIC | CODEC_WIC_ENCODER)) {
+        std::wstring err;
+        if (RegisterWicEncoder(dllPath, err)) ss << L"- WIC Image Encoder: INSTALLED (PNG/JPEG/BMP/GIF/TIFF/WebP/AVIF/HEIC/JXL/QOI/TGA/EXR/DPX)\r\n";
+        else { ss << L"- WIC encoder: FAILED (" << err << L")\r\n"; allOk = false; }
+    } else {
+        UnregisterWicEncoder();
     }
 
     if (desiredFlags & CODEC_SHELL_THUMBS) {
         std::wstring err;
-        if (RegisterShellExtensions(dllPath, err)) ss << L"• Explorer Shell Thumbnails & Preview: INSTALLED\r\n";
-        else { ss << L"• Shell Extensions: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterShellExtensions(dllPath, err)) ss << L"- Explorer Shell Thumbnails & Preview: INSTALLED\r\n";
+        else { ss << L"- Shell Extensions: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterShellExtensions(dllPath);
-        ss << L"• Explorer Shell Thumbnails & Preview: Unregistered\r\n";
+        ss << L"- Explorer Shell Thumbnails & Preview: Unregistered\r\n";
     }
 
     if (desiredFlags & CODEC_SYSTEM_PATH) {
         std::wstring err;
-        if (RegisterSystemFFmpegPath(appDir, err)) ss << L"• Shared FFmpeg Libraries (System PATH): EXPOSED (" << appDir << L")\r\n";
-        else { ss << L"• System PATH: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterSystemFFmpegPath(appDir, err)) ss << L"- Shared FFmpeg Libraries (System PATH): EXPOSED (" << appDir << L")\r\n";
+        else { ss << L"- System PATH: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterSystemFFmpegPath(appDir);
-        ss << L"• Shared FFmpeg Libraries (System PATH): Removed\r\n";
+        ss << L"- Shared FFmpeg Libraries (System PATH): Removed\r\n";
     }
 
     if (desiredFlags & CODEC_SHELL_NAMESPACE) {
         std::wstring err;
-        if (RegisterShellNamespace(dllPath, exePath, err)) ss << L"• Explorer Shell Namespace ('StarPlayer' in This PC & Sidebar): INSTALLED\r\n";
-        else { ss << L"• Shell Namespace: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterShellNamespace(dllPath, exePath, err)) ss << L"- Explorer Shell Namespace ('StarPlayer' in This PC & Sidebar): INSTALLED\r\n";
+        else { ss << L"- Shell Namespace: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterShellNamespace();
-        ss << L"• Explorer Shell Namespace: Removed\r\n";
+        ss << L"- Explorer Shell Namespace: Removed\r\n";
     }
 
     if (desiredFlags & CODEC_CLI_ALIAS) {
         std::wstring err;
-        if (RegisterStarPlayerAlias(exePath, err)) ss << L"• Command Alias ('starplayer' in Run/CMD/PowerShell): INSTALLED\r\n";
-        else { ss << L"• Command Alias: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterStarPlayerAlias(exePath, err)) ss << L"- Command Alias ('starplayer' in Run/CMD/PowerShell): INSTALLED\r\n";
+        else { ss << L"- Command Alias: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterStarPlayerAlias();
-        ss << L"• Command Alias ('starplayer'): Removed\r\n";
+        ss << L"- Command Alias ('starplayer'): Removed\r\n";
     }
 
     if (desiredFlags & CODEC_WMP_ALIAS) {
         std::wstring err;
-        if (RegisterWmplayerAlias(exePath, err)) ss << L"• WMP Replacement ('wmplayer' alias & IFEO redirect): ACTIVE\r\n";
-        else { ss << L"• WMP Replacement ('wmplayer'): FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterWmplayerAlias(exePath, err)) ss << L"- WMP Replacement ('wmplayer' alias & IFEO redirect): ACTIVE\r\n";
+        else { ss << L"- WMP Replacement ('wmplayer'): FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterWmplayerAlias();
-        ss << L"• WMP Replacement ('wmplayer'): Restored to Default\r\n";
+        ss << L"- WMP Replacement ('wmplayer'): Restored to Default\r\n";
     }
 
     if (desiredFlags & CODEC_OPEN_WITH_MEDIA) {
         std::wstring err;
-        if (RegisterOpenWithMediaPlayer(exePath, err)) ss << L"• Open With & Default Media Player Registration: INSTALLED\r\n";
-        else { ss << L"• Open With Media Player: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (RegisterOpenWithMediaPlayer(exePath, err)) ss << L"- Open With & Default Media Player Registration: INSTALLED\r\n";
+        else { ss << L"- Open With Media Player: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterOpenWithMediaPlayer();
-        ss << L"• Open With & Default Media Player Registration: Removed\r\n";
+        ss << L"- Open With & Default Media Player Registration: Removed\r\n";
     }
 
     if (desiredFlags & CODEC_DIRECTSHOW_LAV) {
         std::wstring err;
-        if (InstallDirectShowLavFilters(appDir, err)) ss << L"• DirectShow Legacy Filter Pack (LAV): INSTALLED\r\n";
-        else { ss << L"• DirectShow Filters: FAILED (" << err << L")\r\n"; allOk = false; }
+        if (InstallDirectShowLavFilters(appDir, err)) ss << L"- DirectShow Legacy Filter Pack (LAV): INSTALLED\r\n";
+        else { ss << L"- DirectShow Filters: FAILED (" << err << L")\r\n"; allOk = false; }
     }
 
     summaryOut = ss.str();
@@ -1120,7 +1171,10 @@ bool UninstallAll(std::wstring& summaryOut) {
     std::wstring dllPath = GetShellExtDllPath();
     std::wstring appDir = GetAppDirectory();
     UnregisterWicCodecs();
+    UnregisterWicEncoder();
     UnregisterMftCodecs();
+    UnregisterMfHandlers();
+    UnregisterMftEncoders();
     UnregisterShellExtensions(dllPath);
     UnregisterSystemFFmpegPath(appDir);
     UnregisterShellNamespace();

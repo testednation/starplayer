@@ -16,6 +16,13 @@ private:
     UINT m_width;
     UINT m_height;
     std::vector<uint8_t> m_bgra; // top-down 32bpp BGRA (stride = m_width * 4)
+    std::vector<std::pair<std::wstring,std::wstring>> m_metadata;
+    std::vector<uint8_t> m_exif, m_xmp, m_icc;
+    ComPtr<CStarWicFrameDecode> m_thumbnail;
+public:
+    void SetMetadata(std::vector<std::pair<std::wstring,std::wstring>> md,
+                     std::vector<uint8_t> exif, std::vector<uint8_t> xmp, std::vector<uint8_t> icc);
+    void SetThumbnail(ComPtr<CStarWicFrameDecode> thumb);
 
 public:
     CStarWicFrameDecode(UINT width, UINT height, std::vector<uint8_t>&& bgra);
@@ -44,6 +51,8 @@ private:
     LONG m_cRef;
     std::mutex m_lock;
     std::vector<ComPtr<CStarWicFrameDecode>> m_frames;
+    std::vector<std::pair<std::wstring,std::wstring>> m_metadata;
+    std::vector<uint8_t> m_exif, m_xmp, m_icc;
 
     bool DecodeMemoryBuffer(const std::vector<uint8_t>& data);
     static bool MatchesSupportedMagic(const uint8_t* hdr, size_t len);

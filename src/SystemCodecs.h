@@ -21,7 +21,10 @@ enum SystemCodecFlags : DWORD {
     CODEC_CLI_ALIAS       = 0x40, // "starplayer" command alias (App Paths + WindowsApps shim)
     CODEC_OPEN_WITH_MEDIA = 0x80, // Register as Media Player in Windows "Open With" & Default Apps
     CODEC_WMP_ALIAS       = 0x100,// Replace Windows Media Player ("wmplayer" alias + IFEO redirect, reversible)
-    CODEC_ALL_NATIVE      = CODEC_WIC | CODEC_MFT | CODEC_SHELL_THUMBS | CODEC_SYSTEM_PATH | CODEC_SHELL_NAMESPACE | CODEC_CLI_ALIAS | CODEC_OPEN_WITH_MEDIA
+    CODEC_MF_HANDLERS     = 0x200,// v2.7.0 MF byte-stream + scheme handlers (MKV/WebM/AVI/... containers, HLS/DASH/RTSP)
+    CODEC_MFT_ENCODERS    = 0x400,// v2.7.0 MF encoder + video-processor MFTs
+    CODEC_WIC_ENCODER     = 0x800,// v2.7.0 WIC bitmap encoder (PNG/JPEG/WebP/AVIF/JXL/...)
+    CODEC_ALL_NATIVE      = CODEC_WIC | CODEC_MFT | CODEC_SHELL_THUMBS | CODEC_SYSTEM_PATH | CODEC_SHELL_NAMESPACE | CODEC_CLI_ALIAS | CODEC_OPEN_WITH_MEDIA | CODEC_MF_HANDLERS | CODEC_MFT_ENCODERS | CODEC_WIC_ENCODER
 };
 
 struct SystemCodecStatus {
@@ -84,4 +87,23 @@ namespace SystemCodecs {
     // Live end-to-end verification: asks Windows WIC (IWICImagingFactory) to decode a test image
     // through the registered StarPlayer WIC COM codec.
     bool TestWicCodecLive(std::wstring& reportOut);
+
+    // ---- v2.7.0 Media Foundation replacement + WIC encoder ----
+    bool RegisterMfHandlers(const std::wstring& dllPath, std::wstring& errOut);
+    bool UnregisterMfHandlers();
+    bool RegisterMftEncoders(const std::wstring& dllPath, std::wstring& errOut);
+    bool UnregisterMftEncoders();
+    bool RegisterWicEncoder(const std::wstring& dllPath, std::wstring& errOut);
+    bool UnregisterWicEncoder();
+
+    enum class ReplaceMode { Stock, StarPreferred, StarOnly };
+    // Stock: unregister Star MF/WIC. StarPreferred: register all Star codecs (stock fallback kept).
+    // StarOnly: StarPreferred + back up then disable stock MF byte-stream/scheme handlers for
+    // claimed extensions/schemes (backup file + RestoreStockCodecs). Stock decoder MFTs are
+    // reported, not unregistered (no safely reversible documented mechanism). System32
+    // mfplat.dll/mf.dll/windowscodecs.dll are never touched; no DRM replacement is claimed.
+    bool ApplyReplaceMode(ReplaceMode mode, std::wstring& summaryOut);
+    bool RestoreStockCodecs(std::wstring& summaryOut);
+    std::wstring StockBackupPath();
+    bool TestMfLive(std::wstring& reportOut);
 }

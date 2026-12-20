@@ -12,28 +12,33 @@ endif()
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/ffmpeg")
-    set(FFMPEG_DELAYLOAD_LIST
-        "/DELAYLOAD:avformat-63.dll"
-        "/DELAYLOAD:avcodec-63.dll"
-        "/DELAYLOAD:avutil-61.dll"
-        "/DELAYLOAD:swscale-10.dll"
-        "/DELAYLOAD:swresample-7.dll"
-    )
+    if(MSVC)
+        set(FFMPEG_DELAYLOAD_LIST "/DELAYLOAD:avformat-63.dll" "/DELAYLOAD:avcodec-63.dll" "/DELAYLOAD:avutil-61.dll" "/DELAYLOAD:swscale-10.dll" "/DELAYLOAD:swresample-7.dll")
+    else()
+        set(FFMPEG_DELAYLOAD_LIST "")
+    endif()
     add_compile_definitions(STARPLAYER_X64)
 else()
     set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/ffmpeg_x86")
-    set(FFMPEG_DELAYLOAD_LIST
-        "/DELAYLOAD:avformat-lav-63.dll"
-        "/DELAYLOAD:avcodec-lav-63.dll"
-        "/DELAYLOAD:avutil-lav-61.dll"
-        "/DELAYLOAD:swscale-lav-10.dll"
-        "/DELAYLOAD:swresample-lav-7.dll"
-    )
+    if(MSVC)
+        set(FFMPEG_DELAYLOAD_LIST "/DELAYLOAD:avformat-lav-63.dll" "/DELAYLOAD:avcodec-lav-63.dll" "/DELAYLOAD:avutil-lav-61.dll" "/DELAYLOAD:swscale-lav-10.dll" "/DELAYLOAD:swresample-lav-7.dll")
+    else()
+        set(FFMPEG_DELAYLOAD_LIST "")
+    endif()
     add_compile_definitions(STARPLAYER_X86)
 endif()
 
+if(MINGW)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000C)
+    add_compile_options(-Wno-unknown-pragmas -fpermissive)
+    add_link_options(-static-libgcc -static-libstdc++ -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic)
+endif()
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/deps/ffmpeg/include")
-link_directories("${FFMPEG_ROOT}/lib")
+if(MINGW AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    link_directories("${FFMPEG_ROOT}/mingw_lib2")
+else()
+    link_directories("${FFMPEG_ROOT}/lib")
+endif()
 
 set(FFMPEG_LIBS
     avformat
@@ -56,7 +61,8 @@ set(WIN_LIBS
     shell32
     comdlg32
     uuid
-    delayimp
+    propsys
+    ksuser
     msimg32
     gdiplus
     urlmon
@@ -64,6 +70,8 @@ set(WIN_LIBS
     winmm
     windowscodecs
     mfplat
+    mf
+    mfreadwrite
     mfuuid
     ws2_32
 )
@@ -78,24 +86,35 @@ set(COMMON_SOURCES
     src/PreviewHandler.cpp
     src/ThumbnailProvider.cpp
     src/WicDecoder.cpp
+    src/WicEncoder.cpp
+    src/WicMetadata.cpp
     src/MftDecoder.cpp
+    src/MfMediaSource.cpp
+    src/MftEncoder.cpp
+    src/MfCompat.cpp
     src/ShellNamespace.cpp
     src/SystemCodecs.cpp
+    src/SystemCodecs27.cpp
     src/StarPlayer.rc
 )
 
+add_library(StarCommon OBJECT ${COMMON_SOURCES})
+
 # 1. Shell Extension DLL with DelayLoad for FFmpeg dependencies
 add_library(StarPlayerShellExt SHARED
-    ${COMMON_SOURCES}
+    $<TARGET_OBJECTS:StarCommon>
     src/DllMain.cpp
     src/StarPlayer.def
 )
+if(MINGW)
+    set_target_properties(StarPlayerShellExt PROPERTIES PREFIX "")
+endif()
 target_link_libraries(StarPlayerShellExt PRIVATE ${FFMPEG_LIBS} ${WIN_LIBS})
 target_link_options(StarPlayerShellExt PRIVATE ${FFMPEG_DELAYLOAD_LIST})
 
 # 2. Standalone Media Player Application
 add_executable(StarPlayer WIN32
-    ${COMMON_SOURCES}
+    $<TARGET_OBJECTS:StarCommon>
     src/App/StarPlayerApp.cpp
     src/App/PotPlayerMenu.cpp
     src/App/TutorialDialog.cpp
@@ -128,16 +147,35 @@ add_executable(StarPlayer WIN32
     src/VisualizerPresets.cpp
     src/App/main_app.cpp
 )
+if(MINGW)
+    target_link_options(StarPlayer PRIVATE -municode)
+endif()
 target_link_libraries(StarPlayer PRIVATE ${FFMPEG_LIBS} ${WIN_LIBS})
 target_link_options(StarPlayer PRIVATE ${FFMPEG_DELAYLOAD_LIST})
 
 # 3. Standalone Preview Test Harness Executable
 add_executable(StarPlayerTest WIN32
-    ${COMMON_SOURCES}
+    $<TARGET_OBJECTS:StarCommon>
     src/TestHarness/main.cpp
 )
+if(MINGW)
+    target_link_options(StarPlayerTest PRIVATE -municode)
+endif()
 target_link_libraries(StarPlayerTest PRIVATE ${FFMPEG_LIBS} ${WIN_LIBS})
 target_link_options(StarPlayerTest PRIVATE ${FFMPEG_DELAYLOAD_LIST})
+
+# 3b. Codec round-trip test (console; Wine/real-Windows smoke)
+add_executable(StarPlayerCodecTest
+    tests/codec_test.cpp
+    src/WicDecoder.cpp
+    src/WicEncoder.cpp
+    src/WicMetadata.cpp
+    src/MftEncoder.cpp
+    src/MfMediaSource.cpp
+    src/MfCompat.cpp
+)
+target_link_libraries(StarPlayerCodecTest PRIVATE ${FFMPEG_LIBS} ${WIN_LIBS})
+target_link_options(StarPlayerCodecTest PRIVATE ${FFMPEG_DELAYLOAD_LIST})
 
 # 4. Standalone Windows GUI Setup Installer
 add_executable(StarPlayerSetup WIN32

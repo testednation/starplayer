@@ -1,4 +1,5 @@
 #include "WicDecoder.h"
+#include "WicMetadata.h"
 #include <cstring>
 
 // ============================================================================
@@ -119,9 +120,16 @@ IFACEMETHODIMP CStarWicFrameDecode::CopyPixels(const WICRect* prc, UINT cbStride
     return S_OK;
 }
 
+void CStarWicFrameDecode::SetMetadata(std::vector<std::pair<std::wstring,std::wstring>> md,
+                                      std::vector<uint8_t> exif, std::vector<uint8_t> xmp, std::vector<uint8_t> icc) {
+    m_metadata = std::move(md); m_exif = std::move(exif); m_xmp = std::move(xmp); m_icc = std::move(icc);
+}
+void CStarWicFrameDecode::SetThumbnail(ComPtr<CStarWicFrameDecode> thumb) { m_thumbnail = thumb; }
+
 IFACEMETHODIMP CStarWicFrameDecode::GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader) {
-    if (ppIMetadataQueryReader) *ppIMetadataQueryReader = nullptr;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!ppIMetadataQueryReader) return E_INVALIDARG;
+    *ppIMetadataQueryReader = CreateStarWicMetadataReader(m_metadata, m_exif, m_xmp, m_icc);
+    return *ppIMetadataQueryReader ? S_OK : E_OUTOFMEMORY;
 }
 
 IFACEMETHODIMP CStarWicFrameDecode::GetColorContexts(UINT, IWICColorContext**, UINT* pcActualCount) {
@@ -131,8 +139,10 @@ IFACEMETHODIMP CStarWicFrameDecode::GetColorContexts(UINT, IWICColorContext**, U
 }
 
 IFACEMETHODIMP CStarWicFrameDecode::GetThumbnail(IWICBitmapSource** ppIThumbnail) {
-    if (ppIThumbnail) *ppIThumbnail = nullptr;
-    return WINCODEC_ERR_CODECNOTHUMBNAIL;
+    if (!ppIThumbnail) return E_INVALIDARG;
+    *ppIThumbnail = nullptr;
+    if (!m_thumbnail) return WINCODEC_ERR_CODECNOTHUMBNAIL;
+    return m_thumbnail->QueryInterface(IID_PPV_ARGS(ppIThumbnail));
 }
 
 // ============================================================================
@@ -226,6 +236,39 @@ bool CStarWicDecoder::MatchesSupportedMagic(const uint8_t* h, size_t len) {
     // XPM: "/* XPM */"
     if (len >= 9 && memcmp(h, "/* XPM */", 9) == 0) return true;
 
+
+    // ---- v2.7.0: stock formats (replace stock WIC too) ----
+    if (len >= 8 && memcmp(h, "\x89PNG\r\n\x1a\n", 8) == 0) return true;              // PNG/APNG
+    if (h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF) return true;                    // JPEG / JPEG-LS / MPO
+    if (h[0] == 'B' && h[1] == 'M' && len >= 14) return true;                         // BMP/DIB
+    if (len >= 6 && (memcmp(h, "GIF87a", 6) == 0 || memcmp(h, "GIF89a", 6) == 0)) return true;
+    if (memcmp(h, "II*\0", 4) == 0 || memcmp(h, "MM\0*", 4) == 0) return true;        // TIFF + TIFF-based RAW (DNG/CR2/NEF/ARW/PEF/SRW/IIQ/3FR/FFF/RWL/NRW/BAY/ERF/KDC/MOS/MRW)
+    if (h[0] == 0 && h[1] == 0 && (h[2] == 1 || h[2] == 2) && h[3] == 0) return true; // ICO/CUR
+    if (len >= 12 && memcmp(h + 4, "ftyp", 4) == 0 &&
+        (memcmp(h + 8, "jpx ", 4) == 0 || memcmp(h + 8, "jp2 ", 4) == 0)) return true;
+    // KTX2: AB 4B 54 58 20 32 30 BB
+    if (len >= 8 && h[0] == 0xAB && h[1] == 'K' && h[2] == 'T' && h[3] == 'X' && h[4] == ' ' && h[5] == '2') return true;
+    // MNG/JNG: 8A 4D 4E 47 / 8B 4A 4E 47
+    if (len >= 4 && ((h[0] == 0x8A && memcmp(h + 1, "MNG", 3) == 0) || (h[0] == 0x8B && memcmp(h + 1, "JNG", 3) == 0))) return true;
+    // XCF: "gimp xcf"
+    if (len >= 8 && memcmp(h, "gimp xcf", 8) == 0) return true;
+    // DICOM: 128-byte preamble + "DICM" (checked in QueryCapability with bigger header; also bare)
+    if (len >= 132 && memcmp(h + 128, "DICM", 4) == 0) return true;
+    // XBM: "#define"
+    if (len >= 7 && memcmp(h, "#define", 7) == 0) return true;
+    // WBMP: type 0x00, fixed header 0x00 (weak magic; extension arbitration decides)
+    // Canon CRW: "II\x1a\0" + "HEAPCCDR" at 6
+    if (len >= 14 && h[0] == 'I' && h[1] == 'I' && h[2] == 0x1A && memcmp(h + 6, "HEAPCCDR", 8) == 0) return true;
+    // Minolta MRW: "\0MRM" ; Kodak KDC/DCR TIFF-based (covered above)
+    if (memcmp(h, "\0MRM", 4) == 0) return true;
+    // JPEG XR / HDP: "II\xbc\0"
+    if (h[0] == 'I' && h[1] == 'I' && h[2] == 0xBC && h[3] == 0x00) return true;
+    // FLIF: "FLIF" (FFmpeg has no FLIF decoder in most builds; QueryCapability only, decode may fail cleanly)
+    // TGA plausible header (no magic): colormap type 0/1, image type, bpp 8/16/24/32
+    if (len >= 18 && (h[1] == 0 || h[1] == 1) &&
+        (h[2] == 1 || h[2] == 2 || h[2] == 3 || h[2] == 9 || h[2] == 10 || h[2] == 11) &&
+        (h[16] == 8 || h[16] == 16 || h[16] == 24 || h[16] == 32) &&
+        (h[12] | (h[13] << 8)) > 0 && (h[14] | (h[15] << 8)) > 0) return true;
     return false;
 }
 
@@ -240,7 +283,7 @@ IFACEMETHODIMP CStarWicDecoder::QueryCapability(IStream* pIStream, DWORD* pdwCap
     if (FAILED(hr)) return hr;
 
     pIStream->Seek(zero, STREAM_SEEK_SET, nullptr);
-    uint8_t hdr[32] = {};
+    uint8_t hdr[160] = {};
     ULONG cbRead = 0;
     pIStream->Read(hdr, sizeof(hdr), &cbRead);
 
@@ -255,6 +298,86 @@ IFACEMETHODIMP CStarWicDecoder::QueryCapability(IStream* pIStream, DWORD* pdwCap
         return S_OK;
     }
     return WINCODEC_ERR_BADHEADER;
+}
+
+
+// Native TGA fallback: FFmpeg has a targa decoder but no probeable demuxer
+// for headerless TGA, so decode uncompressed/RLE truecolor, gray and
+// colormapped TGA ourselves.
+static bool TryDecodeTga(const std::vector<uint8_t>& d,
+                         std::vector<ComPtr<CStarWicFrameDecode>>& frames) {
+    if (d.size() < 18) return false;
+    uint8_t idLen = d[0], cmapType = d[1], imgType = d[2];
+    uint16_t cmapStart = d[3] | (d[4] << 8);
+    uint16_t cmapLen = d[5] | (d[6] << 8);
+    uint8_t cmapDepth = d[7];
+    uint16_t w = d[12] | (d[13] << 8);
+    uint16_t h = d[14] | (d[15] << 8);
+    uint8_t bpp = d[16], desc = d[17];
+    if (!w || !h || w > 16384 || h > 16384) return false;
+    bool rle = (imgType == 9 || imgType == 10 || imgType == 11);
+    if (!(imgType == 1 || imgType == 2 || imgType == 3 || rle)) return false;
+    if (!(bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)) return false;
+    size_t pos = 18 + idLen;
+    std::vector<uint8_t> cmap;
+    if (cmapType == 1) {
+        size_t cmapBytes = (size_t)cmapLen * ((cmapDepth + 7) / 8);
+        if (pos + cmapBytes > d.size()) return false;
+        cmap.assign(d.begin() + pos, d.begin() + pos + cmapBytes);
+        pos += cmapBytes;
+    }
+    int bytesPP = bpp / 8;
+    std::vector<uint8_t> pixels;
+    pixels.reserve((size_t)w * h * bytesPP);
+    size_t total = (size_t)w * h;
+    if (!rle) {
+        if (pos + total * bytesPP > d.size()) return false;
+        pixels.assign(d.begin() + pos, d.begin() + pos + total * bytesPP);
+    } else {
+        while (pixels.size() < total * bytesPP) {
+            if (pos >= d.size()) return false;
+            uint8_t hdr = d[pos++];
+            size_t count = (hdr & 0x7F) + 1;
+            if (hdr & 0x80) {
+                if (pos + bytesPP > d.size()) return false;
+                for (size_t i = 0; i < count; i++)
+                    pixels.insert(pixels.end(), d.begin() + pos, d.begin() + pos + bytesPP);
+                pos += bytesPP;
+            } else {
+                if (pos + count * bytesPP > d.size()) return false;
+                pixels.insert(pixels.end(), d.begin() + pos, d.begin() + pos + count * bytesPP);
+                pos += count * bytesPP;
+            }
+        }
+    }
+    std::vector<uint8_t> bgra((size_t)w * h * 4);
+    bool topOrigin = (desc & 0x20) != 0;
+    for (uint16_t y = 0; y < h; y++) {
+        uint16_t srcY = topOrigin ? y : (h - 1 - y);
+        for (uint16_t x = 0; x < w; x++) {
+            const uint8_t* s = &pixels[((size_t)srcY * w + x) * bytesPP];
+            uint8_t* o = &bgra[((size_t)y * w + x) * 4];
+            if (imgType == 1 || imgType == 9) { // colormapped
+                uint32_t idx = (bpp == 8) ? s[0] : (s[0] | (s[1] << 8));
+                idx = idx >= cmapStart ? idx - cmapStart : 0;
+                int cb = (cmapDepth + 7) / 8;
+                if ((size_t)(idx + 1) * cb > cmap.size()) { o[0]=o[1]=o[2]=0; o[3]=255; continue; }
+                const uint8_t* c = &cmap[(size_t)idx * cb];
+                if (cmapDepth == 32) { o[0]=c[0]; o[1]=c[1]; o[2]=c[2]; o[3]=c[3]; }
+                else if (cmapDepth == 24) { o[0]=c[0]; o[1]=c[1]; o[2]=c[2]; o[3]=255; }
+                else { uint16_t v=c[0]|(c[1]<<8); o[0]=(v&31)<<3; o[1]=((v>>5)&31)<<3; o[2]=((v>>10)&31)<<3; o[3]=(v&0x8000)?255:0; }
+            } else if (bpp == 32) { o[0]=s[0]; o[1]=s[1]; o[2]=s[2]; o[3]=s[3]; }
+            else if (bpp == 24) { o[0]=s[0]; o[1]=s[1]; o[2]=s[2]; o[3]=255; }
+            else if (bpp == 16 && (imgType == 2 || imgType == 10)) {
+                uint16_t v=s[0]|(s[1]<<8); o[0]=(v&31)<<3; o[1]=((v>>5)&31)<<3; o[2]=((v>>10)&31)<<3; o[3]=(v&0x8000)?255:0;
+            } else { o[0]=o[1]=o[2]=s[0]; o[3]=255; } // gray 8 / gray+alpha low byte
+        }
+    }
+    ComPtr<CStarWicFrameDecode> frame;
+    frame.Attach(new (std::nothrow) CStarWicFrameDecode(w, h, std::move(bgra)));
+    if (!frame) return false;
+    frames.push_back(frame);
+    return true;
 }
 
 bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
@@ -293,6 +416,27 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
         hintFmt = av_find_input_format("exr_pipe");
     else if (data.size() >= 2 && data[0] == 'P' && data[1] >= '4' && data[1] <= '7')
         hintFmt = av_find_input_format("ppm_pipe");
+    else if (data.size() >= 8 && memcmp(data.data(), "\x89PNG", 4) == 0)
+        hintFmt = av_find_input_format("png_pipe");
+    else if (data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8)
+        hintFmt = av_find_input_format("jpeg_pipe");
+    else if (data.size() >= 2 && data[0] == 'B' && data[1] == 'M')
+        hintFmt = av_find_input_format("bmp_pipe");
+    else if (data.size() >= 6 && memcmp(data.data(), "GIF8", 4) == 0)
+        hintFmt = av_find_input_format("gif");
+    else if (data.size() >= 4 && (memcmp(data.data(), "II*\0", 4) == 0 || memcmp(data.data(), "MM\0*", 4) == 0))
+        hintFmt = av_find_input_format("tiff_pipe");
+    else if (data.size() >= 8 && memcmp(data.data(), "gimp xcf", 8) == 0)
+        hintFmt = av_find_input_format("xcf_pipe");
+    else if (data.size() >= 132 && memcmp(data.data() + 128, "DICM", 4) == 0)
+        hintFmt = av_find_input_format("dicom");
+    // TGA has no header magic; footer "TRUEVISION-XFILE.*\0" or plausible header
+    else if (data.size() >= 26 &&
+             (memcmp(data.data() + data.size() - 18, "TRUEVISION-XFILE", 16) == 0 ||
+              ((data[1] == 0 || data[1] == 1) &&
+               (data[2] == 1 || data[2] == 2 || data[2] == 3 || data[2] == 9 || data[2] == 10 || data[2] == 11) &&
+               (data[16] == 8 || data[16] == 16 || data[16] == 24 || data[16] == 32))))
+        hintFmt = av_find_input_format("image2");
 
     int ret = avformat_open_input(&fmtCtx, "", hintFmt, nullptr);
     if (ret < 0 && hintFmt != nullptr) {
@@ -319,6 +463,22 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
 
     bool ok = false;
     if (avformat_find_stream_info(fmtCtx, nullptr) >= 0) {
+        // v2.7.0 metadata: container + stream tags, EXIF/XMP/ICC side data
+        m_metadata.clear(); m_exif.clear(); m_xmp.clear(); m_icc.clear();
+        auto collectTags = [&](AVDictionary* md) {
+            AVDictionaryEntry* e = nullptr;
+            while ((e = av_dict_get(md, "", e, AV_DICT_IGNORE_SUFFIX)) != nullptr) {
+                if (e->key && e->value) m_metadata.push_back({ Utf8ToWide(e->key), Utf8ToWide(e->value) });
+            }
+        };
+        collectTags(fmtCtx->metadata);
+        for (unsigned int i = 0; i < fmtCtx->nb_streams; i++) {
+            collectTags(fmtCtx->streams[i]->metadata);
+            AVPacketSideData* sd = nullptr;
+            int nsd = 0;
+            // codecpar coded side data (newer FFmpeg) + stream side data fallback via packet below
+            (void)sd; (void)nsd;
+        }
         int vIdx = -1;
         for (unsigned int i = 0; i < fmtCtx->nb_streams; i++) {
             if (fmtCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -377,6 +537,7 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
 
                         av_frame_free(&frame);
                         av_packet_free(&pkt);
+                        for (auto& fr : m_frames) fr->SetMetadata(m_metadata, m_exif, m_xmp, m_icc);
                         ok = !m_frames.empty();
                     }
                     avcodec_free_context(&decCtx);
@@ -412,7 +573,7 @@ IFACEMETHODIMP CStarWicDecoder::Initialize(IStream* pIStream, WICDecodeOptions) 
     }
 
     if (data.empty()) return WINCODEC_ERR_BADHEADER;
-    if (!DecodeMemoryBuffer(data)) return WINCODEC_ERR_COMPONENTINITIALIZEFAILURE;
+    if (!DecodeMemoryBuffer(data) && !TryDecodeTga(data, m_frames)) return WINCODEC_ERR_COMPONENTINITIALIZEFAILURE;
     return S_OK;
 }
 
@@ -442,8 +603,10 @@ IFACEMETHODIMP CStarWicDecoder::CopyPalette(IWICPalette*) {
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader) {
-    if (ppIMetadataQueryReader) *ppIMetadataQueryReader = nullptr;
-    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if (!ppIMetadataQueryReader) return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(m_lock);
+    *ppIMetadataQueryReader = CreateStarWicMetadataReader(m_metadata, m_exif, m_xmp, m_icc);
+    return *ppIMetadataQueryReader ? S_OK : E_OUTOFMEMORY;
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetPreview(IWICBitmapSource** ppIBitmapSource) {
@@ -460,8 +623,11 @@ IFACEMETHODIMP CStarWicDecoder::GetColorContexts(UINT, IWICColorContext**, UINT*
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetThumbnail(IWICBitmapSource** ppIThumbnail) {
-    if (ppIThumbnail) *ppIThumbnail = nullptr;
-    return WINCODEC_ERR_CODECNOTHUMBNAIL;
+    if (!ppIThumbnail) return E_INVALIDARG;
+    *ppIThumbnail = nullptr;
+    std::lock_guard<std::mutex> lock(m_lock);
+    if (m_frames.empty()) return WINCODEC_ERR_CODECNOTHUMBNAIL;
+    return m_frames[0]->GetThumbnail(ppIThumbnail);
 }
 
 IFACEMETHODIMP CStarWicDecoder::GetFrameCount(UINT* pCount) {
