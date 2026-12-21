@@ -1,4 +1,4 @@
-// StarPlayer v2.9.0 codec round-trip test (Wine / real Windows).
+// StarPlayer v3.0.0 codec round-trip test (Wine / real Windows).
 // Directly instantiates the COM classes (no registration needed) and checks:
 //  WIC encode -> WIC decode for png/jpeg/bmp/gif/tiff/webp/qoi/tga (+avif/jxl/exr/dpx if encoder exists)
 //  WIC decode of stock PNG/JPEG/BMP/GIF/TIFF/ICO generated samples

@@ -10181,7 +10181,7 @@ bool starSvgPdf29SelfTestInternal(std::wstring& report) {
         g_pdfPassword = savedPassword;
         g_pdfPasswordSet = savedPasswordSet;
     }
-    ctx.line("SUMMARY", "starplayer 2.9.0 self-test",
+    ctx.line("SUMMARY", "starplayer 3.0.0 self-test",
              "pass=" + std::to_string(ctx.passed) +
                  " fail=" + std::to_string(ctx.failed) +
                  " skip=" + std::to_string(ctx.skipped));

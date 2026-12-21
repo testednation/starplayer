@@ -4,8 +4,10 @@ Replacement subset of `mfplat.dll` / `mf.dll` / `mfreadwrite.dll` for
 machines where Media Foundation is missing or stripped: Windows N editions
 without the Media Feature Pack, some LTSC images, and WinPE. Playback and
 transcode basics (source reader, sink writer, source resolver, MFT
-enumeration) are implemented over FFmpeg; the media-session/topology
-pipeline, DXVA/D3D, capture and DRM are not.
+enumeration) are implemented over FFmpeg, and `mf.dll` additionally
+implements the media-session/topology pipeline with EVR/SAR renderers and
+capture devices (below). DXVA hardware decode in the shim, protected
+media and DRM/PlayReady are not implemented and are never claimed.
 
 ## Install (app-local only)
 
@@ -39,9 +41,10 @@ FFmpeg build StarPlayer ships; codec coverage follows that build.
 
 - **Windows N without Media Feature Pack:** `mfplat.dll` etc. are absent;
   apps importing them fail to start. The shim lets MF-based playback code
-  (source reader / sink writer / resolver / MFT enumeration) run. It does
+  (source reader / sink writer / resolver / MFT enumeration, and the
+  media-session/topology pipeline with EVR/SAR renderers) run. It does
   not provide the Windows Media Player, codecs for other apps system-wide,
-  PlayReady, or the MF media session.
+  or PlayReady/DRM.
 - **LTSC:** MF is usually present but some codecs (HEVC, AV1, …) are not.
   Prefer StarPlayer's registered MFTs there; use the shim only for apps
   that must be self-contained.
@@ -81,19 +84,96 @@ via its `DllGetClassObject`, falling back to normal COM activation.
 
 Honest stub: `MFCreateDXGISurfaceBuffer` → `E_NOTIMPL` (no D3D/DXVA).
 
-### mf.dll (`mf.def`, 9 exports)
+### mf.dll (`mf.def`, 19 exports)
 
 Implemented: `MFCreateSourceResolver` (`CreateObjectFromURL` /
 `CreateObjectFromByteStream`, sync and async; returns an `IMFMediaSource`
 demuxing with FFmpeg and delivering **compressed** samples, like
 Microsoft's sources — insert a decoder MFT, e.g. StarPlayer's),
 `MFCreatePresentationDescriptor`, `MFCreateStreamDescriptor`,
-`MFCreateSampleCopierMFT` (pass-through transform), `MFShutdownObject`.
+`MFCreateSampleCopierMFT` (pass-through transform), `MFShutdownObject`
+(also shuts down media sinks/sources), and the pipeline below. There are
+no `E_NOTIMPL` stub exports left in mf.dll.
 
-Honest stubs (exported so importers load and can fall back, all
-`E_NOTIMPL`): `MFCreateMediaSession`, `MFCreateTopology`,
-`MFCreateTopologyNode`, `MFCreateTopoLoader`. There is no media-session
-pipeline in the shim.
+Media session / topology / clock (`src/MfShim/mf_session.cpp`):
+`MFCreateMediaSession`, `MFCreateTopology`, `MFCreateTopologyNode`,
+`MFCreateTopoLoader`, `MFCreatePresentationClock`,
+`MFCreateSystemTimeSource`, `MFGetService`, `MFGetTopoNodeCurrentType`.
+The session implements `IMFMediaSession` (`SetTopology` / `Start` /
+`Pause` / `Stop` / `Close` / `Shutdown` / `GetClock` / `GetFullTopology`
+/ `ClearTopologies` / `GetSessionCapabilities`) as an
+`IMFMediaEventGenerator` queueing `MESessionTopologySet`,
+`MESessionTopologyStatus`, `MESessionStarted`, `MESessionPaused`,
+`MESessionStopped`, `MESessionClosed`, `MESessionEnded` and
+`MESessionRateChanged`; `IMFGetService` on the session returns rate
+control (`MF_RATE_CONTROL_SERVICE`, `IMFRateControl`/`IMFRateSupport`,
+forward rates 0.25×–4×, reverse → `MF_E_REVERSE_UNSUPPORTED`) and forwards
+renderer services to the sinks. Topologies are source-stream node →
+transform node(s) → output node chains (tee nodes can be created but a
+tee branch in a session topology is rejected). Partial topologies are
+completed by the topo loader: a compressed source stream feeding a
+renderer directly gets a decoder MFT inserted — StarPlayer's generic
+decoder (`…C807`/`…C808`) from `StarPlayerShellExt.dll` beside the shim
+when present and accepting the type, otherwise an internal FFmpeg
+decoder MFT with the same negotiation (NV12/RGB32 video, PCM/Float
+audio). User-supplied transform nodes (object or `IMFActivate`) are
+activated and negotiated in order; output-node activates are activated
+and the resolved sink is recorded on the full topology, so
+`GetFullTopology` shows source/transform/output nodes as resolved. The
+presentation clock is QPC-based with rate, pause/restart and
+`IMFClockStateSink` notifications; seek is `Start` with a `VT_I8`
+position (also while playing), resume is `Start` with `VT_EMPTY` after
+`Pause`. Sequencer/aggregate sources, scrubbing, and protected topologies
+are not supported.
+
+Renderers (`src/MfShim/mf_evr.cpp`): `MFCreateVideoRendererActivate`,
+`MFCreateAudioRendererActivate`, `MFCreateVideoRenderer`,
+`MFCreateAudioRenderer`. The EVR is an `IMFMediaSink` + stream sink with
+`IMFVideoRenderer`, `IMFVideoDisplayControl` (native/ideal size, video
+position, aspect-ratio mode, video window, repaint, current image,
+border colour, rendering prefs, fullscreen), `IMFGetService`
+(`MR_VIDEO_RENDER_SERVICE`) and `IMFClockStateSink`. It presents
+NV12/RGB32 (also ARGB32/YV12/I420/IYUV/YUY2/UYVY via swscale) to the
+HWND through a D3D11 swapchain (BGRA upload, letterbox viewport, resize
+via `ResizeBuffers`, repaint of the last frame), falling back to GDI
+`StretchDIBits` when D3D11 or `d3dcompiler_47.dll` is unavailable.
+Frames are scheduled against the presentation clock; frames more than
+max(2 durations, 100 ms) late with a newer frame queued are dropped and
+counted. A null HWND (or `STARPLAYER_SHIM_NULL_VIDEO=1`) selects the
+headless presenter — frames are scheduled and counted, nothing is drawn
+(documented shim extension; stock MF requires a window). Custom
+mixer/presenter objects (`IMFVideoRenderer::InitializeRenderer` with
+non-null arguments) return `E_NOTIMPL`. The SAR is an `IMFMediaSink` +
+stream sink with `IMFSimpleAudioVolume`, `IMFAudioStreamVolume`,
+`IMFGetService` (`MR_POLICY_VOLUME_SERVICE` / `MR_STREAM_VOLUME_SERVICE`)
+and `IMFClockStateSink`, rendering PCM/Float through WASAPI shared mode
+with PCM autoconversion and software volume/mute; with no endpoint (or
+`STARPLAYER_SHIM_NULL_AUDIO=1`) it renders to a null device paced by the
+presentation clock. Both sinks implement the shim-private
+`IStarShimRendererStats` (`{9B4E2A11-7C3F-4D88-A612-3E91F0B4C811}`,
+presented/dropped counts, null-renderer flag) used by `shim_test
+--session-test`. `mf.dll` therefore also links `d3d11`, `dxgi`, `user32`
+and `gdi32` (system DLLs present even on Windows N/WinPE images with a
+desktop; the headless/null modes need none of them at runtime beyond
+load-time imports).
+
+Capture (`src/MfShim/mf_capture.cpp`): `MFEnumDeviceSources`,
+`MFCreateDeviceSource`. Enumeration lists video cameras (DirectShow
+`CLSID_VideoInputDeviceCategory`, friendly name + symbolic link), one
+"StarPlayer Screen Capture" video device (documented shim extension,
+symbolic link `starplayer-screen:`), WASAPI audio capture endpoints and
+render-endpoint loopback devices (symbolic link
+`starplayer-loopback:<endpoint-id>`), honouring the
+`MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE` video/audio filter; a category with
+no OS devices is honestly empty (typical under Wine — only the screen
+device is always listed). `MFCreateDeviceSource` (or an activate's
+`ActivateObject`) returns a live `IMFMediaSource` producing raw NV12
+video / PCM16 audio: screen via DXGI desktop duplication with GDI
+`BitBlt` fallback, camera via FFmpeg's `dshow` input when
+`avdevice-63.dll` is present beside the shim (loaded dynamically, no hard
+dependency; without it the camera source signals end-of-stream), audio
+via WASAPI capture/loopback converted to PCM16. Capture sources are
+live (`MFMEDIASOURCE_IS_LIVE`), pausable, and not seekable.
 
 ### mfreadwrite.dll (`mfreadwrite.def`, 5 exports)
 
@@ -150,15 +230,14 @@ has no `IMFMediaSink` implementation; the Star media sinks in
 
 ### Not exported (importing apps will fail to load — by design)
 
-Everything else, including: media session/topology beyond the stubs above,
-`MFCreatePMPMediaSession`, DXVA/D3D device managers
-(`MFCreateDXGIDeviceManager`), `MFCreateVideoRenderer` and all EVR/SAR
-renderers, capture (`MFCreateDeviceSource`, `MFEnumDeviceSources`),
+Everything else, including: `MFCreatePMPMediaSession`, DXVA/D3D device
+managers (`MFCreateDXGIDeviceManager`), sequencer/aggregate sources
+(`MFCreateSequencerSource`, `MFCreateAggregateSource`),
 `MFCreateTranscodeProfile`/`MFCreateTranscodeSink`, ASF/WMV profile APIs,
 protected-media/DRM APIs, work-queue APIs (`MFPutWorkItem` and friends),
 `MFCreateTrackedSample`, `MFCreateMediaBufferWrapper`,
-`MFCreateWICBitmapBuffer`, `MFTGetInfo`. If an app imports one of these it
-needs real Media Foundation.
+`MFCreateWICBitmapBuffer`, `MFTGetInfo`, sample-grabber sink activates.
+If an app imports one of these it needs real Media Foundation.
 
 ## Building (parent CMake)
 
@@ -169,11 +248,18 @@ links the per-codec family table:
 add_library(mfplat SHARED MfShim/mfplat_shim.cpp MfShim/mfshim_common.cpp
                           MftPerCodec.cpp MfShim/mfplat.def)
 target_compile_definitions(mfplat PRIVATE STAR_MFT_PERCODEC_NO_MFTREGISTER)
-add_library(mf SHARED MfShim/mf_shim.cpp MfShim/mfshim_common.cpp MfShim/mf.def)
+add_library(mf SHARED MfShim/mf_shim.cpp MfShim/mf_session.cpp
+                      MfShim/mf_evr.cpp MfShim/mf_capture.cpp
+                      MfShim/mfshim_common.cpp MftPerCodec.cpp MfShim/mf.def)
 add_library(mfreadwrite SHARED MfShim/mfreadwrite_shim.cpp
                                MfShim/mfshim_common.cpp MfShim/mfreadwrite.def)
 # link each against: avformat avcodec avutil swscale swresample ole32
-# (mfplat also advapi32 for the disabled-family registry config)
+# oleaut32 advapi32 shlwapi ws2_32 (mfplat needs advapi32 for the
+# disabled-family registry config); mf additionally links d3d11 dxgi
+# user32 gdi32 for the EVR presenter and screen capture. mf_session.cpp /
+# mf_evr.cpp / mf_capture.cpp are mf.dll-only: do not add them to mfplat
+# or mfreadwrite, and never INITGUID evr.h/mmdeviceapi.h in them (their
+# GUIDs are defined by value to avoid duplicating mfshim_common.cpp's).
 ```
 
 Rules that keep the shim self-contained:
@@ -199,10 +285,16 @@ Rules that keep the shim self-contained:
   shim, ShellExt, FFmpeg and app architectures matching.
 
 `shim_test.cpp` is a console smoke test using only public MF headers and
-the shim import libraries:
+the shim import libraries (plus the shim-private renderer-stats IID):
 
 ```
-shim_test <media-file-or-url> [max-samples] [--decode]
+shim_test <media-file-or-url> [max-samples] [--decode] [--sink-test]
+shim_test <media-file-or-url> --session-test
+shim_test <media-file-or-url> --capture-test
 ```
 
-Exit code 0 when at least one sample was read.
+Exit code 0 when at least one sample was read. `--session-test` builds a
+partial topology (file source → EVR headless + SAR) through
+`MFCreateMediaSession`, requires `MESessionTopologySet`/`Started`/`Ended`
+and presented frames > 0, then prints capture enumeration;
+`--capture-test` prints `MFEnumDeviceSources` enumeration only.

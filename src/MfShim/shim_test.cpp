@@ -5,6 +5,11 @@
 // normal machine it exercises stock MF (same API surface either way).
 //
 // Usage: shim_test <media-file-or-url> [max-samples] [--decode] [--sink-test]
+//        [--session-test] [--capture-test]
+//   --session-test: partial topology file -> EVR(headless)+SAR through
+//     MFCreateMediaSession; requires MESessionStarted/Ended and presented
+//     frames > 0 (shim-private renderer stats), then capture enumeration.
+//   --capture-test: MFEnumDeviceSources enumeration only.
 //   default: compressed passthrough samples
 //   --decode: SetCurrentMediaType to NV12 (video) / PCM (audio) first
 //   --sink-test: additionally write MKV (stream-copy from the input file,
@@ -34,6 +39,14 @@ namespace {
 template <typename T>
 struct ComPtr {
     T* p = nullptr;
+    ComPtr() = default;
+    ComPtr(const ComPtr& o) : p(o.p) { if (p) p->AddRef(); }
+    ComPtr& operator=(const ComPtr& o) {
+        if (o.p) o.p->AddRef();
+        if (p) p->Release();
+        p = o.p;
+        return *this;
+    }
     ~ComPtr() { if (p) p->Release(); }
     T* operator->() const { return p; }
     T** ReleaseAndGetAddressOf() { if (p) { p->Release(); p = nullptr; } return &p; }
@@ -316,6 +329,305 @@ int RunSinkTest(const wchar_t* inputUrl) {
     }
     return fails;
 }
+
+// ---------------------------------------------------------------------------
+// --session-test: partial topology (file source -> EVR headless + SAR null)
+// through MFCreateMediaSession; --capture-test prints device enumeration.
+// ---------------------------------------------------------------------------
+// StarPlayer shim-private renderer stats (src/MfShim/mf_session.h):
+// {9B4E2A11-7C3F-4D88-A612-3E91F0B4C811}
+struct IStarShimRendererStats : IUnknown {
+    virtual UINT64 STDMETHODCALLTYPE GetPresentedCount() = 0;
+    virtual UINT64 STDMETHODCALLTYPE GetDroppedCount() = 0;
+    virtual BOOL STDMETHODCALLTYPE IsNullRenderer() = 0;
+};
+static const IID IID_IStarShimRendererStats_Test =
+    {0x9b4e2a11, 0x7c3f, 0x4d88, {0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x11}};
+
+int RunCaptureTest() {
+    struct Filter { const char* label; const GUID* type; };
+    const Filter filters[] = {
+        {"all", nullptr},
+        {"video", &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID},
+        {"audio", &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID},
+    };
+    for (const auto& filter : filters) {
+        ComPtr<IMFAttributes> attributes;
+        if (filter.type) {
+            if (FAILED(MFCreateAttributes(attributes.ReleaseAndGetAddressOf(), 1)))
+                continue;
+            attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, *filter.type);
+        }
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFEnumDeviceSources(attributes.p, &activates, &count);
+        printf("capture-test %s: MFEnumDeviceSources hr=0x%08lX count=%lu\n",
+               filter.label, (unsigned long)hr, (unsigned long)count);
+        for (UINT32 i = 0; i < count; i++) {
+            LPWSTR name = nullptr;
+            UINT32 nameLength = 0;
+            activates[i]->GetAllocatedString(
+                MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &nameLength);
+            GUID mediaType = GUID_NULL;
+            activates[i]->GetGUID(MF_DEVSOURCE_ATTRIBUTE_MEDIA_TYPE, &mediaType);
+            printf("capture-test %s [%lu]: %s \"%ls\"\n", filter.label,
+                   (unsigned long)i, MajorName(mediaType),
+                   name ? name : L"(unnamed)");
+            if (name) CoTaskMemFree(name);
+            activates[i]->Release();
+        }
+        if (activates) CoTaskMemFree(activates);
+    }
+    // Screen capture source creation (shim extension device).
+    ComPtr<IMFAttributes> attributes;
+    if (SUCCEEDED(MFCreateAttributes(attributes.ReleaseAndGetAddressOf(), 2))) {
+        attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        attributes->SetString(
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+            L"starplayer-screen:");
+        ComPtr<IMFMediaSource> source;
+        HRESULT hr = MFCreateDeviceSource(attributes.p,
+                                          source.ReleaseAndGetAddressOf());
+        printf("capture-test screen source: hr=0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr) && source) {
+            ComPtr<IMFPresentationDescriptor> pd;
+            if (SUCCEEDED(source->CreatePresentationDescriptor(
+                    pd.ReleaseAndGetAddressOf()))) {
+                DWORD streams = 0;
+                pd->GetStreamDescriptorCount(&streams);
+                printf("capture-test screen source: %lu stream(s)\n",
+                       (unsigned long)streams);
+            }
+            source->Shutdown();
+        }
+    }
+    return 0;
+}
+
+int RunSessionTest(const wchar_t* url) {
+    int fails = 0;
+    ComPtr<IMFSourceResolver> resolver;
+    HRESULT hr = MFCreateSourceResolver(resolver.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("session-test FAIL: MFCreateSourceResolver 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    MF_OBJECT_TYPE objectType = MF_OBJECT_MEDIASOURCE;
+    ComPtr<IUnknown> object;
+    hr = resolver->CreateObjectFromURL(url, MF_RESOLUTION_MEDIASOURCE, nullptr,
+                                       &objectType,
+                                       object.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !object) {
+        printf("session-test FAIL: CreateObjectFromURL 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFMediaSource> source;
+    hr = object->QueryInterface(IID_IMFMediaSource,
+                                (void**)source.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("session-test FAIL: not a media source 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFPresentationDescriptor> pd;
+    hr = source->CreatePresentationDescriptor(pd.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("session-test FAIL: CreatePresentationDescriptor 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFTopology> topology;
+    hr = MFCreateTopology(topology.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("session-test FAIL: MFCreateTopology 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    DWORD streamCount = 0;
+    pd->GetStreamDescriptorCount(&streamCount);
+    int branches = 0;
+    bool hasVideo = false;
+    for (DWORD i = 0; i < streamCount; i++) {
+        BOOL selected = FALSE;
+        ComPtr<IMFStreamDescriptor> sd;
+        if (FAILED(pd->GetStreamDescriptorByIndex(
+                i, &selected, sd.ReleaseAndGetAddressOf())) || !selected)
+            continue;
+        ComPtr<IMFMediaTypeHandler> handler;
+        ComPtr<IMFMediaType> nativeType;
+        if (FAILED(sd->GetMediaTypeHandler(handler.ReleaseAndGetAddressOf())) ||
+            FAILED(handler->GetMediaTypeByIndex(
+                0, nativeType.ReleaseAndGetAddressOf())))
+            continue;
+        GUID major = GUID_NULL;
+        nativeType->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        bool video = IsEqualGUID(major, MFMediaType_Video) != FALSE;
+        if (!video && !IsEqualGUID(major, MFMediaType_Audio)) continue;
+        hasVideo = hasVideo || video;
+
+        ComPtr<IMFTopologyNode> sourceNode;
+        ComPtr<IMFTopologyNode> outputNode;
+        ComPtr<IMFActivate> rendererActivate;
+        hr = MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE,
+                                  sourceNode.ReleaseAndGetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE,
+                                      outputNode.ReleaseAndGetAddressOf());
+        if (SUCCEEDED(hr)) {
+            sourceNode->SetUnknown(MF_TOPONODE_SOURCE, source.p);
+            sourceNode->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd.p);
+            sourceNode->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd.p);
+            hr = video ? MFCreateVideoRendererActivate(
+                             nullptr, rendererActivate.ReleaseAndGetAddressOf())
+                       : MFCreateAudioRendererActivate(
+                             rendererActivate.ReleaseAndGetAddressOf());
+        }
+        if (SUCCEEDED(hr)) hr = outputNode->SetObject(rendererActivate.p);
+        if (SUCCEEDED(hr)) hr = topology->AddNode(sourceNode.p);
+        if (SUCCEEDED(hr)) hr = topology->AddNode(outputNode.p);
+        if (SUCCEEDED(hr)) hr = sourceNode->ConnectOutput(0, outputNode.p, 0);
+        if (FAILED(hr)) {
+            printf("session-test FAIL: building %s branch 0x%08lX\n",
+                   video ? "video" : "audio", (unsigned long)hr);
+            fails++;
+            continue;
+        }
+        branches++;
+        printf("session-test branch: %s source -> %s (partial topology)\n",
+               video ? "video" : "audio", video ? "EVR headless" : "SAR");
+    }
+    if (branches == 0) {
+        printf("session-test FAIL: no playable branches\n");
+        return 1;
+    }
+    ComPtr<IMFMediaSession> session;
+    hr = MFCreateMediaSession(nullptr, session.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("session-test FAIL: MFCreateMediaSession 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    hr = session->SetTopology(0, topology.p);
+    if (FAILED(hr)) {
+        printf("session-test FAIL: SetTopology 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    // Full topology should now contain inserted decoder transform node(s)
+    // and activated renderer sinks with stats.
+    struct RendererStats {
+        ComPtr<IStarShimRendererStats> stats;
+        bool video = false;
+    };
+    RendererStats renderers[8];
+    int rendererCount = 0;
+    {
+        ComPtr<IMFTopology> full;
+        if (SUCCEEDED(session->GetFullTopology(
+                MFSESSION_GETFULLTOPOLOGY_CURRENT, 0,
+                full.ReleaseAndGetAddressOf()))) {
+            WORD nodes = 0;
+            full->GetNodeCount(&nodes);
+            int transforms = 0, outputs = 0, sources = 0;
+            for (WORD i = 0; i < nodes; i++) {
+                ComPtr<IMFTopologyNode> node;
+                if (FAILED(full->GetNode(i, node.ReleaseAndGetAddressOf())))
+                    continue;
+                MF_TOPOLOGY_TYPE nodeType = MF_TOPOLOGY_MAX;
+                node->GetNodeType(&nodeType);
+                if (nodeType == MF_TOPOLOGY_TRANSFORM_NODE) transforms++;
+                if (nodeType == MF_TOPOLOGY_SOURCESTREAM_NODE) sources++;
+                if (nodeType == MF_TOPOLOGY_OUTPUT_NODE) {
+                    outputs++;
+                    ComPtr<IUnknown> sinkObject;
+                    if (SUCCEEDED(node->GetObject(
+                            sinkObject.ReleaseAndGetAddressOf())) &&
+                        sinkObject && rendererCount < 8) {
+                        ComPtr<IStarShimRendererStats> stats;
+                        if (SUCCEEDED(sinkObject->QueryInterface(
+                                IID_IStarShimRendererStats_Test,
+                                (void**)stats.ReleaseAndGetAddressOf()))) {
+                            renderers[rendererCount].stats = stats;
+                            rendererCount++;
+                        }
+                    }
+                }
+            }
+            printf("session-test full topology: %d source, %d transform, "
+                   "%d output node(s)\n", sources, transforms, outputs);
+            if (transforms == 0) {
+                printf("session-test FAIL: no decoder transform inserted\n");
+                fails++;
+            }
+        } else {
+            printf("session-test FAIL: GetFullTopology\n");
+            fails++;
+        }
+    }
+    PROPVARIANT start;
+    PropVariantInit(&start);
+    start.vt = VT_I8;
+    start.hVal.QuadPart = 0;
+    hr = session->Start(nullptr, &start);
+    if (FAILED(hr)) {
+        printf("session-test FAIL: Start 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    bool sawTopologySet = false, sawStarted = false, sawEnded = false;
+    DWORD deadline = GetTickCount() + 90000;
+    while (GetTickCount() < deadline && !sawEnded) {
+        ComPtr<IMFMediaEvent> event;
+        hr = session->GetEvent(MF_EVENT_FLAG_NO_WAIT,
+                               event.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) {
+            Sleep(10);
+            continue;
+        }
+        MediaEventType type = MEUnknown;
+        event->GetType(&type);
+        HRESULT status = S_OK;
+        event->GetStatus(&status);
+        printf("session-test event: %d status=0x%08lX\n", (int)type,
+               (unsigned long)status);
+        if (type == MESessionTopologySet) sawTopologySet = true;
+        if (type == MESessionStarted) sawStarted = true;
+        if (type == MESessionEnded) sawEnded = true;
+        if (type == MEError) {
+            printf("session-test FAIL: MEError 0x%08lX\n", (unsigned long)status);
+            fails++;
+            break;
+        }
+    }
+    if (!sawTopologySet) { printf("session-test FAIL: no MESessionTopologySet\n"); fails++; }
+    if (!sawStarted) { printf("session-test FAIL: no MESessionStarted\n"); fails++; }
+    if (!sawEnded) { printf("session-test FAIL: no MESessionEnded (timeout)\n"); fails++; }
+    UINT64 totalPresented = 0;
+    for (int i = 0; i < rendererCount; i++) {
+        UINT64 presented = renderers[i].stats->GetPresentedCount();
+        UINT64 dropped = renderers[i].stats->GetDroppedCount();
+        totalPresented += presented;
+        printf("session-test renderer %d: presented=%llu dropped=%llu null=%d\n",
+               i, (unsigned long long)presented, (unsigned long long)dropped,
+               renderers[i].stats->IsNullRenderer() ? 1 : 0);
+    }
+    if (rendererCount == 0) {
+        printf("session-test FAIL: no renderer stats (foreign MF?)\n");
+        fails++;
+    } else if (totalPresented == 0) {
+        printf("session-test FAIL: presented frames = 0\n");
+        fails++;
+    }
+    (void)hasVideo;
+    session->Stop();
+    session->Close();
+    session->Shutdown();
+    source->Shutdown();
+    printf("session-test %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -327,9 +639,13 @@ int wmain(int argc, wchar_t** argv) {
     int maxSamples = 20;
     bool decode = false;
     bool sinkTest = false;
+    bool sessionTest = false;
+    bool captureTest = false;
     for (int i = 2; i < argc; i++) {
         if (wcscmp(argv[i], L"--decode") == 0) decode = true;
         else if (wcscmp(argv[i], L"--sink-test") == 0) sinkTest = true;
+        else if (wcscmp(argv[i], L"--session-test") == 0) sessionTest = true;
+        else if (wcscmp(argv[i], L"--capture-test") == 0) captureTest = true;
         else maxSamples = _wtoi(argv[i]);
     }
     if (maxSamples <= 0) maxSamples = 20;
@@ -338,6 +654,18 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(hr)) {
         printf("MFStartup failed: 0x%08lX\n", (unsigned long)hr);
         return 1;
+    }
+
+    if (captureTest && !sessionTest) {
+        int captureFails = RunCaptureTest();
+        MFShutdown();
+        return captureFails == 0 ? 0 : 1;
+    }
+    if (sessionTest) {
+        int sessionFails = RunSessionTest(url);
+        RunCaptureTest();
+        MFShutdown();
+        return sessionFails == 0 ? 0 : 1;
     }
 
     ComPtr<IMFSourceReader> reader;
