@@ -9,6 +9,8 @@
 #include "MftEncoder.h"
 #include "WicEncoder.h"
 #include "MftPerCodec.h"
+#include "MftHardware.h"
+#include "MfSink.h"
 
 CClassFactory::CClassFactory(REFCLSID rclsid) : m_cRef(1), m_clsid(rclsid) {
     DllAddRef();
@@ -47,6 +49,12 @@ IFACEMETHODIMP CClassFactory::CreateInstance(IUnknown *pUnkOuter, REFIID riid, v
         return CLASS_E_NOAGGREGATION;
     }
 
+    {
+        HRESULT hrHw = StarCreateHardwareObject(m_clsid, riid, ppv);
+        if (hrHw != S_FALSE) return hrHw;
+        HRESULT hrSink = StarCreateSinkObject(m_clsid, riid, ppv);
+        if (hrSink != S_FALSE) return hrSink;
+    }
     if (m_clsid == CLSID_StarPlayerPreviewHandler || m_clsid == CLSID_WMPRichPreviewHandler) {
         CStarPlayerPreviewHandler *pHandler = new (std::nothrow) CStarPlayerPreviewHandler();
         if (!pHandler) return E_OUTOFMEMORY;

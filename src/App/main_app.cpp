@@ -4,6 +4,8 @@
 #include "BatchTranscoderDialog.h"
 #include "../SystemCodecs.h"
 #include "../MftPerCodec.h"
+#include "../MftHardware.h"
+#include "../WicSvgPdf.h"
 #include <algorithm>
 
 LONG g_cDllRef = 0;
@@ -183,9 +185,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                     printf("%ls %ls\n%ls\n", disable ? L"Disabled" : L"Enabled", key.c_str(), report.c_str());
                 }
                 LocalFree(pArgs); CoUninitialize(); return ok ? 0 : 1;
+            } else if (_wcsnicmp(pArgs[i], L"--pdf-password=", 15) == 0) {
+                StarSvgPdfSetPassword(pArgs[i] + 15);
+                continue; // keep scanning; password applies to this process
+            } else if (_wcsnicmp(pArgs[i], L"--hw-mft=", 9) == 0) {
+                const wchar_t* v = pArgs[i] + 9;
+                bool on = (_wcsicmp(v, L"on") == 0 || _wcsicmp(v, L"1") == 0 || _wcsicmp(v, L"enable") == 0);
+                bool ok = StarSaveHardwareMftEnabled(on);
+                std::wstring report;
+                if (ok) StarRegisterHardwareMfts(SystemCodecs::GetShellExtDllPath().c_str(), on, report);
+                if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                printf("Hardware MFTs %ls\n%ls\n", on ? L"enabled" : L"disabled", report.c_str());
+                LocalFree(pArgs); CoUninitialize(); return ok ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--version") == 0 || _wcsicmp(pArgs[i], L"--help") == 0) {
                 { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
-                    printf("StarPlayer v2.8.0 (Build 20261220)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --register-alias --register-wmplayer\n"); }
+                    printf("StarPlayer v2.9.0 (Build 20261220)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --hw-mft=on|off --pdf-password=<pw> --register-alias --register-wmplayer\n"); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;

@@ -1,16 +1,38 @@
-// WicSvgPdf.cpp - dependency-free SVG/SVGZ/PDF/EPS rasterizer.
+// WicSvgPdf.cpp - SVG/SVGZ/PDF/EPS rasterizer.
 // Pure C++17: own DEFLATE inflate, scanline rasterizer with 4x4
-// supersampling, built-in stroke font. See WicSvgPdf.h for the contract.
+// supersampling, real TTF/OTF fonts via WicFont (stroke font fallback),
+// PDF encryption (MD5/SHA-2/RC4/AES in-tree). FFmpeg libavcodec is used
+// for DCT/JPX/CCITT images when its headers are available at compile time.
+// See WicSvgPdf.h for the contract.
 #include "WicSvgPdf.h"
+#include "WicFont.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <utility>
+
+#if !defined(STAR_SVG_PDF_NO_FFMPEG) && defined(__has_include)
+#  if __has_include(<libavcodec/avcodec.h>) && __has_include(<libswscale/swscale.h>)
+#    define STAR_SVG_PDF_HAVE_FFMPEG 1
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/frame.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
+#include <libswscale/swscale.h>
+}
+#  endif
+#endif
 
 namespace {
 
@@ -328,21 +350,50 @@ struct GradientDef {
     double x1 = 0, y1 = 0, x2 = 1, y2 = 0;          // linear
     double cx = 0.5, cy = 0.5, r = 0.5, fx = 0.5, fy = 0.5;  // radial
     int spread = 0;                       // 0 pad, 1 reflect, 2 repeat
+    bool extend0 = true, extend1 = true;  // PDF shading Extend
     Mat transform;                        // gradientTransform
     std::vector<std::pair<double, Color>> stops;
 };
+struct XmlNode;  // fwd (SVG pattern reference)
+struct TileImage {  // straight-alpha RGBA tile for pattern fills
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+};
 struct PaintSpec {
-    enum Kind { None, Solid, Gradient } kind = None;
+    enum Kind { None, Solid, Gradient, Pattern } kind = None;
     Color color;
     std::shared_ptr<GradientDef> grad;
+    const XmlNode* patternNode = nullptr;  // SVG <pattern> (kind == Pattern)
 };
 struct Paint {  // resolved against a CTM + bbox, ready to sample in device px
     PaintSpec::Kind kind = PaintSpec::None;
     Color color;
     std::shared_ptr<GradientDef> grad;
     Mat devToGrad;
+    // Pattern fill: tile sampled with wraparound; devToTile maps device px
+    // to tile px. useTint: tile alpha modulates `color` (uncolored pattern).
+    std::shared_ptr<TileImage> tile;
+    Mat devToTile;
+    bool useTint = false;
+    bool tileClamp = false;  // clamp instead of wrap (function shading)
     Color at(double dx, double dy) const {
         if (kind == PaintSpec::Solid) return color;
+        if (kind == PaintSpec::Pattern && tile && tile->w > 0 && tile->h > 0) {
+            Pt t = devToTile.apply({dx, dy});
+            long tx = (long)std::floor(t.x), ty = (long)std::floor(t.y);
+            int ix, iy;
+            if (tileClamp) {
+                ix = (int)std::min<long>(tile->w - 1, std::max<long>(0, tx));
+                iy = (int)std::min<long>(tile->h - 1, std::max<long>(0, ty));
+            } else {
+                ix = (int)(((tx % tile->w) + tile->w) % tile->w);
+                iy = (int)(((ty % tile->h) + tile->h) % tile->h);
+            }
+            const uint8_t* px = &tile->rgba[((size_t)iy * tile->w + ix) * 4];
+            if (useTint)
+                return Color{color.r, color.g, color.b, color.a * px[3] / 255.0};
+            return Color{px[0] / 255.0, px[1] / 255.0, px[2] / 255.0, px[3] / 255.0};
+        }
         if (kind != PaintSpec::Gradient || !grad || grad->stops.empty()) return Color{0, 0, 0, 0};
         Pt p = devToGrad.apply({dx, dy});
         double t;
@@ -369,6 +420,10 @@ struct Paint {  // resolved against a CTM + bbox, ready to sample in device px
                     t = std::max(t1, t2);
                 }
             }
+        }
+        if (grad->spread == 0) {
+            if (t < 0 && !grad->extend0) return Color{0, 0, 0, 0};
+            if (t > 1 && !grad->extend1) return Color{0, 0, 0, 0};
         }
         if (grad->spread == 1) {  // reflect
             t = std::fmod(std::fabs(t), 2.0);
@@ -655,6 +710,20 @@ struct Canvas {
                 const uint8_t* s = rgba + ((size_t)sy * iw + sx) * 4;
                 blendPx(x, y, Color{s[0] / 255.0, s[1] / 255.0, s[2] / 255.0, s[3] / 255.0}, alphaScale);
             }
+        }
+    }
+    // Composite another canvas (same W/H/SS, premultiplied) over this one.
+    void compositeFrom(const Canvas& src, double alphaScale) {
+        if (src.px.size() != px.size() || alphaScale <= 0) return;
+        for (size_t i = 0; i < px.size(); i += 4) {
+            double k = alphaScale;
+            if (!clip.empty()) k *= clip[i / 4] / 255.0;
+            double sa = src.px[i + 3] / 255.0 * k;
+            if (sa <= 0) continue;
+            double inv = 1 - sa;
+            for (int c = 0; c < 3; ++c)
+                px[i + c] = (uint8_t)std::lround(src.px[i + c] * k + px[i + c] * inv);
+            px[i + 3] = (uint8_t)std::lround(sa * 255 + px[i + 3] * inv);
         }
     }
     void finish(StarRasterImage& out) const {
@@ -1270,6 +1339,973 @@ void resolveSize(int reqW, int reqH, double intrinsicW, double intrinsicH,
     outH = (int)clampd(std::lround(h), 1, 8192);
 }
 
+// ---------------------------------------------------------------- crypto
+// MD5 / SHA-256 / SHA-384 / SHA-512 / RC4 / AES for the PDF Standard
+// security handler. Straightforward reference implementations.
+struct Md5 {
+    uint32_t a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
+    uint64_t len = 0;
+    uint8_t buf[64];
+    size_t bufLen = 0;
+    static uint32_t rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
+    void block(const uint8_t* p) {
+        static const uint32_t K[64] = {
+            0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+            0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+            0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+            0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+            0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+            0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+            0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+            0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+            0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+            0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+            0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+        static const int S[64] = {
+            7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+            5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+            4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+            6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i)
+            m[i] = (uint32_t)p[i * 4] | ((uint32_t)p[i * 4 + 1] << 8) |
+                   ((uint32_t)p[i * 4 + 2] << 16) | ((uint32_t)p[i * 4 + 3] << 24);
+        uint32_t A = a, B = b, C = c, D = d;
+        for (int i = 0; i < 64; ++i) {
+            uint32_t F;
+            int g;
+            if (i < 16) { F = (B & C) | (~B & D); g = i; }
+            else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+            else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+            else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+            F += A + K[i] + m[g];
+            A = D; D = C; C = B;
+            B += rol(F, S[i]);
+        }
+        a += A; b += B; c += C; d += D;
+    }
+    void update(const uint8_t* p, size_t n) {
+        len += n;
+        while (n) {
+            size_t take = std::min(n, 64 - bufLen);
+            std::memcpy(buf + bufLen, p, take);
+            bufLen += take; p += take; n -= take;
+            if (bufLen == 64) { block(buf); bufLen = 0; }
+        }
+    }
+    std::vector<uint8_t> finish() {
+        uint64_t bits = len * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (bufLen != 56) update(&zero, 1);
+        uint8_t lenBuf[8];
+        for (int i = 0; i < 8; ++i) lenBuf[i] = (uint8_t)(bits >> (8 * i));
+        // update() would change len; feed manually
+        std::memcpy(buf + 56, lenBuf, 8);
+        block(buf);
+        std::vector<uint8_t> out(16);
+        uint32_t h[4] = {a, b, c, d};
+        for (int i = 0; i < 4; ++i)
+            for (int k = 0; k < 4; ++k) out[i * 4 + k] = (uint8_t)(h[i] >> (8 * k));
+        return out;
+    }
+};
+std::vector<uint8_t> md5Of(const uint8_t* d, size_t n) {
+    Md5 m; m.update(d, n); return m.finish();
+}
+std::vector<uint8_t> md5Of(const std::vector<uint8_t>& v) {
+    return md5Of(v.data(), v.size());
+}
+
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                     0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    uint64_t len = 0;
+    uint8_t buf[64];
+    size_t bufLen = 0;
+    static uint32_t rotr(uint32_t v, int n) { return (v >> n) | (v << (32 - n)); }
+    void block(const uint8_t* p) {
+        static const uint32_t K[64] = {
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+            0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+            0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+            0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+            0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+            0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+            0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+            0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+            0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+                   ((uint32_t)p[i * 4 + 2] << 8) | p[i * 4 + 3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+    }
+    void update(const uint8_t* p, size_t n) {
+        len += n;
+        while (n) {
+            size_t take = std::min(n, 64 - bufLen);
+            std::memcpy(buf + bufLen, p, take);
+            bufLen += take; p += take; n -= take;
+            if (bufLen == 64) { block(buf); bufLen = 0; }
+        }
+    }
+    std::vector<uint8_t> finish() {
+        uint64_t bits = len * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (bufLen != 56) update(&zero, 1);
+        for (int i = 7; i >= 0; --i) buf[56 + (7 - i)] = (uint8_t)(bits >> (8 * i));
+        block(buf);
+        std::vector<uint8_t> out(32);
+        for (int i = 0; i < 8; ++i)
+            for (int k = 0; k < 4; ++k) out[i * 4 + k] = (uint8_t)(h[i] >> (24 - 8 * k));
+        return out;
+    }
+};
+struct Sha512 {
+    uint64_t h[8];
+    bool is384;
+    uint64_t len = 0;
+    uint8_t buf[128];
+    size_t bufLen = 0;
+    explicit Sha512(bool use384) : is384(use384) {
+        static const uint64_t h512[8] = {
+            0x6a09e667f3bcc908ULL,0xbb67ae8584caa73bULL,0x3c6ef372fe94f82bULL,
+            0xa54ff53a5f1d36f1ULL,0x510e527fade682d1ULL,0x9b05688c2b3e6c1fULL,
+            0x1f83d9abfb41bd6bULL,0x5be0cd19137e2179ULL};
+        static const uint64_t h384[8] = {
+            0xcbbb9d5dc1059ed8ULL,0x629a292a367cd507ULL,0x9159015a3070dd17ULL,
+            0x152fecd8f70e5939ULL,0x67332667ffc00b31ULL,0x8eb44a8768581511ULL,
+            0xdb0c2e0d64f98fa7ULL,0x47b5481dbefa4fa4ULL};
+        std::memcpy(h, use384 ? h384 : h512, sizeof(h));
+    }
+    static uint64_t rotr(uint64_t v, int n) { return (v >> n) | (v << (64 - n)); }
+    void block(const uint8_t* p) {
+        static const uint64_t K[80] = {
+            0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,
+            0xe9b5dba58189dbbcULL,0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,
+            0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,0xd807aa98a3030242ULL,
+            0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,
+            0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,
+            0xc19bf174cf692694ULL,0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,
+            0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,0x2de92c6f592b0275ULL,
+            0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
+            0x983e5152ee66dfabULL,0xa831c66d2db43210ULL,0xb00327c898fb213fULL,
+            0xbf597fc7beef0ee4ULL,0xc6e00bf33da88fc2ULL,0xd5a79147930aa725ULL,
+            0x06ca6351e003826fULL,0x142929670a0e6e70ULL,0x27b70a8546d22ffcULL,
+            0x2e1b21385c26c926ULL,0x4d2c6dfc5ac42aedULL,0x53380d139d95b3dfULL,
+            0x650a73548baf63deULL,0x766a0abb3c77b2a8ULL,0x81c2c92e47edaee6ULL,
+            0x92722c851482353bULL,0xa2bfe8a14cf10364ULL,0xa81a664bbc423001ULL,
+            0xc24b8b70d0f89791ULL,0xc76c51a30654be30ULL,0xd192e819d6ef5218ULL,
+            0xd69906245565a910ULL,0xf40e35855771202aULL,0x106aa07032bbd1b8ULL,
+            0x19a4c116b8d2d0c8ULL,0x1e376c085141ab53ULL,0x2748774cdf8eeb99ULL,
+            0x34b0bcb5e19b48a8ULL,0x391c0cb3c5c95a63ULL,0x4ed8aa4ae3418acbULL,
+            0x5b9cca4f7763e373ULL,0x682e6ff3d6b2b8a3ULL,0x748f82ee5defb2fcULL,
+            0x78a5636f43172f60ULL,0x84c87814a1f0ab72ULL,0x8cc702081a6439ecULL,
+            0x90befffa23631e28ULL,0xa4506cebde82bde9ULL,0xbef9a3f7b2c67915ULL,
+            0xc67178f2e372532bULL,0xca273eceea26619cULL,0xd186b8c721c0c207ULL,
+            0xeada7dd6cde0eb1eULL,0xf57d4f7fee6ed178ULL,0x06f067aa72176fbaULL,
+            0x0a637dc5a2c898a6ULL,0x113f9804bef90daeULL,0x1b710b35131c471bULL,
+            0x28db77f523047d84ULL,0x32caab7b40c72493ULL,0x3c9ebe0a15c9bebcULL,
+            0x431d67c49c100d4cULL,0x4cc5d4becb3e42b6ULL,0x597f299cfc657e2aULL,
+            0x5fcb6fab3ad6faecULL,0x6c44198c4a475817ULL};
+        uint64_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = 0;
+            for (int k = 0; k < 8; ++k) w[i] = (w[i] << 8) | p[i * 8 + k];
+        }
+        for (int i = 16; i < 80; ++i) {
+            uint64_t s0 = rotr(w[i - 15], 1) ^ rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            uint64_t s1 = rotr(w[i - 2], 19) ^ rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint64_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 80; ++i) {
+            uint64_t S1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41);
+            uint64_t ch = (e & f) ^ (~e & g);
+            uint64_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint64_t S0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39);
+            uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+    }
+    void update(const uint8_t* p, size_t n) {
+        len += n;
+        while (n) {
+            size_t take = std::min(n, 128 - bufLen);
+            std::memcpy(buf + bufLen, p, take);
+            bufLen += take; p += take; n -= take;
+            if (bufLen == 128) { block(buf); bufLen = 0; }
+        }
+    }
+    std::vector<uint8_t> finish() {
+        uint64_t bits = len * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (bufLen != 112) update(&zero, 1);
+        std::memset(buf + 112, 0, 8);
+        for (int i = 0; i < 8; ++i) buf[120 + i] = (uint8_t)(bits >> (56 - 8 * i));
+        block(buf);
+        int outLen = is384 ? 48 : 64;
+        std::vector<uint8_t> out(outLen);
+        for (int i = 0; i < outLen; ++i)
+            out[i] = (uint8_t)(h[i / 8] >> (56 - 8 * (i % 8)));
+        return out;
+    }
+};
+// which: 256, 384, 512
+std::vector<uint8_t> sha2Of(int which, const uint8_t* d, size_t n) {
+    if (which == 256) { Sha256 s; s.update(d, n); return s.finish(); }
+    Sha512 s(which == 384); s.update(d, n); return s.finish();
+}
+std::vector<uint8_t> sha2Of(int which, const std::vector<uint8_t>& v) {
+    return sha2Of(which, v.data(), v.size());
+}
+void rc4Crypt(const uint8_t* key, size_t keyLen, uint8_t* data, size_t n) {
+    uint8_t s[256];
+    for (int i = 0; i < 256; ++i) s[i] = (uint8_t)i;
+    int j = 0;
+    for (int i = 0; i < 256; ++i) {
+        j = (j + s[i] + key[i % keyLen]) & 0xFF;
+        std::swap(s[i], s[j]);
+    }
+    int a = 0, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + 1) & 0xFF;
+        b = (b + s[a]) & 0xFF;
+        std::swap(s[a], s[b]);
+        data[i] ^= s[(s[a] + s[b]) & 0xFF];
+    }
+}
+// AES (128/192/256) block encrypt/decrypt + CBC with PKCS#7 padding.
+struct Aes {
+    uint8_t roundKeys[240];
+    int rounds = 0;
+    static const uint8_t sbox[256];
+    static const uint8_t invSbox[256];
+    bool init(const uint8_t* key, size_t keyLen) {
+        int nk = (int)keyLen / 4;
+        if (nk != 4 && nk != 6 && nk != 8) return false;
+        rounds = nk + 6;
+        std::memcpy(roundKeys, key, keyLen);
+        static const uint8_t rcon[11] = {0,1,2,4,8,16,32,64,128,27,54};
+        int words = 4 * (rounds + 1);
+        for (int i = nk; i < words; ++i) {
+            uint8_t t[4];
+            std::memcpy(t, roundKeys + (i - 1) * 4, 4);
+            if (i % nk == 0) {
+                uint8_t rot = t[0];
+                t[0] = sbox[t[1]] ^ rcon[i / nk];
+                t[1] = sbox[t[2]];
+                t[2] = sbox[t[3]];
+                t[3] = sbox[rot];
+            } else if (nk > 6 && i % nk == 4) {
+                for (int k = 0; k < 4; ++k) t[k] = sbox[t[k]];
+            }
+            for (int k = 0; k < 4; ++k)
+                roundKeys[i * 4 + k] = roundKeys[(i - nk) * 4 + k] ^ t[k];
+        }
+        return true;
+    }
+    static uint8_t xtime(uint8_t v) { return (uint8_t)((v << 1) ^ ((v & 0x80) ? 0x1B : 0)); }
+    static uint8_t mul(uint8_t a, uint8_t b) {
+        uint8_t r = 0;
+        while (b) {
+            if (b & 1) r ^= a;
+            a = xtime(a);
+            b >>= 1;
+        }
+        return r;
+    }
+    void encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t st[16];
+        for (int i = 0; i < 16; ++i) st[i] = in[i] ^ roundKeys[i];
+        for (int round = 1; round <= rounds; ++round) {
+            for (int i = 0; i < 16; ++i) st[i] = sbox[st[i]];
+            uint8_t tmp[16];
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col)
+                    tmp[col * 4 + row] = st[((col + row) % 4) * 4 + row];
+            std::memcpy(st, tmp, 16);
+            if (round < rounds) {
+                for (int col = 0; col < 4; ++col) {
+                    uint8_t* s = st + col * 4;
+                    uint8_t a0=s[0],a1=s[1],a2=s[2],a3=s[3];
+                    s[0] = mul(a0,2) ^ mul(a1,3) ^ a2 ^ a3;
+                    s[1] = a0 ^ mul(a1,2) ^ mul(a2,3) ^ a3;
+                    s[2] = a0 ^ a1 ^ mul(a2,2) ^ mul(a3,3);
+                    s[3] = mul(a0,3) ^ a1 ^ a2 ^ mul(a3,2);
+                }
+            }
+            for (int i = 0; i < 16; ++i) st[i] ^= roundKeys[round * 16 + i];
+        }
+        std::memcpy(out, st, 16);
+    }
+    void decryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t st[16];
+        for (int i = 0; i < 16; ++i) st[i] = in[i] ^ roundKeys[rounds * 16 + i];
+        for (int round = rounds - 1; round >= 0; --round) {
+            uint8_t tmp[16];
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col)
+                    tmp[col * 4 + row] = st[((col - row + 4) % 4) * 4 + row];
+            for (int i = 0; i < 16; ++i) st[i] = invSbox[tmp[i]];
+            for (int i = 0; i < 16; ++i) st[i] ^= roundKeys[round * 16 + i];
+            if (round > 0) {
+                for (int col = 0; col < 4; ++col) {
+                    uint8_t* s = st + col * 4;
+                    uint8_t a0=s[0],a1=s[1],a2=s[2],a3=s[3];
+                    s[0] = mul(a0,14) ^ mul(a1,11) ^ mul(a2,13) ^ mul(a3,9);
+                    s[1] = mul(a0,9) ^ mul(a1,14) ^ mul(a2,11) ^ mul(a3,13);
+                    s[2] = mul(a0,13) ^ mul(a1,9) ^ mul(a2,14) ^ mul(a3,11);
+                    s[3] = mul(a0,11) ^ mul(a1,13) ^ mul(a2,9) ^ mul(a3,14);
+                }
+            }
+        }
+        std::memcpy(out, st, 16);
+    }
+};
+const uint8_t Aes::sbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16};
+const uint8_t Aes::invSbox[256] = {
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d};
+// CBC decrypt; data length must be a multiple of 16. Strips PKCS#7 when valid.
+bool aesCbcDecrypt(const uint8_t* key, size_t keyLen, const uint8_t iv[16],
+                   const uint8_t* data, size_t n, std::vector<uint8_t>& out,
+                   bool stripPadding = true) {
+    if (n == 0 || n % 16 != 0) return false;
+    Aes aes;
+    if (!aes.init(key, keyLen)) return false;
+    out.assign(n, 0);
+    uint8_t prev[16];
+    std::memcpy(prev, iv, 16);
+    for (size_t off = 0; off < n; off += 16) {
+        uint8_t block[16];
+        aes.decryptBlock(data + off, block);
+        for (int i = 0; i < 16; ++i) out[off + i] = block[i] ^ prev[i];
+        std::memcpy(prev, data + off, 16);
+    }
+    if (stripPadding && !out.empty()) {
+        int pad = out.back();
+        if (pad >= 1 && pad <= 16 && (size_t)pad <= out.size()) {
+            bool ok = true;
+            for (int i = 0; i < pad; ++i)
+                if (out[out.size() - 1 - i] != pad) ok = false;
+            if (ok) out.resize(out.size() - pad);
+        }
+    }
+    return true;
+}
+std::vector<uint8_t> aesCbcEncrypt(const uint8_t* key, size_t keyLen,
+                                   const uint8_t iv[16],
+                                   const uint8_t* data, size_t n,
+                                   bool addPadding = true) {
+    Aes aes;
+    std::vector<uint8_t> out;
+    if (!aes.init(key, keyLen)) return out;
+    std::vector<uint8_t> padded(data, data + n);
+    if (addPadding) {
+        int pad = 16 - (int)(n % 16);
+        padded.insert(padded.end(), pad, (uint8_t)pad);
+    } else if (n % 16 != 0) return out;
+    out.assign(padded.size(), 0);
+    uint8_t prev[16];
+    std::memcpy(prev, iv, 16);
+    for (size_t off = 0; off < padded.size(); off += 16) {
+        uint8_t block[16];
+        for (int i = 0; i < 16; ++i) block[i] = padded[off + i] ^ prev[i];
+        aes.encryptBlock(block, out.data() + off);
+        std::memcpy(prev, out.data() + off, 16);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- raster decode
+// PNG / GIF / BMP decoding for SVG <image> (JPEG via FFmpeg below).
+struct DecodedImage {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;  // straight alpha
+};
+bool decodePng(const uint8_t* d, size_t n, DecodedImage& out) {
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (n < 8 || std::memcmp(d, sig, 8) != 0) return false;
+    int w = 0, h = 0, bitDepth = 8, colorType = 6, interlace = 0;
+    std::vector<uint8_t> idat, plte, trns;
+    size_t p = 8;
+    while (p + 12 <= n) {
+        uint32_t len = ((uint32_t)d[p] << 24) | ((uint32_t)d[p + 1] << 16) |
+                       ((uint32_t)d[p + 2] << 8) | d[p + 3];
+        if (p + 12 + len > n) break;
+        const uint8_t* chunk = d + p + 8;
+        std::string type((const char*)d + p + 4, 4);
+        if (type == "IHDR" && len >= 13) {
+            w = (int)(((uint32_t)chunk[0] << 24) | ((uint32_t)chunk[1] << 16) |
+                      ((uint32_t)chunk[2] << 8) | chunk[3]);
+            h = (int)(((uint32_t)chunk[4] << 24) | ((uint32_t)chunk[5] << 16) |
+                      ((uint32_t)chunk[6] << 8) | chunk[7]);
+            bitDepth = chunk[8];
+            colorType = chunk[9];
+            interlace = chunk[12];
+        } else if (type == "PLTE") plte.assign(chunk, chunk + len);
+        else if (type == "tRNS") trns.assign(chunk, chunk + len);
+        else if (type == "IDAT") idat.insert(idat.end(), chunk, chunk + len);
+        else if (type == "IEND") break;
+        p += 12 + len;
+    }
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || idat.empty()) return false;
+    int channels = colorType == 0 ? 1 : colorType == 2 ? 3 : colorType == 3 ? 1
+                   : colorType == 4 ? 2 : colorType == 6 ? 4 : 0;
+    if (!channels) return false;
+    std::vector<uint8_t> raw;
+    if (!inflateZlibOrRaw(idat.data(), idat.size(), raw)) return false;
+    out.w = w; out.h = h;
+    out.rgba.assign((size_t)w * h * 4, 0);
+    // Adam7 pass geometry.
+    static const int passX[7] = {0, 4, 0, 2, 0, 1, 0};
+    static const int passY[7] = {0, 0, 4, 0, 2, 0, 1};
+    static const int passDX[7] = {8, 8, 4, 4, 2, 2, 1};
+    static const int passDY[7] = {8, 8, 8, 4, 4, 2, 2};
+    int passes = interlace == 1 ? 7 : 1;
+    size_t pos = 0;
+    int bpp = std::max(1, channels * bitDepth / 8);
+    for (int pass = 0; pass < passes; ++pass) {
+        int pw = interlace == 1 ? (w - passX[pass] + passDX[pass] - 1) / passDX[pass] : w;
+        int ph = interlace == 1 ? (h - passY[pass] + passDY[pass] - 1) / passDY[pass] : h;
+        if (pw <= 0 || ph <= 0) continue;
+        size_t rowBytes = ((size_t)pw * channels * bitDepth + 7) / 8;
+        std::vector<uint8_t> prev(rowBytes, 0);
+        for (int y = 0; y < ph; ++y) {
+            if (pos + 1 + rowBytes > raw.size()) return false;
+            int filter = raw[pos++];
+            std::vector<uint8_t> row(raw.begin() + pos, raw.begin() + pos + rowBytes);
+            pos += rowBytes;
+            for (size_t i = 0; i < rowBytes; ++i) {
+                int a = i >= (size_t)bpp ? row[i - bpp] : 0;
+                int b = prev[i];
+                int c = i >= (size_t)bpp ? prev[i - bpp] : 0;
+                int v = row[i];
+                switch (filter) {
+                    case 0: break;
+                    case 1: v += a; break;
+                    case 2: v += b; break;
+                    case 3: v += (a + b) / 2; break;
+                    case 4: {
+                        int pp = a + b - c;
+                        int pa = std::abs(pp - a), pb = std::abs(pp - b),
+                            pc = std::abs(pp - c);
+                        v += (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                        break;
+                    }
+                    default: return false;
+                }
+                row[i] = (uint8_t)v;
+            }
+            prev = row;
+            int outY = interlace == 1 ? passY[pass] + y * passDY[pass] : y;
+            auto sample = [&](int x, int comp) -> int {
+                size_t bitPos = ((size_t)x * channels + comp) * bitDepth;
+                size_t bytePos = bitPos / 8;
+                if (bytePos >= row.size()) return 0;
+                if (bitDepth == 8) return row[bytePos];
+                if (bitDepth == 16) return row[bytePos];  // high byte
+                int shift = 8 - bitDepth - (int)(bitPos % 8);
+                int v = (row[bytePos] >> shift) & ((1 << bitDepth) - 1);
+                return v * 255 / ((1 << bitDepth) - 1);
+            };
+            for (int x = 0; x < pw; ++x) {
+                int outX = interlace == 1 ? passX[pass] + x * passDX[pass] : x;
+                uint8_t* px = &out.rgba[((size_t)outY * w + outX) * 4];
+                if (colorType == 0) {
+                    int g = sample(x, 0);
+                    px[0] = px[1] = px[2] = (uint8_t)g;
+                    px[3] = 255;
+                    if (trns.size() >= 2) {
+                        int tv = (trns[0] << 8) | trns[1];
+                        int rawV = bitDepth == 16 ? g : g * ((1 << bitDepth) - 1) / 255;
+                        if (rawV == tv) px[3] = 0;
+                    }
+                } else if (colorType == 2) {
+                    px[0] = (uint8_t)sample(x, 0);
+                    px[1] = (uint8_t)sample(x, 1);
+                    px[2] = (uint8_t)sample(x, 2);
+                    px[3] = 255;
+                    if (trns.size() >= 6 && bitDepth == 8) {
+                        if (px[0] == trns[1] && px[1] == trns[3] && px[2] == trns[5])
+                            px[3] = 0;
+                    }
+                } else if (colorType == 3) {
+                    int idx = bitDepth == 8 ? sample(x, 0)
+                                            : sample(x, 0) * ((1 << bitDepth) - 1) / 255;
+                    if (idx * 3 + 2 < (int)plte.size()) {
+                        px[0] = plte[idx * 3];
+                        px[1] = plte[idx * 3 + 1];
+                        px[2] = plte[idx * 3 + 2];
+                    }
+                    px[3] = idx < (int)trns.size() ? trns[idx] : 255;
+                } else if (colorType == 4) {
+                    int g = sample(x, 0);
+                    px[0] = px[1] = px[2] = (uint8_t)g;
+                    px[3] = (uint8_t)sample(x, 1);
+                } else {
+                    px[0] = (uint8_t)sample(x, 0);
+                    px[1] = (uint8_t)sample(x, 1);
+                    px[2] = (uint8_t)sample(x, 2);
+                    px[3] = (uint8_t)sample(x, 3);
+                }
+            }
+        }
+    }
+    return true;
+}
+bool decodeGif(const uint8_t* d, size_t n, DecodedImage& out) {
+    if (n < 13 || std::memcmp(d, "GIF8", 4) != 0) return false;
+    auto u16le = [&](size_t o) { return d[o] | (d[o + 1] << 8); };
+    int w = u16le(6), h = u16le(8);
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return false;
+    uint8_t packed = d[10];
+    size_t p = 13;
+    std::vector<std::array<uint8_t, 3>> gct;
+    if (packed & 0x80) {
+        int count = 1 << ((packed & 7) + 1);
+        for (int i = 0; i < count && p + 3 <= n; ++i, p += 3)
+            gct.push_back({d[p], d[p + 1], d[p + 2]});
+    }
+    int transIdx = -1;
+    while (p < n) {
+        uint8_t marker = d[p++];
+        if (marker == 0x21) {  // extension
+            if (p >= n) break;
+            uint8_t label = d[p++];
+            if (label == 0xF9 && p < n) {  // graphic control
+                int blockLen = d[p];
+                if (blockLen >= 4 && p + 1 + blockLen <= n) {
+                    if (d[p + 1] & 1) transIdx = d[p + 4];
+                }
+            }
+            while (p < n) {
+                int blockLen = d[p++];
+                if (blockLen == 0) break;
+                p += blockLen;
+            }
+        } else if (marker == 0x2C) {  // image descriptor
+            if (p + 9 > n) return false;
+            int iw = u16le(p + 4), ih = u16le(p + 6);
+            uint8_t ipacked = d[p + 8];
+            p += 9;
+            std::vector<std::array<uint8_t, 3>> ct = gct;
+            if (ipacked & 0x80) {
+                int count = 1 << ((ipacked & 7) + 1);
+                ct.clear();
+                for (int i = 0; i < count && p + 3 <= n; ++i, p += 3)
+                    ct.push_back({d[p], d[p + 1], d[p + 2]});
+            }
+            bool interlaced = (ipacked & 0x40) != 0;
+            if (p >= n) return false;
+            int minCode = d[p++];
+            // Gather sub-blocks.
+            std::vector<uint8_t> data;
+            while (p < n) {
+                int blockLen = d[p++];
+                if (blockLen == 0) break;
+                if (p + blockLen > n) break;
+                data.insert(data.end(), d + p, d + p + blockLen);
+                p += blockLen;
+            }
+            // LZW decode.
+            std::vector<uint8_t> indices;
+            int clear = 1 << minCode, eoi = clear + 1;
+            size_t bitPos = 0;
+            auto readCode = [&](int width) -> int {
+                if (bitPos + width > data.size() * 8) return -1;
+                int v = 0;
+                for (int i = 0; i < width; ++i) {
+                    size_t bp = bitPos + i;
+                    v |= ((data[bp / 8] >> (bp % 8)) & 1) << i;
+                }
+                bitPos += width;
+                return v;
+            };
+            std::vector<std::vector<uint8_t>> table;
+            auto reset = [&]() {
+                table.assign(eoi + 1, {});
+                for (int i = 0; i < clear; ++i) table[i] = {(uint8_t)i};
+            };
+            reset();
+            int width = minCode + 1;
+            std::vector<uint8_t> prev;
+            for (;;) {
+                int code = readCode(width);
+                if (code < 0 || code == eoi) break;
+                if (code == clear) { reset(); width = minCode + 1; prev.clear(); continue; }
+                std::vector<uint8_t> entry;
+                if (code < (int)table.size() && !table[code].empty()) entry = table[code];
+                else if (code == (int)table.size() && !prev.empty()) {
+                    entry = prev;
+                    entry.push_back(prev[0]);
+                } else break;
+                indices.insert(indices.end(), entry.begin(), entry.end());
+                if (!prev.empty() && table.size() < 4096) {
+                    std::vector<uint8_t> added = prev;
+                    added.push_back(entry[0]);
+                    table.push_back(added);
+                    if ((int)table.size() == (1 << width) && width < 12) ++width;
+                }
+                prev = entry;
+                if (indices.size() > (size_t)iw * ih * 2) break;
+            }
+            out.w = iw; out.h = ih;
+            out.rgba.assign((size_t)iw * ih * 4, 0);
+            static const int startRow[4] = {0, 4, 2, 1};
+            static const int rowStep[4] = {8, 8, 4, 2};
+            size_t idx = 0;
+            for (int pass = 0; pass < (interlaced ? 4 : 1); ++pass) {
+                for (int y = interlaced ? startRow[pass] : 0; y < ih;
+                     y += interlaced ? rowStep[pass] : 1) {
+                    for (int x = 0; x < iw; ++x, ++idx) {
+                        if (idx >= indices.size()) return true;
+                        int ci = indices[idx];
+                        uint8_t* px = &out.rgba[((size_t)y * iw + x) * 4];
+                        if (ci < (int)ct.size()) {
+                            px[0] = ct[ci][0]; px[1] = ct[ci][1]; px[2] = ct[ci][2];
+                        }
+                        px[3] = ci == transIdx ? 0 : 255;
+                    }
+                }
+            }
+            return true;  // first frame only
+        } else if (marker == 0x3B) break;
+        else break;
+    }
+    return false;
+}
+bool decodeBmp(const uint8_t* d, size_t n, DecodedImage& out) {
+    if (n < 54 || d[0] != 'B' || d[1] != 'M') return false;
+    auto u32le = [&](size_t o) {
+        return (uint32_t)d[o] | ((uint32_t)d[o + 1] << 8) |
+               ((uint32_t)d[o + 2] << 16) | ((uint32_t)d[o + 3] << 24);
+    };
+    auto u16le = [&](size_t o) { return d[o] | (d[o + 1] << 8); };
+    size_t dataOff = u32le(10);
+    int headerSize = (int)u32le(14);
+    if (headerSize < 40) return false;
+    int w = (int)u32le(18);
+    int hRaw = (int)u32le(22);
+    int bpp = u16le(28);
+    uint32_t compression = u32le(30);
+    if (w <= 0 || hRaw == 0 || w > 32768 || std::abs(hRaw) > 32768) return false;
+    if (compression != 0 && compression != 3) return false;  // BI_RGB / BI_BITFIELDS
+    if (bpp != 8 && bpp != 24 && bpp != 32) return false;
+    int h = std::abs(hRaw);
+    bool topDown = hRaw < 0;
+    out.w = w; out.h = h;
+    out.rgba.assign((size_t)w * h * 4, 0);
+    size_t rowBytes = ((size_t)w * bpp + 31) / 32 * 4;
+    size_t paletteOff = 14 + headerSize;
+    for (int y = 0; y < h; ++y) {
+        int srcY = topDown ? y : h - 1 - y;
+        size_t rowOff = dataOff + (size_t)srcY * rowBytes;
+        for (int x = 0; x < w; ++x) {
+            uint8_t* px = &out.rgba[((size_t)y * w + x) * 4];
+            px[3] = 255;
+            if (bpp == 24 && rowOff + x * 3 + 2 < n) {
+                px[0] = d[rowOff + x * 3 + 2];
+                px[1] = d[rowOff + x * 3 + 1];
+                px[2] = d[rowOff + x * 3];
+            } else if (bpp == 32 && rowOff + x * 4 + 3 < n) {
+                px[0] = d[rowOff + x * 4 + 2];
+                px[1] = d[rowOff + x * 4 + 1];
+                px[2] = d[rowOff + x * 4];
+                px[3] = d[rowOff + x * 4 + 3];
+            } else if (bpp == 8 && rowOff + x < n) {
+                int idx = d[rowOff + x];
+                size_t po = paletteOff + idx * 4;
+                if (po + 2 < n) {
+                    px[0] = d[po + 2]; px[1] = d[po + 1]; px[2] = d[po];
+                }
+            }
+        }
+    }
+    return true;
+}
+std::vector<uint8_t> base64Decode(const std::string& s) {
+    std::vector<uint8_t> out;
+    int val = 0, bits = -8;
+    for (char ch : s) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '+') v = 62;
+        else if (ch == '/') v = 63;
+        else if (ch == '=') break;
+        else continue;
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((uint8_t)(val >> bits));
+            val &= (1 << bits) - 1;
+            bits -= 8;
+        }
+    }
+    return out;
+}
+std::string base64Encode(const uint8_t* d, size_t n) {
+    static const char* tbl =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < n; i += 3) {
+        int rem = (int)std::min<size_t>(3, n - i);
+        uint32_t v = (uint32_t)d[i] << 16;
+        if (rem > 1) v |= (uint32_t)d[i + 1] << 8;
+        if (rem > 2) v |= d[i + 2];
+        out += tbl[(v >> 18) & 63];
+        out += tbl[(v >> 12) & 63];
+        out += rem > 1 ? tbl[(v >> 6) & 63] : '=';
+        out += rem > 2 ? tbl[v & 63] : '=';
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- FFmpeg images
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+bool ffmpegDecodeImage(const uint8_t* d, size_t n, AVCodecID codecId,
+                       DecodedImage& out, std::string& err) {
+    const AVCodec* codec = avcodec_find_decoder(codecId);
+    if (!codec) { err = "decoder not available"; return false; }
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    if (!ctx) { err = "alloc failed"; return false; }
+    struct Guard {
+        AVCodecContext* ctx;
+        AVPacket* pkt = av_packet_alloc();
+        AVFrame* frame = av_frame_alloc();
+        ~Guard() {
+            avcodec_free_context(&ctx);
+            av_packet_free(&pkt);
+            av_frame_free(&frame);
+        }
+    } guard{ctx};
+    ctx->thread_count = 1;
+    if (avcodec_open2(ctx, codec, nullptr) < 0) { err = "open failed"; return false; }
+    // Packet data must be padded; copy into a padded buffer.
+    std::vector<uint8_t> padded(n + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    std::memcpy(padded.data(), d, n);
+    guard.pkt->data = padded.data();
+    guard.pkt->size = (int)n;
+    if (avcodec_send_packet(ctx, guard.pkt) < 0) { err = "send failed"; return false; }
+    if (avcodec_receive_frame(ctx, guard.frame) < 0) {
+        // Some decoders need a flush packet.
+        avcodec_send_packet(ctx, nullptr);
+        if (avcodec_receive_frame(ctx, guard.frame) < 0) {
+            err = "decode failed";
+            return false;
+        }
+    }
+    AVFrame* frame = guard.frame;
+    int w = frame->width, h = frame->height;
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) { err = "bad size"; return false; }
+    out.w = w; out.h = h;
+    out.rgba.assign((size_t)w * h * 4, 0);
+    SwsContext* sws = sws_getContext(w, h, (AVPixelFormat)frame->format, w, h,
+                                     AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
+                                     nullptr, nullptr);
+    if (!sws) { err = "swscale failed"; return false; }
+    uint8_t* dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
+    int dstStride[4] = {w * 4, 0, 0, 0};
+    sws_scale(sws, frame->data, frame->linesize, 0, h, dst, dstStride);
+    sws_freeContext(sws);
+    // JPEG/TIFF/CCITT have no alpha; if swscale left it all zero, the
+    // source had no alpha channel and the image is opaque.
+    bool anyAlpha = false;
+    for (size_t i = 3; i < out.rgba.size(); i += 4)
+        if (out.rgba[i] != 0) { anyAlpha = true; break; }
+    if (!anyAlpha)
+        for (size_t i = 3; i < out.rgba.size(); i += 4) out.rgba[i] = 255;
+    return true;
+}
+// Encode an RGBA image as JPEG (mjpeg) or JPEG2000 for the self-test.
+bool ffmpegEncodeImage(const DecodedImage& img, AVCodecID codecId,
+                       std::vector<uint8_t>& out, std::string& err) {
+    const AVCodec* codec = avcodec_find_encoder(codecId);
+    if (!codec) { err = "encoder not available"; return false; }
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    if (!ctx) { err = "alloc failed"; return false; }
+    struct Guard {
+        AVCodecContext* ctx;
+        AVPacket* pkt = av_packet_alloc();
+        AVFrame* frame = av_frame_alloc();
+        ~Guard() {
+            avcodec_free_context(&ctx);
+            av_packet_free(&pkt);
+            av_frame_free(&frame);
+        }
+    } guard{ctx};
+    ctx->width = img.w;
+    ctx->height = img.h;
+    ctx->time_base = {1, 25};
+    ctx->framerate = {25, 1};
+    ctx->pix_fmt = codecId == AV_CODEC_ID_JPEG2000 ? AV_PIX_FMT_RGB24
+                                                   : AV_PIX_FMT_YUVJ420P;
+    if (codecId == AV_CODEC_ID_MJPEG) ctx->qmin = ctx->qmax = 2;
+    if (avcodec_open2(ctx, codec, nullptr) < 0) { err = "open failed"; return false; }
+    AVFrame* frame = guard.frame;
+    frame->format = ctx->pix_fmt;
+    frame->width = img.w;
+    frame->height = img.h;
+    if (av_frame_get_buffer(frame, 32) < 0) { err = "frame alloc failed"; return false; }
+    SwsContext* sws = sws_getContext(img.w, img.h, AV_PIX_FMT_RGBA, img.w, img.h,
+                                     ctx->pix_fmt, SWS_BILINEAR, nullptr, nullptr,
+                                     nullptr);
+    if (!sws) { err = "swscale failed"; return false; }
+    const uint8_t* src[4] = {img.rgba.data(), nullptr, nullptr, nullptr};
+    int srcStride[4] = {img.w * 4, 0, 0, 0};
+    sws_scale(sws, src, srcStride, 0, img.h, frame->data, frame->linesize);
+    sws_freeContext(sws);
+    if (avcodec_send_frame(ctx, frame) < 0) { err = "send failed"; return false; }
+    avcodec_send_frame(ctx, nullptr);
+    bool got = false;
+    while (avcodec_receive_packet(ctx, guard.pkt) == 0) {
+        out.insert(out.end(), guard.pkt->data, guard.pkt->data + guard.pkt->size);
+        av_packet_unref(guard.pkt);
+        got = true;
+    }
+    if (!got) err = "encode produced no packet";
+    return got;
+}
+#endif  // STAR_SVG_PDF_HAVE_FFMPEG
+
+// Decode any supported raster image by sniffing (PNG/GIF/BMP/JPEG/JP2).
+bool decodeRasterImage(const uint8_t* d, size_t n, DecodedImage& out,
+                       std::string& err) {
+    if (n >= 8 && d[0] == 137 && d[1] == 'P') {
+        if (decodePng(d, n, out)) return true;
+        err = "PNG decode failed";
+        return false;
+    }
+    if (n >= 4 && std::memcmp(d, "GIF8", 4) == 0) {
+        if (decodeGif(d, n, out)) return true;
+        err = "GIF decode failed";
+        return false;
+    }
+    if (n >= 2 && d[0] == 'B' && d[1] == 'M') {
+        if (decodeBmp(d, n, out)) return true;
+        err = "BMP decode failed";
+        return false;
+    }
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+    if (n >= 2 && d[0] == 0xFF && d[1] == 0xD8)
+        return ffmpegDecodeImage(d, n, AV_CODEC_ID_MJPEG, out, err);
+    if (n >= 12 && std::memcmp(d + 4, "jP  ", 4) == 0)
+        return ffmpegDecodeImage(d, n, AV_CODEC_ID_JPEG2000, out, err);
+    if (n >= 2 && d[0] == 0xFF && d[1] == 0x4F)  // raw JP2 codestream
+        return ffmpegDecodeImage(d, n, AV_CODEC_ID_JPEG2000, out, err);
+#else
+    (void)err;
+#endif
+    err = "unsupported image format";
+    return false;
+}
+
+// ---------------------------------------------------------------- real-font text
+// Outline sink that builds a device-space Path through a transform.
+struct PathSink : starfont::OutlineSink {
+    PathBuilder& pb;
+    Mat mat;  // font design units (y-up) -> user space of pb
+    explicit PathSink(PathBuilder& p) : pb(p) {}
+    Pt map(double x, double y) const { return mat.apply({x, y}); }
+    void moveTo(double x, double y) override { pb.moveTo(map(x, y)); }
+    void lineTo(double x, double y) override { pb.lineTo(map(x, y)); }
+    void quadTo(double cx, double cy, double x, double y) override {
+        pb.quadTo(map(cx, cy), map(x, y));
+    }
+    void cubicTo(double a, double b, double c, double d, double x, double y) override {
+        pb.cubicTo(map(a, b), map(c, d), map(x, y));
+    }
+    void closePath() override { pb.closePath(); }
+};
+// Build the filled outline path for shaped glyphs. `mat` maps em space
+// (x right in ems from the text origin, y up in ems, baseline y=0) into the
+// user space that `ctm` maps to device px. Advances/offsets are in design
+// units; letterSpacingEm is added after every glyph. When advanceOverride
+// is non-empty it supplies per-glyph advances in ems (PDF widths win over
+// font advances). Returns total advance in ems.
+double buildShapedPath(const starfont::Font& font,
+                       const std::vector<starfont::ShapedGlyph>& glyphs,
+                       const Mat& ctm, const Mat& mat, double letterSpacingEm,
+                       const std::vector<double>& advanceOverrideEm, Path& outPath) {
+    PathBuilder pb;
+    pb.ctm = matMul(ctm, mat);
+    double upem = font.unitsPerEm() > 0 ? font.unitsPerEm() : 1000;
+    double penEm = 0;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        const auto& g = glyphs[i];
+        if (g.gid != 0) {
+            PathSink sink(pb);
+            // design units -> em space at pen position
+            sink.mat = matMul(matTranslate(penEm + g.xOffset / upem, g.yOffset / upem),
+                              matScale(1.0 / upem, 1.0 / upem));
+            font.outline(g.gid, sink);
+        }
+        double advEm = i < advanceOverrideEm.size() ? advanceOverrideEm[i]
+                                                    : g.xAdvance / upem;
+        penEm += advEm + letterSpacingEm;
+    }
+    outPath = pb.path;
+    return penEm;
+}
+
 // ---------------------------------------------------------------- XML (SVG)
 struct XmlNode {
     std::string name;  // local name, namespace prefix stripped
@@ -1674,8 +2710,17 @@ struct SvgStyle {
     double fontSize = 16;
     int textAnchor = 0;  // 0 start, 1 middle, 2 end
     double letterSpacing = 0;
+    std::string fontFamily;
+    int fontWeight = 400;
+    bool fontItalic = false;
+    bool directionRtl = false;
     Color color{0, 0, 0, 1};
     std::string clipPathId;
+    std::string filterId;  // not inherited
+    std::string maskId;    // not inherited
+    std::string markerStartId, markerMidId, markerEndId;  // inherited
+    PaintSpec contextFill, contextStroke;  // for marker content
+    bool hasContext = false;
     bool displayNone = false;
     bool visibilityHidden = false;
     SvgStyle() {
@@ -1699,9 +2744,61 @@ struct SvgRenderer {
             warnings += w;
         }
     }
+    // @font-face { font-family: X; src: url(data:font/ttf;base64,...) }
+    void registerFontFaces(const std::string& css) {
+        size_t pos = 0;
+        while ((pos = css.find("@font-face", pos)) != std::string::npos) {
+            size_t brace = css.find('{', pos);
+            size_t close = css.find('}', brace);
+            if (brace == std::string::npos || close == std::string::npos) break;
+            auto decls = parseDecls(css.substr(brace + 1, close - brace - 1));
+            pos = close + 1;
+            auto famIt = decls.find("font-family");
+            auto srcIt = decls.find("src");
+            if (famIt == decls.end() || srcIt == decls.end()) continue;
+            std::string family = trimStr(famIt->second);
+            if (family.size() >= 2 && (family.front() == '"' || family.front() == '\''))
+                family = family.substr(1, family.size() - 2);
+            const std::string& src = srcIt->second;
+            size_t urlPos = src.find("url(");
+            if (urlPos == std::string::npos) continue;
+            size_t rp = src.find(')', urlPos);
+            std::string url = trimStr(src.substr(urlPos + 4, rp - urlPos - 4));
+            if (url.size() >= 2 && (url.front() == '"' || url.front() == '\''))
+                url = url.substr(1, url.size() - 2);
+            if (startsWith(url, "data:")) {
+                size_t comma = url.find(',');
+                if (comma == std::string::npos) continue;
+                std::string meta = lowerStr(url.substr(5, comma - 5));
+                if (meta.find("woff") != std::string::npos) {
+                    warn("SVG @font-face WOFF/WOFF2 not supported");
+                    continue;
+                }
+                std::vector<uint8_t> bytes = base64Decode(url.substr(comma + 1));
+                if (!bytes.empty())
+                    starfont::registerFontData(family, bytes.data(), bytes.size());
+            } else if (url.find("://") == std::string::npos) {
+                // Relative font file.
+                if (FILE* f = std::fopen(url.c_str(), "rb")) {
+                    std::fseek(f, 0, SEEK_END);
+                    long sz = std::ftell(f);
+                    std::fseek(f, 0, SEEK_SET);
+                    if (sz > 0 && sz < (64L << 20)) {
+                        std::vector<uint8_t> bytes((size_t)sz);
+                        if (std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size())
+                            starfont::registerFontData(family, bytes.data(), bytes.size());
+                    }
+                    std::fclose(f);
+                }
+            }
+        }
+    }
     void index(const XmlNode& node, int& order) {
         if (const std::string* id = node.attr("id")) byId[*id] = &node;
-        if (node.name == "style") parseCss(node.text, rules, order);
+        if (node.name == "style") {
+            parseCss(node.text, rules, order);
+            registerFontFaces(node.text);
+        }
         for (const XmlNode& c : node.children) index(c, order);
     }
     // Build a GradientDef from a linear/radialGradient element (href chain).
@@ -1791,6 +2888,8 @@ struct SvgRenderer {
         if (lv == "currentcolor") {
             spec.kind = PaintSpec::Solid; spec.color = style.color; return spec;
         }
+        if (lv == "context-fill" && style.hasContext) return style.contextFill;
+        if (lv == "context-stroke" && style.hasContext) return style.contextStroke;
         if (startsWith(lv, "url(")) {
             size_t lp = v.find('('), rp = v.find(')', lp);
             std::string inner = trimStr(v.substr(lp + 1, rp - lp - 1));
@@ -1805,8 +2904,15 @@ struct SvgRenderer {
                     spec.grad = gradientDef(*it->second);
                     return spec;
                 }
-                if (it != byId.end() && it->second->name == "pattern")
-                    warn("SVG pattern fill approximated as solid");
+                if (it != byId.end() && it->second->name == "pattern") {
+                    spec.kind = PaintSpec::Pattern;
+                    spec.patternNode = it->second;
+                    if (!fallback.empty() && lowerStr(fallback) != "none") {
+                        Color c;
+                        if (parseCssColor(fallback, c)) spec.color = c;
+                    }
+                    return spec;
+                }
             }
             if (!fallback.empty() && lowerStr(fallback) != "none") {
                 Color c;
@@ -1872,6 +2978,71 @@ struct SvgRenderer {
             st.textAnchor = v == "middle" ? 1 : v == "end" ? 2 : 0;
         } else if (prop == "letter-spacing")
             st.letterSpacing = lowerStr(val) == "normal" ? 0 : svgLength(val, ref, st.fontSize);
+        else if (prop == "font-family") st.fontFamily = val;
+        else if (prop == "font-weight") {
+            std::string v = lowerStr(trimStr(val));
+            if (v == "bold" || v == "bolder") st.fontWeight = 700;
+            else if (v == "normal") st.fontWeight = 400;
+            else if (v == "lighter") st.fontWeight = 300;
+            else {
+                int w = std::atoi(v.c_str());
+                if (w > 0) st.fontWeight = w;
+            }
+        } else if (prop == "font-style") {
+            std::string v = lowerStr(val);
+            st.fontItalic = v.find("italic") != std::string::npos ||
+                            v.find("oblique") != std::string::npos;
+        } else if (prop == "font") {
+            // Shorthand: [style] [weight] size[/line-height] family...
+            std::string v = val;
+            std::string lv = lowerStr(v);
+            if (lv.find("italic") != std::string::npos ||
+                lv.find("oblique") != std::string::npos) st.fontItalic = true;
+            if (lv.find("bold") != std::string::npos) st.fontWeight = 700;
+            // Find size token (number with unit or keyword), family is rest.
+            size_t i = 0;
+            while (i < v.size()) {
+                size_t sp = v.find_first_of(" \t", i);
+                std::string tok = v.substr(i, sp == std::string::npos
+                                                  ? std::string::npos : sp - i);
+                double num;
+                if (parseNum(tok.c_str(), tok.size(), num) &&
+                    (tok.find_first_of("0123456789") != std::string::npos) &&
+                    (tok.find("px") != std::string::npos ||
+                     tok.find("pt") != std::string::npos ||
+                     tok.find("em") != std::string::npos ||
+                     tok.find('/') != std::string::npos ||
+                     tok.back() == '%' || std::isdigit((unsigned char)tok.back()))) {
+                    applyDecl(st, "font-size", tok.substr(0, tok.find('/')));
+                    if (sp != std::string::npos)
+                        st.fontFamily = trimStr(v.substr(sp + 1));
+                    break;
+                }
+                if (sp == std::string::npos) break;
+                i = sp + 1;
+            }
+        } else if (prop == "direction")
+            st.directionRtl = lowerStr(trimStr(val)) == "rtl";
+        else if (prop == "filter" || prop == "mask") {
+            std::string v = trimStr(val);
+            std::string& dst = prop == "filter" ? st.filterId : st.maskId;
+            size_t hash = v.find('#');
+            size_t rp = v.find(')', hash);
+            if (hash != std::string::npos && rp != std::string::npos)
+                dst = v.substr(hash + 1, rp - hash - 1);
+            else if (lowerStr(v) == "none") dst.clear();
+        } else if (prop == "marker" || prop == "marker-start" ||
+                   prop == "marker-mid" || prop == "marker-end") {
+            std::string v = trimStr(val);
+            std::string id;
+            size_t hash = v.find('#');
+            size_t rp = v.find(')', hash);
+            if (hash != std::string::npos && rp != std::string::npos)
+                id = v.substr(hash + 1, rp - hash - 1);
+            if (prop == "marker" || prop == "marker-start") st.markerStartId = id;
+            if (prop == "marker" || prop == "marker-mid") st.markerMidId = id;
+            if (prop == "marker" || prop == "marker-end") st.markerEndId = id;
+        }
         else if (prop == "display") st.displayNone = lowerStr(val) == "none";
         else if (prop == "visibility") {
             std::string v = lowerStr(val);
@@ -1890,14 +3061,18 @@ struct SvgRenderer {
         SvgStyle st = parent;
         st.opacity = 1;           // opacity is not inherited
         st.clipPathId.clear();    // clip-path is not inherited
+        st.filterId.clear();      // filter/mask are not inherited
+        st.maskId.clear();
         st.displayNone = false;
         // presentation attributes (lowest priority)
         static const char* presAttrs[] = {
             "fill", "fill-opacity", "fill-rule", "stroke", "stroke-opacity",
             "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
             "stroke-dasharray", "stroke-dashoffset", "opacity", "color",
-            "font-size", "text-anchor", "letter-spacing", "display", "visibility",
-            "clip-path", "clip-rule"};
+            "font-size", "font-family", "font-weight", "font-style", "font",
+            "text-anchor", "letter-spacing", "display", "visibility",
+            "clip-path", "clip-rule", "filter", "mask", "marker",
+            "marker-start", "marker-mid", "marker-end", "direction"};
         for (const char* a : presAttrs)
             if (const std::string* v = node.attr(a)) applyDecl(st, a, *v);
         // stylesheet rules in specificity/order
@@ -1930,16 +3105,21 @@ struct SvgRenderer {
         if (minX > maxX) { bx = by = 0; bw = bh = 1; return; }
         bx = minX; by = minY; bw = maxX - minX; bh = maxY - minY;
     }
-    void paintShape(const Path& path, const Mat& ctm, const SvgStyle& st, double alpha) {
+    void paintShape(const Path& path, const Mat& ctm, const SvgStyle& st, double alpha,
+                    const std::vector<const XmlNode*>& ancestors) {
         if (path.empty() || st.visibilityHidden) return;
         double bx, by, bw, bh;
         pathUserBBox(path, ctm, bx, by, bw, bh);
         if (st.fill.kind != PaintSpec::None) {
-            Paint p = resolvePaint(st.fill, ctm, bx, by, bw, bh);
+            Paint p = st.fill.kind == PaintSpec::Pattern
+                          ? patternPaint(st.fill, ctm, bx, by, bw, bh, st, ancestors)
+                          : resolvePaint(st.fill, ctm, bx, by, bw, bh);
             cv.fillPath(path, p, st.fillEvenOdd, alpha * st.fillOpacity);
         }
         if (st.stroke.kind != PaintSpec::None && st.strokeWidth > 0) {
-            Paint p = resolvePaint(st.stroke, ctm, bx, by, bw, bh);
+            Paint p = st.stroke.kind == PaintSpec::Pattern
+                          ? patternPaint(st.stroke, ctm, bx, by, bw, bh, st, ancestors)
+                          : resolvePaint(st.stroke, ctm, bx, by, bw, bh);
             double scale = ctm.scaleFactor();
             std::vector<double> dashDev;
             for (double v : st.dash) dashDev.push_back(v * scale);
@@ -1948,12 +3128,44 @@ struct SvgRenderer {
                          alpha * st.strokeOpacity);
         }
     }
+    // Sub-renderer sharing definitions/styles but drawing to another canvas
+    // (filters, masks, patterns, nested images).
+    SvgRenderer fork(Canvas& c) {
+        SvgRenderer sub(c);
+        sub.byId = byId;
+        sub.rules = rules;
+        sub.useStack = useStack;
+        sub.vpW = vpW;
+        sub.vpH = vpH;
+        return sub;
+    }
+    std::map<std::string, std::shared_ptr<TileImage>> patternCache;
+    Paint patternPaint(const PaintSpec& spec, const Mat& ctm,
+                       double bx, double by, double bw, double bh,
+                       const SvgStyle& st,
+                       const std::vector<const XmlNode*>& ancestors);
+    void renderImageNode(const XmlNode& node, const Mat& ctm,
+                         const SvgStyle& st, double alpha);
+    void renderMarkers(const XmlNode& node, const Mat& ctm,
+                       const SvgStyle& st, double alpha,
+                       std::vector<const XmlNode*>& ancestors, int depth);
+    // Apply <filter> to an offscreen render; returns composited result canvas.
+    Canvas applyFilter(const XmlNode& filterNode, const Canvas& source,
+                       const Mat& ctm, const SvgStyle& st,
+                       double bx, double by, double bw, double bh,
+                       const std::vector<const XmlNode*>& ancestors);
+    void applyMask(const XmlNode& maskNode, Canvas& target, const Mat& ctm,
+                   const SvgStyle& st, double bx, double by, double bw, double bh,
+                   std::vector<const XmlNode*>& ancestors, int depth);
     Path buildPathData(const std::string& d, const Mat& ctm);
     Path buildShapePath(const XmlNode& node, const Mat& ctm, const SvgStyle& st);
     void renderText(const XmlNode& node, const Mat& ctm, const SvgStyle& st,
                     double alpha, const std::vector<const XmlNode*>& ancestors);
     void renderNode(const XmlNode& node, const Mat& ctm, const SvgStyle& parentStyle,
                     double alpha, std::vector<const XmlNode*>& ancestors, int depth);
+    void renderNodeContent(const XmlNode& node, const Mat& ctm, const SvgStyle& st,
+                           double alpha, std::vector<const XmlNode*>& ancestors,
+                           int depth);
 };
 
 Path SvgRenderer::buildPathData(const std::string& d, const Mat& ctm) {
@@ -2178,9 +3390,59 @@ void SvgRenderer::renderText(const XmlNode& node, const Mat& ctm, const SvgStyle
             }
         };
     walk(node, st);
+    bool usedStrokeFont = false;
     for (const Run& run : runs) {
+        if (run.style.fontSize <= 0) continue;
+        // Real font first (system / @font-face), stroke font as fallback.
+        std::shared_ptr<starfont::Font> font = starfont::findSystemFont(
+            run.style.fontFamily, run.style.fontWeight >= 600,
+            run.style.fontItalic);
+        if (font) {
+            auto glyphs = starfont::shapeUtf8(*font, run.text,
+                                              run.style.directionRtl);
+            double upem = font->unitsPerEm() > 0 ? font->unitsPerEm() : 1000;
+            double widthUser = starfont::shapedWidth(glyphs) / upem *
+                                   run.style.fontSize +
+                               run.style.letterSpacing * (double)glyphs.size();
+            double startX = run.x;
+            if (run.style.textAnchor == 1) startX -= widthUser / 2;
+            else if (run.style.textAnchor == 2) startX -= widthUser;
+            Mat emMat = matMul(matTranslate(startX, run.y),
+                               matScale(run.style.fontSize, -run.style.fontSize));
+            Path path;
+            buildShapedPath(*font, glyphs, ctm, emMat,
+                            run.style.fontSize > 0
+                                ? run.style.letterSpacing / run.style.fontSize
+                                : 0,
+                            {}, path);
+            double bx = startX, by = run.y - run.style.fontSize;
+            if (run.style.fill.kind == PaintSpec::Pattern) {
+                Paint paint = patternPaint(run.style.fill, ctm, bx, by, widthUser,
+                                           run.style.fontSize, run.style, ancestors);
+                cv.fillPath(path, paint, false, alpha * run.style.fillOpacity);
+            } else {
+                Paint paint = resolvePaint(run.style.fill, ctm, bx, by, widthUser,
+                                           run.style.fontSize);
+                cv.fillPath(path, paint, false, alpha * run.style.fillOpacity);
+            }
+            if (run.style.stroke.kind != PaintSpec::None &&
+                run.style.strokeWidth > 0) {
+                Paint sp = run.style.stroke.kind == PaintSpec::Pattern
+                               ? patternPaint(run.style.stroke, ctm, bx, by,
+                                              widthUser, run.style.fontSize,
+                                              run.style, ancestors)
+                               : resolvePaint(run.style.stroke, ctm, bx, by,
+                                              widthUser, run.style.fontSize);
+                strokePathOn(cv, path, sp,
+                             run.style.strokeWidth * ctm.scaleFactor(),
+                             run.style.linecap, run.style.linejoin,
+                             run.style.miterLimit, std::vector<double>(), 0,
+                             alpha * run.style.strokeOpacity);
+            }
+            continue;
+        }
+        usedStrokeFont = true;
         double unit = run.style.fontSize / 7.0;  // glyph grid unit in user units
-        if (unit <= 0) continue;
         double widthUnits = textWidthUnits(run.text);
         double widthUser = widthUnits * unit +
                            run.style.letterSpacing * (double)utf8Decode(run.text).size();
@@ -2193,14 +3455,13 @@ void SvgRenderer::renderText(const XmlNode& node, const Mat& ctm, const SvgStyle
         double strokeW = 0.55 * unit * ctm.scaleFactor();
         drawText(cv, run.text, mat, paint, strokeW, alpha * run.style.fillOpacity);
         if (run.style.stroke.kind != PaintSpec::None && run.style.strokeWidth > 0) {
-            // text stroke approximated by re-drawing thicker underneath is
-            // wrong order; draw stroke paint on top with its width.
             Paint sp = resolvePaint(run.style.stroke, ctm, bx, by, widthUser, run.style.fontSize);
             drawText(cv, run.text, mat, sp,
                      std::max(strokeW, run.style.strokeWidth * ctm.scaleFactor()),
                      alpha * run.style.strokeOpacity);
         }
     }
+    if (usedStrokeFont)
     warn("SVG text rendered with built-in stroke font (best-effort)");
 }
 
@@ -2248,7 +3509,76 @@ void SvgRenderer::renderNode(const XmlNode& node, const Mat& ctmIn,
         }
     }
     const std::string& nm = node.name;
+    // filter / mask: render offscreen, process, composite.
+    const XmlNode* filterNode = nullptr;
+    const XmlNode* maskNode = nullptr;
+    if (!st.filterId.empty()) {
+        auto it = byId.find(st.filterId);
+        if (it != byId.end() && it->second->name == "filter") filterNode = it->second;
+    }
+    if (!st.maskId.empty()) {
+        auto it = byId.find(st.maskId);
+        if (it != byId.end() && it->second->name == "mask") maskNode = it->second;
+    }
+    bool isDef = nm == "defs" || nm == "filter" || nm == "mask" ||
+                 nm == "pattern" || nm == "marker" || nm == "clipPath" ||
+                 nm == "linearGradient" || nm == "radialGradient";
+    if ((filterNode || maskNode) && !isDef) {
+        Canvas off;
+        off.W = cv.W; off.H = cv.H; off.SS = cv.SS;
+        off.px.assign(cv.px.size(), 0);
+        SvgRenderer sub = fork(off);
+        ancestors.push_back(&node);
+        sub.renderNodeContent(node, ctm, st, alphaIn, ancestors, depth);
+        ancestors.pop_back();
+        if (!sub.warnings.empty()) warn(sub.warnings);
+        // Element bbox in user space from rendered alpha (for filter/mask
+        // objectBoundingBox regions).
+        double bx = 0, by = 0, bw = vpW, bh = vpH;
+        {
+            int minX = off.sw(), minY = off.sh(), maxX = -1, maxY = -1;
+            for (int y = 0; y < off.sh(); ++y)
+                for (int x = 0; x < off.sw(); ++x)
+                    if (off.px[((size_t)y * off.sw() + x) * 4 + 3] > 0) {
+                        minX = std::min(minX, x); maxX = std::max(maxX, x);
+                        minY = std::min(minY, y); maxY = std::max(maxY, y);
+                    }
+            Mat inv;
+            if (maxX >= 0 && matInv(ctm, inv)) {
+                Pt corners[4] = {inv.apply({(double)minX, (double)minY}),
+                                 inv.apply({(double)maxX + 1, (double)minY}),
+                                 inv.apply({(double)maxX + 1, (double)maxY + 1}),
+                                 inv.apply({(double)minX, (double)maxY + 1})};
+                double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+                for (Pt c : corners) {
+                    x0 = std::min(x0, c.x); x1 = std::max(x1, c.x);
+                    y0 = std::min(y0, c.y); y1 = std::max(y1, c.y);
+                }
+                bx = x0; by = y0; bw = x1 - x0; bh = y1 - y0;
+            }
+        }
+        Canvas result = off;
+        if (filterNode)
+            result = applyFilter(*filterNode, off, ctm, st, bx, by, bw, bh,
+                                 ancestors);
+        if (maskNode)
+            applyMask(*maskNode, result, ctm, st, bx, by, bw, bh, ancestors,
+                      depth);
+        cv.compositeFrom(result, st.opacity);
+        if (clipped) cv.clip = savedClip;
+        return;
+    }
     ancestors.push_back(&node);
+    renderNodeContent(node, ctm, st, alpha, ancestors, depth);
+    ancestors.pop_back();
+    if (clipped) cv.clip = savedClip;
+}
+
+void SvgRenderer::renderNodeContent(const XmlNode& node, const Mat& ctm,
+                                    const SvgStyle& st, double alpha,
+                                    std::vector<const XmlNode*>& ancestors,
+                                    int depth) {
+    const std::string& nm = node.name;
     if (nm == "svg" || nm == "symbol") {
         double x = 0, y = 0, w = vpW, h = vpH;
         if (depth > 0 || nm == "symbol") {
@@ -2312,26 +3642,1360 @@ void SvgRenderer::renderNode(const XmlNode& node, const Mat& ctmIn,
     } else if (nm == "path" || nm == "rect" || nm == "circle" || nm == "ellipse" ||
                nm == "line" || nm == "polyline" || nm == "polygon") {
         Path path = buildShapePath(node, ctm, st);
-        paintShape(path, ctm, st, alpha);
+        paintShape(path, ctm, st, alpha, ancestors);
+        if (!st.markerStartId.empty() || !st.markerMidId.empty() ||
+            !st.markerEndId.empty())
+            renderMarkers(node, ctm, st, alpha, ancestors, depth);
     } else if (nm == "text") {
         renderText(node, ctm, st, alpha, ancestors);
     } else if (nm == "image") {
-        warn("SVG <image> skipped (no embedded raster decoder)");
+        renderImageNode(node, ctm, st, alpha);
     } else if (nm == "defs" || nm == "title" || nm == "desc" || nm == "metadata" ||
                nm == "style" || nm == "linearGradient" || nm == "radialGradient" ||
                nm == "clipPath" || nm == "pattern" || nm == "marker" ||
-               nm == "filter" || nm == "mask") {
-        if (nm == "filter" || nm == "mask")
-            warn("SVG filter/mask not applied");
-        // definitions only; markers not rendered (limitation)
+               nm == "filter" || nm == "mask" || nm == "font-face") {
+        // definitions only; rendered on reference
     } else {
         // Unknown container: render children (foreignObject etc. skipped
         // naturally since their children are HTML, shapes still drawn).
         for (const XmlNode& c : node.children)
             renderNode(c, ctm, st, alpha, ancestors, depth + 1);
     }
+}
+
+// ---------------------------------------------------------------- SVG features
+bool renderSvgBytes(const uint8_t* d, size_t n, int reqW, int reqH,
+                    StarRasterImage& out);
+// Load an SVG href: data URI, or a relative file (resolved against the
+// current directory / STARPLAYER_SVG_BASE). Absolute paths and file://
+// URLs require STARPLAYER_SVG_ALLOW_EXTERNAL=1. http(s) is not fetched.
+bool loadSvgHref(const std::string& href, std::vector<uint8_t>& bytes,
+                 std::string& mime, std::string& err) {
+    if (startsWith(href, "data:")) {
+        size_t comma = href.find(',');
+        if (comma == std::string::npos) { err = "bad data URI"; return false; }
+        std::string meta = lowerStr(href.substr(5, comma - 5));
+        size_t semi = meta.find(';');
+        mime = semi == std::string::npos ? meta : meta.substr(0, semi);
+        std::string payload = href.substr(comma + 1);
+        if (meta.find("base64") != std::string::npos) {
+            bytes = base64Decode(payload);
+        } else {
+            // Percent-encoded text (common for nested SVG).
+            std::string decoded;
+            for (size_t i = 0; i < payload.size(); ++i) {
+                if (payload[i] == '%' && i + 2 < payload.size() &&
+                    std::isxdigit((unsigned char)payload[i + 1]) &&
+                    std::isxdigit((unsigned char)payload[i + 2])) {
+                    decoded += (char)std::strtoul(payload.substr(i + 1, 2).c_str(),
+                                                  nullptr, 16);
+                    i += 2;
+                } else decoded += payload[i];
+            }
+            bytes.assign(decoded.begin(), decoded.end());
+        }
+        return !bytes.empty();
+    }
+    if (href.find("://") != std::string::npos &&
+        !startsWith(href, "file://")) {
+        err = "remote SVG resources are not fetched";
+        return false;
+    }
+    std::string path = href;
+    bool absolute = false;
+    if (startsWith(path, "file://")) {
+        path = path.substr(7);
+        if (startsWith(path, "localhost/")) path = path.substr(9);
+        absolute = true;
+    }
+    if (!path.empty() && (path[0] == '/' || path[0] == '\\' ||
+                          (path.size() > 2 && path[1] == ':')))
+        absolute = true;
+    const char* allowExt = std::getenv("STARPLAYER_SVG_ALLOW_EXTERNAL");
+    if (absolute && !(allowExt && std::string(allowExt) == "1")) {
+        err = "absolute SVG resource paths need STARPLAYER_SVG_ALLOW_EXTERNAL=1";
+        return false;
+    }
+    std::vector<std::string> candidates;
+    if (const char* base = std::getenv("STARPLAYER_SVG_BASE"))
+        if (*base && !absolute) candidates.push_back(std::string(base) + "/" + path);
+    candidates.push_back(path);
+    for (const std::string& cand : candidates) {
+        FILE* f = std::fopen(cand.c_str(), "rb");
+        if (!f) continue;
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > (128L << 20)) { std::fclose(f); continue; }
+        bytes.assign((size_t)sz, 0);
+        bool ok = std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        std::fclose(f);
+        if (ok) return true;
+    }
+    err = "SVG resource not found: " + path;
+    return false;
+}
+// Decode href bytes to an image; nested SVG renders at the requested size.
+bool decodeSvgHrefImage(const std::vector<uint8_t>& bytes, const std::string& mime,
+                        int reqW, int reqH, DecodedImage& out, std::string& err) {
+    bool isSvg = mime.find("svg") != std::string::npos ||
+                 StarIsSvg(bytes.data(), bytes.size()) ||
+                 StarIsSvgz(bytes.data(), bytes.size());
+    if (isSvg) {
+        StarRasterImage img;
+        if (!StarRenderSvg(bytes.data(), bytes.size(), std::max(1, reqW),
+                           std::max(1, reqH), img)) {
+            err = img.error;
+            return false;
+        }
+        out.w = img.width;
+        out.h = img.height;
+        out.rgba.assign(img.bgra.size(), 0);
+        for (size_t i = 0; i + 3 < img.bgra.size(); i += 4) {
+            out.rgba[i] = img.bgra[i + 2];
+            out.rgba[i + 1] = img.bgra[i + 1];
+            out.rgba[i + 2] = img.bgra[i];
+            out.rgba[i + 3] = img.bgra[i + 3];
+        }
+        return true;
+    }
+    return decodeRasterImage(bytes.data(), bytes.size(), out, err);
+}
+
+Paint SvgRenderer::patternPaint(const PaintSpec& spec, const Mat& ctm,
+                                double bx, double by, double bw, double bh,
+                                const SvgStyle& st,
+                                const std::vector<const XmlNode*>& ancestors) {
+    Paint paint;
+    paint.kind = PaintSpec::Solid;
+    paint.color = spec.color;  // fallback
+    const XmlNode* node = spec.patternNode;
+    if (!node) return paint;
+    // href chain: attributes/children from nearest definition that has them.
+    std::vector<const XmlNode*> chain;
+    const XmlNode* cur = node;
+    for (int i = 0; cur && i < 8; ++i) {
+        chain.push_back(cur);
+        const std::string* href = cur->attr("href");
+        if (!href || href->empty() || (*href)[0] != '#') break;
+        auto it = byId.find(href->substr(1));
+        cur = it == byId.end() ? nullptr : it->second;
+    }
+    auto getAttr = [&](const char* name) -> const std::string* {
+        for (const XmlNode* c : chain)
+            if (const std::string* v = c->attr(name)) return v;
+        return nullptr;
+    };
+    const XmlNode* contentNode = nullptr;
+    for (const XmlNode* c : chain)
+        if (!c->children.empty()) { contentNode = c; break; }
+    if (!contentNode) return paint;
+    bool unitsObb = true;
+    if (const std::string* u = getAttr("patternUnits"))
+        unitsObb = *u != "userSpaceOnUse";
+    bool contentObb = false;
+    if (const std::string* u = getAttr("patternContentUnits"))
+        contentObb = *u == "objectBoundingBox";
+    auto coord = [&](const char* name, double dflt, double bboxOrigin,
+                     double bboxSize, double vp) {
+        const std::string* v = getAttr(name);
+        if (!v) return dflt;
+        if (unitsObb) {
+            double frac = svgLengthIsPercent(*v)
+                              ? svgLength(*v, 1, st.fontSize)
+                              : std::strtod(v->c_str(), nullptr);
+            return bboxOrigin + frac * bboxSize;
+        }
+        return svgLength(*v, vp, st.fontSize, dflt);
+    };
+    double tileX = coord("x", unitsObb ? bx : 0, bx, bw, vpW);
+    double tileY = coord("y", unitsObb ? by : 0, by, bh, vpH);
+    double tileW, tileH;
+    {
+        const std::string* wv = getAttr("width");
+        const std::string* hv = getAttr("height");
+        if (unitsObb) {
+            tileW = wv ? (svgLengthIsPercent(*wv) ? svgLength(*wv, 1, st.fontSize)
+                                                  : std::strtod(wv->c_str(), nullptr)) * bw
+                       : 0;
+            tileH = hv ? (svgLengthIsPercent(*hv) ? svgLength(*hv, 1, st.fontSize)
+                                                  : std::strtod(hv->c_str(), nullptr)) * bh
+                       : 0;
+        } else {
+            tileW = wv ? svgLength(*wv, vpW, st.fontSize) : 0;
+            tileH = hv ? svgLength(*hv, vpH, st.fontSize) : 0;
+        }
+    }
+    if (tileW <= 0 || tileH <= 0) return paint;
+    Mat patternTransform;
+    if (const std::string* pt = getAttr("patternTransform"))
+        patternTransform = parseSvgTransform(*pt);
+    // Tile raster size from device scale.
+    double scaleX = std::sqrt(ctm.a * ctm.a + ctm.b * ctm.b);
+    double scaleY = std::sqrt(ctm.c * ctm.c + ctm.d * ctm.d);
+    int tilePxW = (int)clampd(std::lround(tileW * scaleX), 1, 2048);
+    int tilePxH = (int)clampd(std::lround(tileH * scaleY), 1, 2048);
+    std::string cacheKey = std::to_string((uintptr_t)node) + ":" +
+                           std::to_string(tilePxW) + "x" + std::to_string(tilePxH) +
+                           ":" + std::to_string((int)std::lround(tileX * 16)) +
+                           "," + std::to_string((int)std::lround(tileY * 16)) +
+                           "," + std::to_string((int)std::lround(tileW * 16)) +
+                           "x" + std::to_string((int)std::lround(tileH * 16));
+    auto cached = patternCache.find(cacheKey);
+    std::shared_ptr<TileImage> tile;
+    if (cached != patternCache.end()) {
+        tile = cached->second;
+    } else {
+        Canvas tileCanvas;
+        tileCanvas.W = tilePxW;
+        tileCanvas.H = tilePxH;
+        tileCanvas.SS = 2;
+        tileCanvas.px.assign((size_t)tilePxW * 2 * tilePxH * 2 * 4, 0);
+        SvgRenderer sub = fork(tileCanvas);
+        Mat content;
+        if (const std::string* vb = getAttr("viewBox")) {
+            std::vector<double> v = parseNumList(*vb);
+            if (v.size() >= 4 && v[2] > 0 && v[3] > 0)
+                content = viewBoxTransform(v[0], v[1], v[2], v[3], 0, 0, tileW,
+                                           tileH,
+                                           contentNode->attrOr(
+                                               "preserveAspectRatio", ""));
+        } else if (contentObb) {
+            content = matMul(matScale(bw, bh), matTranslate(-bx / (bw ? bw : 1),
+                                                           -by / (bh ? bh : 1)));
+            // content coords are bbox fractions; tile origin offset:
+            content = matMul(matTranslate(-(tileX - bx), -(tileY - by)),
+                             matScale(bw, bh));
+        } else {
+            content = matTranslate(-tileX, -tileY);
+        }
+        Mat tileCtm = matMul(
+            matScale(tileCanvas.SS * tilePxW / tileW, tileCanvas.SS * tilePxH / tileH),
+            content);
+        SvgStyle patternStyle = computeStyle(*contentNode, st, ancestors);
+        std::vector<const XmlNode*> subAncestors = ancestors;
+        subAncestors.push_back(contentNode);
+        for (const XmlNode& child : contentNode->children)
+            sub.renderNode(child, tileCtm, patternStyle, 1.0, subAncestors, 1);
+        if (!sub.warnings.empty()) warn(sub.warnings);
+        StarRasterImage img;
+        tileCanvas.finish(img);
+        tile = std::make_shared<TileImage>();
+        tile->w = img.width;
+        tile->h = img.height;
+        tile->rgba.assign(img.bgra.size(), 0);
+        for (size_t i = 0; i + 3 < img.bgra.size(); i += 4) {
+            tile->rgba[i] = img.bgra[i + 2];
+            tile->rgba[i + 1] = img.bgra[i + 1];
+            tile->rgba[i + 2] = img.bgra[i];
+            tile->rgba[i + 3] = img.bgra[i + 3];
+        }
+        patternCache[cacheKey] = tile;
+    }
+    Mat invCtm, invPt;
+    if (!matInv(ctm, invCtm) || !matInv(patternTransform, invPt)) return paint;
+    paint.kind = PaintSpec::Pattern;
+    paint.tile = tile;
+    paint.devToTile = matMul(
+        matScale((double)tile->w / tileW, (double)tile->h / tileH),
+        matMul(matTranslate(-tileX, -tileY), matMul(invPt, invCtm)));
+    return paint;
+}
+
+void SvgRenderer::renderImageNode(const XmlNode& node, const Mat& ctm,
+                                  const SvgStyle& st, double alpha) {
+    if (st.visibilityHidden) return;
+    double x = svgLength(node.attrOr("x", "0"), vpW, st.fontSize);
+    double y = svgLength(node.attrOr("y", "0"), vpH, st.fontSize);
+    double w = svgLength(node.attrOr("width", "0"), vpW, st.fontSize);
+    double h = svgLength(node.attrOr("height", "0"), vpH, st.fontSize);
+    if (w <= 0 || h <= 0) return;
+    const std::string* href = node.attr("href");
+    if (!href || href->empty()) return;
+    std::vector<uint8_t> bytes;
+    std::string mime, err;
+    if (!loadSvgHref(*href, bytes, mime, err)) {
+        warn("SVG <image>: " + err);
+        return;
+    }
+    double scale = ctm.scaleFactor();
+    DecodedImage img;
+    if (!decodeSvgHrefImage(bytes, mime, (int)std::lround(w * scale),
+                            (int)std::lround(h * scale), img, err)) {
+        warn("SVG <image> decode failed: " + err);
+        return;
+    }
+    // preserveAspectRatio within (x,y,w,h)
+    Mat par = viewBoxTransform(0, 0, img.w, img.h, x, y, w, h,
+                               node.attrOr("preserveAspectRatio", ""));
+    Mat mat = matMul(ctm, matMul(par, matScale(img.w, img.h)));
+    // Clip to the image viewport unless overflow visible.
+    std::vector<uint8_t> savedClip = cv.clip;
+    bool slice = node.attrOr("preserveAspectRatio", "").find("slice") !=
+                 std::string::npos;
+    if (slice) {
+        PathBuilder pb;
+        pb.ctm = ctm;
+        pb.rect({x, y}, w, h);
+        cv.intersectClip(pb.path, false);
+    }
+    cv.drawImage(img.rgba.data(), img.w, img.h, mat, alpha);
+    cv.clip = savedClip;
+}
+
+// Vertices of a shape for markers, in user space, with tangent directions.
+struct MarkerVertex {
+    Pt pos;
+    double angleIn = 0, angleOut = 0;
+    bool hasIn = false, hasOut = false;
+};
+std::vector<MarkerVertex> collectMarkerVertices(const XmlNode& node,
+                                                SvgRenderer& renderer,
+                                                const SvgStyle& st) {
+    std::vector<MarkerVertex> verts;
+    auto addSeg = [&](Pt from, Pt to) {
+        double ang = std::atan2(to.y - from.y, to.x - from.x);
+        if (!verts.empty() && verts.back().pos.x == from.x &&
+            verts.back().pos.y == from.y) {
+            verts.back().angleOut = ang;
+            verts.back().hasOut = true;
+        } else {
+            MarkerVertex v;
+            v.pos = from;
+            v.angleOut = ang;
+            v.hasOut = true;
+            verts.push_back(v);
+        }
+        MarkerVertex v;
+        v.pos = to;
+        v.angleIn = ang;
+        v.hasIn = true;
+        verts.push_back(v);
+    };
+    const std::string& nm = node.name;
+    if (nm == "line") {
+        double ref = std::sqrt(renderer.vpW * renderer.vpW +
+                               renderer.vpH * renderer.vpH) / std::sqrt(2.0);
+        (void)ref;
+        auto len = [&](const char* name, double vp) {
+            const std::string* v = node.attr(name);
+            return v ? svgLength(*v, vp, st.fontSize) : 0;
+        };
+        addSeg({len("x1", renderer.vpW), len("y1", renderer.vpH)},
+               {len("x2", renderer.vpW), len("y2", renderer.vpH)});
+    } else if (nm == "polyline" || nm == "polygon") {
+        std::vector<double> pts = parseNumList(node.attrOr("points", ""));
+        std::vector<Pt> points;
+        for (size_t i = 0; i + 1 < pts.size(); i += 2)
+            points.push_back({pts[i], pts[i + 1]});
+        for (size_t i = 0; i + 1 < points.size(); ++i)
+            addSeg(points[i], points[i + 1]);
+        if (nm == "polygon" && points.size() > 2) {
+            // Closing segment: last vertex gets angleOut, first gets angleIn.
+            double ang = std::atan2(points[0].y - points.back().y,
+                                    points[0].x - points.back().x);
+            if (!verts.empty()) {
+                verts.back().angleOut = ang;
+                verts.back().hasOut = true;
+            }
+            if (!verts.empty()) {
+                verts[0].angleIn = ang;
+                verts[0].hasIn = true;
+            }
+        }
+    } else if (nm == "path") {
+        std::string d = node.attrOr("d", "");
+        size_t i = 0, n = d.size();
+        char cmd = 0;
+        Pt cur{0, 0}, subStart{0, 0};
+        Pt lastCubic{0, 0}, lastQuad{0, 0};
+        char lastCmd = 0;
+        auto skipSep = [&]() {
+            while (i < n && (std::isspace((unsigned char)d[i]) || d[i] == ',')) ++i;
+        };
+        auto readNum = [&](double& v) {
+            skipSep();
+            size_t used = parseNum(d.c_str() + i, n - i, v);
+            if (!used) return false;
+            i += used;
+            return true;
+        };
+        auto readFlag = [&](bool& f) {
+            skipSep();
+            if (i < n && (d[i] == '0' || d[i] == '1')) { f = d[i++] == '1'; return true; }
+            return false;
+        };
+        bool firstInSub = true;
+        while (i < n) {
+            skipSep();
+            if (i >= n) break;
+            if (std::isalpha((unsigned char)d[i])) cmd = d[i++];
+            else if (cmd == 'M') cmd = 'L';
+            else if (cmd == 'm') cmd = 'l';
+            else if (cmd == 0) break;
+            bool rel = std::islower((unsigned char)cmd);
+            char up = (char)std::toupper((unsigned char)cmd);
+            double a, b, c, e, f, g;
+            bool ok = true;
+            Pt from = cur;
+            Pt to = cur;
+            Pt ctrlIn = cur, ctrlOut = cur;
+            bool isVertex = true;
+            switch (up) {
+                case 'Z':
+                    to = subStart;
+                    if (cur.x != to.x || cur.y != to.y) {
+                        addSeg(cur, to);
+                    } else if (!verts.empty()) {
+                        verts.back().angleOut = verts[0].angleOut;
+                    }
+                    cur = subStart;
+                    cmd = 0;
+                    firstInSub = true;
+                    isVertex = false;
+                    break;
+                case 'M': case 'L': case 'T': {
+                    ok = readNum(a) && readNum(b);
+                    if (!ok) break;
+                    to = rel ? Pt{cur.x + a, cur.y + b} : Pt{a, b};
+                    if (up == 'M') {
+                        subStart = to;
+                        MarkerVertex v;
+                        v.pos = to;
+                        verts.push_back(v);
+                        firstInSub = false;
+                        isVertex = false;
+                    } else if (up == 'T') {
+                        ctrlOut = (lastCmd == 'Q' || lastCmd == 'T')
+                                      ? Pt{2 * cur.x - lastQuad.x,
+                                           2 * cur.y - lastQuad.y}
+                                      : cur;
+                        ctrlIn = ctrlOut;
+                        lastQuad = ctrlOut;
+                    }
+                    break;
+                }
+                case 'H': case 'V': {
+                    ok = readNum(a);
+                    if (!ok) break;
+                    to = up == 'H' ? Pt{rel ? cur.x + a : a, cur.y}
+                                   : Pt{cur.x, rel ? cur.y + a : a};
+                    break;
+                }
+                case 'C': {
+                    ok = readNum(a) && readNum(b) && readNum(c) && readNum(e) &&
+                         readNum(f) && readNum(g);
+                    if (!ok) break;
+                    ctrlOut = rel ? Pt{cur.x + a, cur.y + b} : Pt{a, b};
+                    ctrlIn = rel ? Pt{cur.x + c, cur.y + e} : Pt{c, e};
+                    to = rel ? Pt{cur.x + f, cur.y + g} : Pt{f, g};
+                    lastCubic = ctrlIn;
+                    break;
+                }
+                case 'S': {
+                    ok = readNum(a) && readNum(b) && readNum(c) && readNum(e);
+                    if (!ok) break;
+                    ctrlOut = (lastCmd == 'C' || lastCmd == 'S')
+                                  ? Pt{2 * cur.x - lastCubic.x,
+                                       2 * cur.y - lastCubic.y}
+                                  : cur;
+                    ctrlIn = rel ? Pt{cur.x + a, cur.y + b} : Pt{a, b};
+                    to = rel ? Pt{cur.x + c, cur.y + e} : Pt{c, e};
+                    lastCubic = ctrlIn;
+                    break;
+                }
+                case 'Q': {
+                    ok = readNum(a) && readNum(b) && readNum(c) && readNum(e);
+                    if (!ok) break;
+                    ctrlOut = ctrlIn = rel ? Pt{cur.x + a, cur.y + b} : Pt{a, b};
+                    to = rel ? Pt{cur.x + c, cur.y + e} : Pt{c, e};
+                    lastQuad = ctrlIn;
+                    break;
+                }
+                case 'A': {
+                    double rx, ry, rot;
+                    bool large = false, sweep = false;
+                    ok = readNum(rx) && readNum(ry) && readNum(rot) &&
+                         readFlag(large) && readFlag(sweep) && readNum(a) &&
+                         readNum(b);
+                    if (!ok) break;
+                    to = rel ? Pt{cur.x + a, cur.y + b} : Pt{a, b};
+                    ctrlOut = from;
+                    ctrlIn = to;
+                    break;
+                }
+                default: ok = false; break;
+            }
+            if (!ok) break;
+            if (isVertex) {
+                // Vertex at `to` with in/out tangent angles; merge with the
+                // pending start vertex when it has no angleOut yet.
+                double angOut = std::atan2(
+                    (ctrlOut.y == from.y && ctrlOut.x == from.x ? to.y : ctrlOut.y) - from.y,
+                    (ctrlOut.x == from.x && ctrlOut.y == from.y ? to.x : ctrlOut.x) - from.x);
+                double angIn = std::atan2(to.y - (ctrlIn.x == to.x && ctrlIn.y == to.y ? from.y : ctrlIn.y),
+                                          to.x - (ctrlIn.x == to.x && ctrlIn.y == to.y ? from.x : ctrlIn.x));
+                if (!verts.empty() && verts.back().pos.x == from.x &&
+                    verts.back().pos.y == from.y && !verts.back().hasOut) {
+                    verts.back().angleOut = angOut;
+                    verts.back().hasOut = true;
+                } else if (firstInSub || verts.empty() ||
+                           verts.back().pos.x != from.x ||
+                           verts.back().pos.y != from.y) {
+                    MarkerVertex v;
+                    v.pos = from;
+                    v.angleOut = angOut;
+                    v.hasOut = true;
+                    verts.push_back(v);
+                }
+                MarkerVertex v;
+                v.pos = to;
+                v.angleIn = angIn;
+                v.hasIn = true;
+                verts.push_back(v);
+                firstInSub = false;
+            }
+            cur = to;
+            lastCmd = up;
+        }
+    }
+    return verts;
+}
+
+void SvgRenderer::renderMarkers(const XmlNode& node, const Mat& ctm,
+                                const SvgStyle& st, double alpha,
+                                std::vector<const XmlNode*>& ancestors,
+                                int depth) {
+    if (node.name != "path" && node.name != "line" &&
+        node.name != "polyline" && node.name != "polygon")
+        return;
+    std::vector<MarkerVertex> verts = collectMarkerVertices(node, *this, st);
+    for (size_t vi = 0; vi < verts.size(); ++vi) {
+        std::string id = vi == 0 ? st.markerStartId
+                         : vi + 1 == verts.size() ? st.markerEndId
+                                                  : st.markerMidId;
+        if (id.empty()) continue;
+        auto it = byId.find(id);
+        if (it == byId.end() || it->second->name != "marker") continue;
+        const XmlNode& marker = *it->second;
+        const MarkerVertex& v = verts[vi];
+        std::string orient = lowerStr(trimStr(marker.attrOr("orient", "0")));
+        double angleDeg = 0;
+        if (orient == "auto" || orient == "auto-start-reverse") {
+            double ang;
+            if (vi == 0) ang = v.hasOut ? v.angleOut : v.angleIn;
+            else if (vi + 1 == verts.size()) ang = v.hasIn ? v.angleIn : v.angleOut;
+            else if (v.hasIn && v.hasOut) {
+                double dx = std::cos(v.angleIn) + std::cos(v.angleOut);
+                double dy = std::sin(v.angleIn) + std::sin(v.angleOut);
+                ang = (dx == 0 && dy == 0) ? v.angleOut : std::atan2(dy, dx);
+            } else ang = v.hasOut ? v.angleOut : v.angleIn;
+            angleDeg = ang * 180.0 / kPi;
+            if (orient == "auto-start-reverse" && vi == 0) angleDeg += 180;
+        } else {
+            angleDeg = std::strtod(orient.c_str(), nullptr);
+        }
+        bool userUnits = marker.attrOr("markerUnits", "strokeWidth") ==
+                         "userSpaceOnUse";
+        double unitScale = userUnits ? 1.0 : st.strokeWidth;
+        double mw = svgLength(marker.attrOr("markerWidth", "3"), vpW,
+                              st.fontSize, 3) * unitScale;
+        double mh = svgLength(marker.attrOr("markerHeight", "3"), vpH,
+                              st.fontSize, 3) * unitScale;
+        double refX = svgLength(marker.attrOr("refX", "0"), vpW, st.fontSize);
+        double refY = svgLength(marker.attrOr("refY", "0"), vpH, st.fontSize);
+        Mat content;
+        Pt refViewport{refX * unitScale, refY * unitScale};
+        if (const std::string* vb = marker.attr("viewBox")) {
+            std::vector<double> vv = parseNumList(*vb);
+            if (vv.size() >= 4 && vv[2] > 0 && vv[3] > 0) {
+                content = viewBoxTransform(vv[0], vv[1], vv[2], vv[3], 0, 0, mw,
+                                           mh,
+                                           marker.attrOr("preserveAspectRatio",
+                                                         ""));
+                refViewport = content.apply({refX, refY});
+            } else {
+                content = matScale(unitScale, unitScale);
+            }
+        } else {
+            content = matScale(unitScale, unitScale);
+        }
+        Mat markerMat = matMul(
+            ctm,
+            matMul(matTranslate(v.pos.x, v.pos.y),
+                   matMul(matRotateDeg(angleDeg),
+                          matMul(matTranslate(-refViewport.x, -refViewport.y),
+                                 content))));
+        // Clip to marker viewport (overflow hidden is the default).
+        std::vector<uint8_t> savedClip = cv.clip;
+        std::string overflow = lowerStr(marker.attrOr("overflow", ""));
+        auto decls = parseDecls(marker.attrOr("style", ""));
+        if (decls.count("overflow")) overflow = lowerStr(decls["overflow"]);
+        if (overflow != "visible") {
+            PathBuilder pb;
+            pb.ctm = matMul(ctm,
+                            matMul(matTranslate(v.pos.x, v.pos.y),
+                                   matMul(matRotateDeg(angleDeg),
+                                          matTranslate(-refViewport.x,
+                                                       -refViewport.y))));
+            pb.rect({0, 0}, mw, mh);
+            cv.intersectClip(pb.path, false);
+        }
+        SvgStyle contextStyle = st;
+        contextStyle.contextFill = st.fill;
+        contextStyle.contextStroke = st.stroke;
+        contextStyle.hasContext = true;
+        contextStyle.markerStartId.clear();
+        contextStyle.markerMidId.clear();
+        contextStyle.markerEndId.clear();
+        SvgStyle markerStyle = computeStyle(marker, contextStyle, ancestors);
+        ancestors.push_back(&marker);
+        for (const XmlNode& child : marker.children)
+            renderNode(child, markerMat, markerStyle, alpha, ancestors,
+                       depth + 1);
+        ancestors.pop_back();
+        cv.clip = savedClip;
+    }
+}
+
+// SVG filter primitives on premultiplied BGRA buffers (SS resolution).
+struct FilterBuf {
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;  // premultiplied BGRA
+};
+FilterBuf makeFilterBuf(int w, int h) {
+    FilterBuf b;
+    b.w = w; b.h = h;
+    b.px.assign((size_t)w * h * 4, 0);
+    return b;
+}
+void filterGaussianBlur(FilterBuf& buf, double sigmaX, double sigmaY,
+                        int edgeMode) {  // 0 duplicate, 1 wrap, 2 none
+    if (sigmaX <= 0 && sigmaY <= 0) return;
+    auto blurAxis = [&](bool horizontal, double sigma) {
+        if (sigma <= 0) return;
+        int radius = std::max(1, (int)std::ceil(sigma * 3));
+        std::vector<double> kernel(2 * radius + 1);
+        double sum = 0;
+        for (int i = -radius; i <= radius; ++i) {
+            kernel[i + radius] = std::exp(-(double)i * i / (2 * sigma * sigma));
+            sum += kernel[i + radius];
+        }
+        for (double& k : kernel) k /= sum;
+        FilterBuf src = buf;
+        int W = buf.w, H = buf.h;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                double acc[4] = {0, 0, 0, 0};
+                for (int k = -radius; k <= radius; ++k) {
+                    int sx = horizontal ? x + k : x;
+                    int sy = horizontal ? y : y + k;
+                    if (edgeMode == 1) {
+                        sx = ((sx % W) + W) % W;
+                        sy = ((sy % H) + H) % H;
+                    } else if (edgeMode == 2) {
+                        if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
+                    } else {
+                        sx = std::min(W - 1, std::max(0, sx));
+                        sy = std::min(H - 1, std::max(0, sy));
+                    }
+                    const uint8_t* p = &src.px[((size_t)sy * W + sx) * 4];
+                    double wgt = kernel[k + radius];
+                    for (int c = 0; c < 4; ++c) acc[c] += p[c] * wgt;
+                }
+                uint8_t* dst = &buf.px[((size_t)y * W + x) * 4];
+                for (int c = 0; c < 4; ++c)
+                    dst[c] = (uint8_t)clampd(std::lround(acc[c]), 0, 255);
+            }
+        }
+    };
+    blurAxis(true, sigmaX);
+    blurAxis(false, sigmaY);
+}
+// Perlin noise for feTurbulence.
+struct Perlin {
+    int perm[512];
+    double grad[256][2];
+    explicit Perlin(int seed) {
+        uint32_t state = (uint32_t)(seed * 2654435761u + 12345u);
+        auto nextRand = [&]() {
+            state = state * 1664525u + 1013904223u;
+            return state;
+        };
+        int p[256];
+        for (int i = 0; i < 256; ++i) p[i] = i;
+        for (int i = 255; i > 0; --i) {
+            int j = (int)(nextRand() % (uint32_t)(i + 1));
+            std::swap(p[i], p[j]);
+        }
+        for (int i = 0; i < 512; ++i) perm[i] = p[i & 255];
+        for (int i = 0; i < 256; ++i) {
+            double ang = (nextRand() % 6283) / 1000.0;
+            grad[i][0] = std::cos(ang);
+            grad[i][1] = std::sin(ang);
+        }
+    }
+    static double fade(double t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+    double noise(double x, double y) const {
+        int xi = (int)std::floor(x), yi = (int)std::floor(y);
+        double xf = x - xi, yf = y - yi;
+        auto corner = [&](int dx, int dy) {
+            int hash = perm[(perm[(xi + dx) & 255] + yi + dy) & 255];
+            return grad[hash][0] * (xf - dx) + grad[hash][1] * (yf - dy);
+        };
+        double u = fade(xf), v = fade(yf);
+        double n00 = corner(0, 0), n10 = corner(1, 0);
+        double n01 = corner(0, 1), n11 = corner(1, 1);
+        return (n00 + u * (n10 - n00)) * (1 - v) +
+               (n01 + u * (n11 - n01)) * v;  // roughly [-1,1]
+    }
+};
+
+Canvas SvgRenderer::applyFilter(const XmlNode& filterNode, const Canvas& source,
+                                const Mat& ctm, const SvgStyle& st,
+                                double bx, double by, double bw, double bh,
+                                const std::vector<const XmlNode*>& ancestors) {
+    int W = source.sw(), H = source.sh();
+    // Filter region in device px.
+    bool unitsObb = filterNode.attrOr("filterUnits", "objectBoundingBox") !=
+                    "userSpaceOnUse";
+    bool primObb = filterNode.attrOr("primitiveUnits", "userSpaceOnUse") ==
+                   "objectBoundingBox";
+    auto regionCoord = [&](const char* name, double dfltFrac, double bboxOrigin,
+                           double bboxSize, double vp, bool isSize) {
+        const std::string* v = filterNode.attr(name);
+        if (!v) return unitsObb ? (isSize ? dfltFrac * bboxSize
+                                          : bboxOrigin + dfltFrac * bboxSize)
+                                : dfltFrac * vp;
+        if (unitsObb) {
+            double frac = svgLengthIsPercent(*v)
+                              ? svgLength(*v, 1, st.fontSize)
+                              : std::strtod(v->c_str(), nullptr);
+            return isSize ? frac * bboxSize : bboxOrigin + frac * bboxSize;
+        }
+        return svgLength(*v, vp, st.fontSize);
+    };
+    double rx = regionCoord("x", -0.1, bx, bw, vpW, false);
+    double ry = regionCoord("y", -0.1, by, bh, vpH, false);
+    double rw = regionCoord("width", 1.2, bx, bw, vpW, true);
+    double rh = regionCoord("height", 1.2, by, bh, vpH, true);
+    Pt rc[4] = {ctm.apply({rx, ry}), ctm.apply({rx + rw, ry}),
+                ctm.apply({rx + rw, ry + rh}), ctm.apply({rx, ry + rh})};
+    double regionMinX = 1e30, regionMinY = 1e30, regionMaxX = -1e30,
+           regionMaxY = -1e30;
+    for (Pt c : rc) {
+        regionMinX = std::min(regionMinX, c.x);
+        regionMaxX = std::max(regionMaxX, c.x);
+        regionMinY = std::min(regionMinY, c.y);
+        regionMaxY = std::max(regionMaxY, c.y);
+    }
+    auto clipToRegion = [&](FilterBuf& buf, double subMinX, double subMinY,
+                            double subMaxX, double subMaxY) {
+        int x0 = (int)std::floor(std::max(regionMinX, subMinX));
+        int y0 = (int)std::floor(std::max(regionMinY, subMinY));
+        int x1 = (int)std::ceil(std::min(regionMaxX, subMaxX));
+        int y1 = (int)std::ceil(std::min(regionMaxY, subMaxY));
+        for (int y = 0; y < buf.h; ++y)
+            for (int x = 0; x < buf.w; ++x)
+                if (x < x0 || x >= x1 || y < y0 || y >= y1) {
+                    uint8_t* p = &buf.px[((size_t)y * buf.w + x) * 4];
+                    p[0] = p[1] = p[2] = p[3] = 0;
+                }
+    };
+    double scaleX = std::sqrt(ctm.a * ctm.a + ctm.b * ctm.b);
+    double scaleY = std::sqrt(ctm.c * ctm.c + ctm.d * ctm.d);
+    // Length in primitive units -> device px (x/y variants).
+    auto primLenX = [&](const std::string& v, double dflt = 0) {
+        if (v.empty()) return dflt;
+        if (primObb) {
+            double frac = svgLengthIsPercent(v) ? svgLength(v, 1, st.fontSize)
+                                                : std::strtod(v.c_str(), nullptr);
+            return frac * bw * scaleX;
+        }
+        return svgLength(v, vpW, st.fontSize, dflt) * scaleX;
+    };
+    auto primLenY = [&](const std::string& v, double dflt = 0) {
+        if (v.empty()) return dflt;
+        if (primObb) {
+            double frac = svgLengthIsPercent(v) ? svgLength(v, 1, st.fontSize)
+                                                : std::strtod(v.c_str(), nullptr);
+            return frac * bh * scaleY;
+        }
+        return svgLength(v, vpH, st.fontSize, dflt) * scaleY;
+    };
+    std::map<std::string, FilterBuf> results;
+    FilterBuf sourceGraphic;
+    sourceGraphic.w = W; sourceGraphic.h = H;
+    sourceGraphic.px = source.px;
+    results["SourceGraphic"] = sourceGraphic;
+    FilterBuf sourceAlpha = makeFilterBuf(W, H);
+    for (size_t i = 0; i < source.px.size(); i += 4)
+        sourceAlpha.px[i + 3] = source.px[i + 3];
+    results["SourceAlpha"] = sourceAlpha;
+    results["BackgroundImage"] = makeFilterBuf(W, H);
+    results["BackgroundAlpha"] = makeFilterBuf(W, H);
+    {
+        FilterBuf fillPaint = makeFilterBuf(W, H);
+        Color c = st.fill.kind == PaintSpec::Solid ? st.fill.color
+                                                   : Color{0, 0, 0, 1};
+        for (size_t i = 0; i < fillPaint.px.size(); i += 4) {
+            fillPaint.px[i] = (uint8_t)std::lround(c.b * c.a * 255);
+            fillPaint.px[i + 1] = (uint8_t)std::lround(c.g * c.a * 255);
+            fillPaint.px[i + 2] = (uint8_t)std::lround(c.r * c.a * 255);
+            fillPaint.px[i + 3] = (uint8_t)std::lround(c.a * 255);
+        }
+        results["FillPaint"] = fillPaint;
+        results["StrokePaint"] = fillPaint;
+    }
+    FilterBuf last = sourceGraphic;
+    auto getInput = [&](const XmlNode& prim, const char* attrName,
+                        const FilterBuf& dflt) -> FilterBuf {
+        const std::string* in = prim.attr(attrName);
+        if (!in || in->empty()) return dflt;
+        auto it = results.find(*in);
+        return it == results.end() ? makeFilterBuf(W, H) : it->second;
+    };
+    for (const XmlNode& prim : filterNode.children) {
+        const std::string& nm = prim.name;
+        FilterBuf out = makeFilterBuf(W, H);
+        bool handled = true;
+        if (nm == "feGaussianBlur") {
+            out = getInput(prim, "in", last);
+            std::vector<double> sd = parseNumList(prim.attrOr("stdDeviation", "0"));
+            double sx = sd.empty() ? 0 : sd[0];
+            double sy = sd.size() > 1 ? sd[1] : sx;
+            if (primObb) { sx *= bw * scaleX; sy *= bh * scaleY; }
+            else { sx *= scaleX; sy *= scaleY; }
+            std::string edge = prim.attrOr("edgeMode", "duplicate");
+            int edgeMode = edge == "wrap" ? 1 : edge == "none" ? 2 : 0;
+            filterGaussianBlur(out, sx, sy, edgeMode);
+        } else if (nm == "feOffset") {
+            FilterBuf in = getInput(prim, "in", last);
+            int dx = (int)std::lround(primLenX(prim.attrOr("dx", "0")));
+            int dy = (int)std::lround(primLenY(prim.attrOr("dy", "0")));
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    int sx = x - dx, sy = y - dy;
+                    if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
+                    std::memcpy(&out.px[((size_t)y * W + x) * 4],
+                                &in.px[((size_t)sy * W + sx) * 4], 4);
+                }
+        } else if (nm == "feFlood") {
+            Color c{0, 0, 0, 1};
+            auto decls = parseDecls(prim.attrOr("style", ""));
+            std::string fc = prim.attrOr("flood-color", "");
+            if (decls.count("flood-color")) fc = decls["flood-color"];
+            if (!fc.empty()) parseCssColor(fc, c);
+            std::string fo = prim.attrOr("flood-opacity", "");
+            if (decls.count("flood-opacity")) fo = decls["flood-opacity"];
+            if (!fo.empty()) c.a *= clampd(std::strtod(fo.c_str(), nullptr), 0, 1);
+            for (size_t i = 0; i < out.px.size(); i += 4) {
+                out.px[i] = (uint8_t)std::lround(c.b * c.a * 255);
+                out.px[i + 1] = (uint8_t)std::lround(c.g * c.a * 255);
+                out.px[i + 2] = (uint8_t)std::lround(c.r * c.a * 255);
+                out.px[i + 3] = (uint8_t)std::lround(c.a * 255);
+            }
+        } else if (nm == "feColorMatrix") {
+            FilterBuf in = getInput(prim, "in", last);
+            std::string type = prim.attrOr("type", "matrix");
+            double m[20] = {1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,1,0};
+            std::vector<double> vals = parseNumList(prim.attrOr("values", ""));
+            if (type == "matrix" && vals.size() >= 20) {
+                for (int i = 0; i < 20; ++i) m[i] = vals[i];
+            } else if (type == "saturate") {
+                double s = vals.empty() ? 1 : vals[0];
+                double mm[20] = {
+                    0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0, 0,
+                    0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0, 0,
+                    0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0, 0,
+                    0, 0, 0, 1, 0};
+                std::memcpy(m, mm, sizeof(m));
+            } else if (type == "hueRotate") {
+                double ang = (vals.empty() ? 0 : vals[0]) * kPi / 180.0;
+                double c = std::cos(ang), s = std::sin(ang);
+                double mm[20] = {
+                    0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715,
+                    0.072 - c * 0.072 + s * 0.928, 0, 0,
+                    0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140,
+                    0.072 - c * 0.072 - s * 0.283, 0, 0,
+                    0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715,
+                    0.072 + c * 0.928 + s * 0.072, 0, 0,
+                    0, 0, 0, 1, 0};
+                std::memcpy(m, mm, sizeof(m));
+            } else if (type == "luminanceToAlpha") {
+                double mm[20] = {0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0,
+                                 0.2125, 0.7154, 0.0721, 0, 0};
+                std::memcpy(m, mm, sizeof(m));
+            }
+            for (size_t i = 0; i < in.px.size(); i += 4) {
+                // premultiplied BGRA -> RGBA doubles
+                double rgba[4] = {in.px[i + 2] / 255.0, in.px[i + 1] / 255.0,
+                                  in.px[i] / 255.0, in.px[i + 3] / 255.0};
+                double res[4];
+                for (int row = 0; row < 4; ++row) {
+                    res[row] = m[row * 5] * rgba[0] + m[row * 5 + 1] * rgba[1] +
+                               m[row * 5 + 2] * rgba[2] + m[row * 5 + 3] * rgba[3] +
+                               m[row * 5 + 4];
+                    res[row] = clampd(res[row], 0, 1);
+                }
+                out.px[i] = (uint8_t)std::lround(res[2] * 255);
+                out.px[i + 1] = (uint8_t)std::lround(res[1] * 255);
+                out.px[i + 2] = (uint8_t)std::lround(res[0] * 255);
+                out.px[i + 3] = (uint8_t)std::lround(res[3] * 255);
+            }
+        } else if (nm == "feComposite") {
+            FilterBuf in1 = getInput(prim, "in", last);
+            FilterBuf in2 = getInput(prim, "in2", makeFilterBuf(W, H));
+            std::string op = prim.attrOr("operator", "over");
+            double k1 = std::strtod(prim.attrOr("k1", "0").c_str(), nullptr);
+            double k2 = std::strtod(prim.attrOr("k2", "0").c_str(), nullptr);
+            double k3 = std::strtod(prim.attrOr("k3", "0").c_str(), nullptr);
+            double k4 = std::strtod(prim.attrOr("k4", "0").c_str(), nullptr);
+            for (size_t i = 0; i < out.px.size(); i += 4) {
+                double a1 = in1.px[i + 3] / 255.0, a2 = in2.px[i + 3] / 255.0;
+                for (int c = 0; c < 4; ++c) {
+                    double c1 = in1.px[i + c] / 255.0;
+                    double c2 = in2.px[i + c] / 255.0;
+                    double v;
+                    if (op == "in") v = c1 * a2;
+                    else if (op == "out") v = c1 * (1 - a2);
+                    else if (op == "atop") v = c1 * a2 + c2 * (1 - a1);
+                    else if (op == "xor") v = c1 * (1 - a2) + c2 * (1 - a1);
+                    else if (op == "arithmetic")
+                        v = k1 * c1 * c2 + k2 * c1 + k3 * c2 + k4;
+                    else if (op == "lighter") v = c1 + c2;
+                    else v = c1 + c2 * (1 - a1);  // over
+                    out.px[i + c] = (uint8_t)clampd(std::lround(v * 255), 0, 255);
+                }
+            }
+        } else if (nm == "feBlend") {
+            FilterBuf in1 = getInput(prim, "in", last);
+            FilterBuf in2 = getInput(prim, "in2", makeFilterBuf(W, H));
+            std::string mode = prim.attrOr("mode", "normal");
+            for (size_t i = 0; i < out.px.size(); i += 4) {
+                double a1 = in1.px[i + 3] / 255.0, a2 = in2.px[i + 3] / 255.0;
+                double ao = a1 + a2 - a1 * a2;
+                for (int c = 0; c < 3; ++c) {
+                    double c1 = a1 > 0 ? in1.px[i + c] / 255.0 / a1 : 0;
+                    double c2 = a2 > 0 ? in2.px[i + c] / 255.0 / a2 : 0;
+                    double blended;
+                    if (mode == "multiply") blended = c1 * c2;
+                    else if (mode == "screen") blended = c1 + c2 - c1 * c2;
+                    else if (mode == "darken") blended = std::min(c1, c2);
+                    else if (mode == "lighten") blended = std::max(c1, c2);
+                    else if (mode == "overlay")
+                        blended = c2 < 0.5 ? 2 * c1 * c2
+                                           : 1 - 2 * (1 - c1) * (1 - c2);
+                    else blended = c1;  // normal
+                    double v = a1 * (1 - a2) * c1 + a1 * a2 * blended +
+                               (1 - a1) * a2 * c2;
+                    out.px[i + c] = (uint8_t)clampd(std::lround(v * 255), 0, 255);
+                }
+                out.px[i + 3] = (uint8_t)clampd(std::lround(ao * 255), 0, 255);
+            }
+        } else if (nm == "feMerge") {
+            for (const XmlNode& mergeNode : prim.children) {
+                if (mergeNode.name != "feMergeNode") continue;
+                FilterBuf in = getInput(mergeNode, "in", makeFilterBuf(W, H));
+                for (size_t i = 0; i < out.px.size(); i += 4) {
+                    double sa = in.px[i + 3] / 255.0;
+                    double inv = 1 - sa;
+                    for (int c = 0; c < 3; ++c)
+                        out.px[i + c] = (uint8_t)std::lround(
+                            in.px[i + c] + out.px[i + c] * inv);
+                    out.px[i + 3] = (uint8_t)std::lround(
+                        sa * 255 + out.px[i + 3] * inv);
+                }
+            }
+        } else if (nm == "feDropShadow") {
+            FilterBuf in = getInput(prim, "in", last);
+            FilterBuf shadow = makeFilterBuf(W, H);
+            Color c{0, 0, 0, 1};
+            auto decls = parseDecls(prim.attrOr("style", ""));
+            std::string fc = prim.attrOr("flood-color", "");
+            if (decls.count("flood-color")) fc = decls["flood-color"];
+            if (!fc.empty()) parseCssColor(fc, c);
+            std::string fo = prim.attrOr("flood-opacity", "");
+            if (decls.count("flood-opacity")) fo = decls["flood-opacity"];
+            if (!fo.empty()) c.a *= clampd(std::strtod(fo.c_str(), nullptr), 0, 1);
+            for (size_t i = 0; i < shadow.px.size(); i += 4) {
+                double a = in.px[i + 3] / 255.0 * c.a;
+                shadow.px[i] = (uint8_t)std::lround(c.b * a * 255);
+                shadow.px[i + 1] = (uint8_t)std::lround(c.g * a * 255);
+                shadow.px[i + 2] = (uint8_t)std::lround(c.r * a * 255);
+                shadow.px[i + 3] = (uint8_t)std::lround(a * 255);
+            }
+            std::vector<double> sd = parseNumList(prim.attrOr("stdDeviation", "0"));
+            double sx = sd.empty() ? 0 : sd[0];
+            double sy = sd.size() > 1 ? sd[1] : sx;
+            if (primObb) { sx *= bw * scaleX; sy *= bh * scaleY; }
+            else { sx *= scaleX; sy *= scaleY; }
+            filterGaussianBlur(shadow, sx, sy, 0);
+            int dx = (int)std::lround(primLenX(prim.attrOr("dx", "0")));
+            int dy = (int)std::lround(primLenY(prim.attrOr("dy", "0")));
+            FilterBuf shifted = makeFilterBuf(W, H);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    int srcX = x - dx, srcY = y - dy;
+                    if (srcX < 0 || srcX >= W || srcY < 0 || srcY >= H) continue;
+                    std::memcpy(&shifted.px[((size_t)y * W + x) * 4],
+                                &shadow.px[((size_t)srcY * W + srcX) * 4], 4);
+                }
+            out = shifted;
+            for (size_t i = 0; i < out.px.size(); i += 4) {
+                double sa = in.px[i + 3] / 255.0;
+                double inv = 1 - sa;
+                for (int c2 = 0; c2 < 3; ++c2)
+                    out.px[i + c2] = (uint8_t)std::lround(
+                        in.px[i + c2] + out.px[i + c2] * inv);
+                out.px[i + 3] = (uint8_t)std::lround(sa * 255 + out.px[i + 3] * inv);
+            }
+        } else if (nm == "feTurbulence") {
+            std::vector<double> bf = parseNumList(prim.attrOr("baseFrequency", "0"));
+            double bfx = bf.empty() ? 0 : bf[0];
+            double bfy = bf.size() > 1 ? bf[1] : bfx;
+            int octaves = std::max(1, std::atoi(prim.attrOr("numOctaves", "1").c_str()));
+            int seed = std::atoi(prim.attrOr("seed", "0").c_str());
+            bool fractal = prim.attrOr("type", "turbulence") == "fractalNoise";
+            // Frequency is per user unit; convert device px back to user.
+            Mat inv;
+            bool haveInv = matInv(ctm, inv);
+            Perlin perlin[4] = {Perlin(seed), Perlin(seed + 101),
+                                Perlin(seed + 202), Perlin(seed + 303)};
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    Pt user = haveInv ? inv.apply({x + 0.5, y + 0.5})
+                                      : Pt{(double)x, (double)y};
+                    uint8_t* px = &out.px[((size_t)y * W + x) * 4];
+                    double rgba[4];
+                    for (int ch = 0; ch < 4; ++ch) {
+                        double amp = 1, freq = 1, sum = 0, norm = 0;
+                        for (int o = 0; o < octaves; ++o) {
+                            double n = perlin[ch].noise(user.x * bfx * freq,
+                                                        user.y * bfy * freq);
+                            sum += amp * (fractal ? n : std::fabs(n));
+                            norm += amp;
+                            amp *= 0.5;
+                            freq *= 2;
+                        }
+                        double v = fractal ? 0.5 + 0.5 * (sum / norm)
+                                           : sum / norm;
+                        rgba[ch] = clampd(v, 0, 1);
+                    }
+                    double a = rgba[3];
+                    px[0] = (uint8_t)std::lround(rgba[2] * a * 255);
+                    px[1] = (uint8_t)std::lround(rgba[1] * a * 255);
+                    px[2] = (uint8_t)std::lround(rgba[0] * a * 255);
+                    px[3] = (uint8_t)std::lround(a * 255);
+                }
+            }
+        } else if (nm == "feComponentTransfer") {
+            FilterBuf in = getInput(prim, "in", last);
+            out = in;
+            struct Func { std::string type = "identity"; std::vector<double> table;
+                          double slope = 1, intercept = 0, amp = 1, exp = 1, off = 0; };
+            Func funcs[4];
+            for (const XmlNode& child : prim.children) {
+                int idx = child.name == "feFuncR" ? 0 : child.name == "feFuncG" ? 1
+                          : child.name == "feFuncB" ? 2 : child.name == "feFuncA" ? 3 : -1;
+                if (idx < 0) continue;
+                Func& fn = funcs[idx];
+                fn.type = child.attrOr("type", "identity");
+                fn.table = parseNumList(child.attrOr("tableValues", ""));
+                fn.slope = std::strtod(child.attrOr("slope", "1").c_str(), nullptr);
+                fn.intercept = std::strtod(child.attrOr("intercept", "0").c_str(), nullptr);
+                fn.amp = std::strtod(child.attrOr("amplitude", "1").c_str(), nullptr);
+                fn.exp = std::strtod(child.attrOr("exponent", "1").c_str(), nullptr);
+                fn.off = std::strtod(child.attrOr("offset", "0").c_str(), nullptr);
+            }
+            auto applyFunc = [](const Func& fn, double v) {
+                if (fn.type == "table" && fn.table.size() >= 2) {
+                    double pos = clampd(v, 0, 1) * (fn.table.size() - 1);
+                    int i = std::min((int)pos, (int)fn.table.size() - 2);
+                    double frac = pos - i;
+                    return fn.table[i] * (1 - frac) + fn.table[i + 1] * frac;
+                }
+                if (fn.type == "discrete" && !fn.table.empty()) {
+                    int i = std::min((int)(clampd(v, 0, 1) * fn.table.size()),
+                                     (int)fn.table.size() - 1);
+                    return fn.table[i];
+                }
+                if (fn.type == "linear") return fn.slope * v + fn.intercept;
+                if (fn.type == "gamma")
+                    return fn.amp * std::pow(clampd(v, 0, 1), fn.exp) + fn.off;
+                return v;
+            };
+            for (size_t i = 0; i < in.px.size(); i += 4) {
+                double a = in.px[i + 3] / 255.0;
+                double rgba[4] = {a > 0 ? in.px[i + 2] / 255.0 / a : 0,
+                                  a > 0 ? in.px[i + 1] / 255.0 / a : 0,
+                                  a > 0 ? in.px[i] / 255.0 / a : 0, a};
+                double na = clampd(applyFunc(funcs[3], rgba[3]), 0, 1);
+                out.px[i] = (uint8_t)std::lround(
+                    clampd(applyFunc(funcs[2], rgba[2]), 0, 1) * na * 255);
+                out.px[i + 1] = (uint8_t)std::lround(
+                    clampd(applyFunc(funcs[1], rgba[1]), 0, 1) * na * 255);
+                out.px[i + 2] = (uint8_t)std::lround(
+                    clampd(applyFunc(funcs[0], rgba[0]), 0, 1) * na * 255);
+                out.px[i + 3] = (uint8_t)std::lround(na * 255);
+            }
+        } else if (nm == "feMorphology") {
+            FilterBuf in = getInput(prim, "in", last);
+            std::vector<double> rad = parseNumList(prim.attrOr("radius", "0"));
+            double rxv = rad.empty() ? 0 : rad[0];
+            double ryv = rad.size() > 1 ? rad[1] : rxv;
+            int radX = (int)std::lround(primObb ? rxv * bw * scaleX : rxv * scaleX);
+            int radY = (int)std::lround(primObb ? ryv * bh * scaleY : ryv * scaleY);
+            bool dilate = prim.attrOr("operator", "erode") == "dilate";
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    uint8_t best[4] = {dilate ? (uint8_t)0 : (uint8_t)255,
+                                       dilate ? (uint8_t)0 : (uint8_t)255,
+                                       dilate ? (uint8_t)0 : (uint8_t)255,
+                                       dilate ? (uint8_t)0 : (uint8_t)255};
+                    for (int dy = -radY; dy <= radY; ++dy)
+                        for (int dx = -radX; dx <= radX; ++dx) {
+                            int sx = std::min(W - 1, std::max(0, x + dx));
+                            int sy = std::min(H - 1, std::max(0, y + dy));
+                            const uint8_t* p = &in.px[((size_t)sy * W + sx) * 4];
+                            for (int c = 0; c < 4; ++c)
+                                best[c] = dilate ? std::max(best[c], p[c])
+                                                 : std::min(best[c], p[c]);
+                        }
+                    std::memcpy(&out.px[((size_t)y * W + x) * 4], best, 4);
+                }
+        } else if (nm == "feConvolveMatrix") {
+            FilterBuf in = getInput(prim, "in", last);
+            std::vector<double> order = parseNumList(prim.attrOr("order", "3"));
+            int ow = order.empty() ? 3 : (int)order[0];
+            int oh = order.size() > 1 ? (int)order[1] : ow;
+            std::vector<double> kernel = parseNumList(prim.attrOr("kernelMatrix", ""));
+            double divisor = std::strtod(prim.attrOr("divisor", "0").c_str(), nullptr);
+            if (divisor == 0) {
+                for (double k : kernel) divisor += k;
+                if (divisor == 0) divisor = 1;
+            }
+            double bias = std::strtod(prim.attrOr("bias", "0").c_str(), nullptr);
+            int targetX = prim.attr("targetX")
+                              ? std::atoi(prim.attrOr("targetX", "0").c_str())
+                              : ow / 2;
+            int targetY = prim.attr("targetY")
+                              ? std::atoi(prim.attrOr("targetY", "0").c_str())
+                              : oh / 2;
+            bool preserveAlpha = prim.attrOr("preserveAlpha", "false") == "true";
+            if ((int)kernel.size() >= ow * oh && ow > 0 && oh > 0) {
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        double acc[4] = {0, 0, 0, 0};
+                        for (int ky = 0; ky < oh; ++ky)
+                            for (int kx = 0; kx < ow; ++kx) {
+                                int sx = std::min(W - 1, std::max(0, x + kx - targetX));
+                                int sy = std::min(H - 1, std::max(0, y + ky - targetY));
+                                double k = kernel[ky * ow + kx];
+                                const uint8_t* p = &in.px[((size_t)sy * W + sx) * 4];
+                                for (int c = 0; c < 4; ++c) acc[c] += p[c] * k;
+                            }
+                        uint8_t* dst = &out.px[((size_t)y * W + x) * 4];
+                        for (int c = 0; c < 4; ++c)
+                            dst[c] = (uint8_t)clampd(
+                                std::lround(acc[c] / divisor + bias * 255), 0, 255);
+                        if (preserveAlpha)
+                            dst[3] = in.px[((size_t)y * W + x) * 4 + 3];
+                    }
+            } else out = in;
+        } else if (nm == "feDisplacementMap") {
+            FilterBuf in1 = getInput(prim, "in", last);
+            FilterBuf in2 = getInput(prim, "in2", makeFilterBuf(W, H));
+            double scale = std::strtod(prim.attrOr("scale", "0").c_str(), nullptr);
+            if (!primObb) scale *= scaleX;
+            else scale *= bw * scaleX;
+            auto channel = [&](const std::string& name) {
+                return name == "R" ? 2 : name == "G" ? 1 : name == "B" ? 0 : 3;
+            };
+            int xc = channel(prim.attrOr("xChannelSelector", "A"));
+            int yc = channel(prim.attrOr("yChannelSelector", "A"));
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const uint8_t* p2 = &in2.px[((size_t)y * W + x) * 4];
+                    int sx = x + (int)std::lround(scale * (p2[xc] / 255.0 - 0.5));
+                    int sy = y + (int)std::lround(scale * (p2[yc] / 255.0 - 0.5));
+                    if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
+                    std::memcpy(&out.px[((size_t)y * W + x) * 4],
+                                &in1.px[((size_t)sy * W + sx) * 4], 4);
+                }
+        } else if (nm == "feTile") {
+            FilterBuf in = getInput(prim, "in", last);
+            // Tile the input's primitive subregion (or filter region).
+            double subX = prim.attr("x") ? primLenX(prim.attrOr("x", "0")) +
+                                               ctm.apply({bx, by}).x
+                                         : regionMinX;
+            double subY = prim.attr("y") ? primLenY(prim.attrOr("y", "0")) +
+                                               ctm.apply({bx, by}).y
+                                         : regionMinY;
+            double subW = prim.attr("width") ? primLenX(prim.attrOr("width", "0"))
+                                             : regionMaxX - regionMinX;
+            double subH = prim.attr("height") ? primLenY(prim.attrOr("height", "0"))
+                                              : regionMaxY - regionMinY;
+            if (subW > 0 && subH > 0) {
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        int sx = (int)(subX + std::fmod(x - subX, subW));
+                        int sy = (int)(subY + std::fmod(y - subY, subH));
+                        if (sx < 0) sx += (int)subW;
+                        if (sy < 0) sy += (int)subH;
+                        sx = std::min(W - 1, std::max(0, sx));
+                        sy = std::min(H - 1, std::max(0, sy));
+                        std::memcpy(&out.px[((size_t)y * W + x) * 4],
+                                    &in.px[((size_t)sy * W + sx) * 4], 4);
+                    }
+            }
+        } else if (nm == "feImage") {
+            const std::string* href = prim.attr("href");
+            if (href && !href->empty()) {
+                std::vector<uint8_t> bytes;
+                std::string mime, err;
+                if (loadSvgHref(*href, bytes, mime, err)) {
+                    DecodedImage img;
+                    double iw = prim.attr("width")
+                                    ? primLenX(prim.attrOr("width", "0"))
+                                    : regionMaxX - regionMinX;
+                    double ih = prim.attr("height")
+                                    ? primLenY(prim.attrOr("height", "0"))
+                                    : regionMaxY - regionMinY;
+                    if (decodeSvgHrefImage(bytes, mime, (int)iw, (int)ih, img,
+                                           err)) {
+                        Canvas tmp;
+                        tmp.W = source.W; tmp.H = source.H; tmp.SS = source.SS;
+                        tmp.px.assign(source.px.size(), 0);
+                        double ix = prim.attr("x")
+                                        ? primLenX(prim.attrOr("x", "0")) +
+                                              ctm.apply({bx, by}).x
+                                        : regionMinX;
+                        double iy = prim.attr("y")
+                                        ? primLenY(prim.attrOr("y", "0")) +
+                                              ctm.apply({bx, by}).y
+                                        : regionMinY;
+                        Mat mat = matMul(matTranslate(ix, iy),
+                                         matScale(iw, ih));
+                        tmp.drawImage(img.rgba.data(), img.w, img.h, mat, 1.0);
+                        out.px = tmp.px;
+                    } else warn("SVG feImage decode failed: " + err);
+                } else warn("SVG feImage: " + err);
+            }
+        } else if (nm == "feDiffuseLighting" || nm == "feSpecularLighting") {
+            warn("SVG " + nm + " not implemented (passthrough)");
+            out = getInput(prim, "in", last);
+        } else {
+            handled = false;
+        }
+        if (!handled) continue;
+        // Primitive subregion clip (x/y/width/height on the primitive).
+        double subMinX = regionMinX, subMinY = regionMinY;
+        double subMaxX = regionMaxX, subMaxY = regionMaxY;
+        if (prim.attr("x") || prim.attr("y") || prim.attr("width") ||
+            prim.attr("height")) {
+            Pt origin = ctm.apply({bx, by});
+            if (prim.attr("x"))
+                subMinX = primObb ? origin.x + primLenX(prim.attrOr("x", "0"))
+                                  : ctm.apply({svgLength(prim.attrOr("x", "0"),
+                                                         vpW, st.fontSize),
+                                               by}).x;
+            if (prim.attr("y"))
+                subMinY = primObb ? origin.y + primLenY(prim.attrOr("y", "0"))
+                                  : ctm.apply({bx,
+                                               svgLength(prim.attrOr("y", "0"),
+                                                         vpH, st.fontSize)}).y;
+            if (prim.attr("width"))
+                subMaxX = subMinX + primLenX(prim.attrOr("width", "0"));
+            if (prim.attr("height"))
+                subMaxY = subMinY + primLenY(prim.attrOr("height", "0"));
+        }
+        clipToRegion(out, subMinX, subMinY, subMaxX, subMaxY);
+        last = out;
+        if (const std::string* result = prim.attr("result"))
+            if (!result->empty()) results[*result] = out;
+    }
+    Canvas result;
+    result.W = source.W;
+    result.H = source.H;
+    result.SS = source.SS;
+    result.px = last.px;
+    (void)ancestors;
+    return result;
+}
+
+void SvgRenderer::applyMask(const XmlNode& maskNode, Canvas& target,
+                            const Mat& ctm, const SvgStyle& st, double bx,
+                            double by, double bw, double bh,
+                            std::vector<const XmlNode*>& ancestors, int depth) {
+    bool unitsObb = maskNode.attrOr("maskUnits", "objectBoundingBox") !=
+                    "userSpaceOnUse";
+    bool contentObb = maskNode.attrOr("maskContentUnits", "userSpaceOnUse") ==
+                      "objectBoundingBox";
+    auto coord = [&](const char* name, double dfltFrac, double bboxOrigin,
+                     double bboxSize, double vp, bool isSize) {
+        const std::string* v = maskNode.attr(name);
+        if (!v) return unitsObb ? (isSize ? dfltFrac * bboxSize
+                                          : bboxOrigin + dfltFrac * bboxSize)
+                                : dfltFrac * vp;
+        if (unitsObb) {
+            double frac = svgLengthIsPercent(*v)
+                              ? svgLength(*v, 1, st.fontSize)
+                              : std::strtod(v->c_str(), nullptr);
+            return isSize ? frac * bboxSize : bboxOrigin + frac * bboxSize;
+        }
+        return svgLength(*v, vp, st.fontSize);
+    };
+    double mx = coord("x", -0.1, bx, bw, vpW, false);
+    double my = coord("y", -0.1, by, bh, vpH, false);
+    double mw = coord("width", 1.2, bx, bw, vpW, true);
+    double mh = coord("height", 1.2, by, bh, vpH, true);
+    Canvas maskCanvas;
+    maskCanvas.W = target.W;
+    maskCanvas.H = target.H;
+    maskCanvas.SS = target.SS;
+    maskCanvas.px.assign(target.px.size(), 0);
+    SvgRenderer sub = fork(maskCanvas);
+    Mat contentCtm = ctm;
+    if (contentObb)
+        contentCtm = matMul(ctm, matMul(matTranslate(bx, by), matScale(bw, bh)));
+    SvgStyle maskStyle = computeStyle(maskNode, st, ancestors);
+    ancestors.push_back(&maskNode);
+    for (const XmlNode& child : maskNode.children)
+        sub.renderNode(child, contentCtm, maskStyle, 1.0, ancestors, depth + 1);
     ancestors.pop_back();
-    if (clipped) cv.clip = savedClip;
+    if (!sub.warnings.empty()) warn(sub.warnings);
+    bool luminance = maskNode.attrOr("mask-type", "luminance") != "alpha";
+    auto decls = parseDecls(maskNode.attrOr("style", ""));
+    if (decls.count("mask-type"))
+        luminance = lowerStr(decls["mask-type"]) != "alpha";
+    // Region clip in device px.
+    Pt corners[4] = {ctm.apply({mx, my}), ctm.apply({mx + mw, my}),
+                     ctm.apply({mx + mw, my + mh}), ctm.apply({mx, my + mh})};
+    double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    for (Pt c : corners) {
+        minX = std::min(minX, c.x); maxX = std::max(maxX, c.x);
+        minY = std::min(minY, c.y); maxY = std::max(maxY, c.y);
+    }
+    for (int y = 0; y < target.sh(); ++y) {
+        for (int x = 0; x < target.sw(); ++x) {
+            size_t i = ((size_t)y * target.sw() + x) * 4;
+            double maskValue = 0;
+            if (x >= minX && x < maxX && y >= minY && y < maxY) {
+                const uint8_t* mp = &maskCanvas.px[i];
+                if (luminance) {
+                    // Luminance of premultiplied color (alpha already folded).
+                    maskValue = (0.2125 * mp[2] + 0.7154 * mp[1] +
+                                 0.0721 * mp[0]) / 255.0;
+                } else {
+                    maskValue = mp[3] / 255.0;
+                }
+            }
+            for (int c = 0; c < 4; ++c)
+                target.px[i + c] =
+                    (uint8_t)std::lround(target.px[i + c] * maskValue);
+        }
+    }
 }
 
 bool renderSvgBytes(const uint8_t* d, size_t n, int reqW, int reqH, StarRasterImage& out) {
@@ -2409,6 +5073,7 @@ struct PdfObject {
     PdfValue value;
     bool hasStream = false;
     std::vector<uint8_t> stream;
+    int gen = 0;
 };
 struct PdfParser {
     const char* s;
@@ -2577,11 +5242,23 @@ struct PdfParser {
     }
 };
 
+struct PdfSecurity {
+    bool present = false;
+    bool authenticated = false;
+    int V = 0, R = 0, lengthBits = 40;
+    std::vector<uint8_t> fileKey;
+    std::string stmCfm = "Identity";  // V2 (RC4), AESV2, AESV3, Identity, None
+    std::string strCfm = "Identity";
+    bool encryptMetadata = true;
+    std::string error;
+};
 struct PdfDoc {
     std::map<int, PdfObject> objs;
     PdfValue trailer;
     bool encrypted = false;
     bool hasObjStm = false;
+    PdfSecurity security;
+    int encryptObjNum = -1;
     std::string error;
     const PdfValue* resolve(const PdfValue* v) const {
         int guard = 0;
@@ -2610,6 +5287,304 @@ struct PdfDoc {
     }
 };
 
+bool decodePdfStream(const PdfDoc& doc, const PdfValue& dict,
+                     const std::vector<uint8_t>& raw,
+                     std::vector<uint8_t>& out, std::string& err);
+// PDF Standard security handler (R2-R6) + password state.
+std::mutex g_pdfPasswordMutex;
+std::string g_pdfPassword;      // UTF-8 (or Latin-1 bytes for R<=4)
+bool g_pdfPasswordSet = false;
+std::string pdfPasswordCandidate() {
+    std::lock_guard<std::mutex> lock(g_pdfPasswordMutex);
+    if (g_pdfPasswordSet) return g_pdfPassword;
+    if (const char* env = std::getenv("STARPLAYER_PDF_PASSWORD"))
+        return env;
+    return "";
+}
+
+const uint8_t kPdfPadding[32] = {
+    0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,
+    0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,
+    0x64,0x53,0x69,0x7A};
+std::vector<uint8_t> pdfPadPassword(const std::string& pw) {
+    std::vector<uint8_t> out(32);
+    size_t take = std::min<size_t>(pw.size(), 32);
+    std::memcpy(out.data(), pw.data(), take);
+    if (take < 32) std::memcpy(out.data() + take, kPdfPadding, 32 - take);
+    return out;
+}
+// R<=4 file key from padded password (Algorithm 3.2).
+std::vector<uint8_t> pdfFileKeyR4(const std::vector<uint8_t>& paddedPw,
+                                  const std::string& ownerEntry, int32_t perms,
+                                  const std::string& id0, int R, int keyLen,
+                                  bool encryptMetadata) {
+    std::vector<uint8_t> input = paddedPw;
+    input.insert(input.end(), ownerEntry.begin(), ownerEntry.end());
+    for (int i = 0; i < 4; ++i) input.push_back((uint8_t)(perms >> (8 * i)));
+    input.insert(input.end(), id0.begin(), id0.end());
+    if (R >= 4 && !encryptMetadata) {
+        input.insert(input.end(), {0xFF, 0xFF, 0xFF, 0xFF});
+    }
+    std::vector<uint8_t> digest = md5Of(input);
+    if (R >= 3) {
+        for (int i = 0; i < 50; ++i)
+            digest = md5Of(digest.data(), keyLen);
+    }
+    digest.resize(keyLen);
+    return digest;
+}
+std::vector<uint8_t> pdfUserEntryR4(const std::vector<uint8_t>& fileKey,
+                                    const std::string& id0, int R) {
+    if (R == 2) {
+        std::vector<uint8_t> out(kPdfPadding, kPdfPadding + 32);
+        rc4Crypt(fileKey.data(), fileKey.size(), out.data(), out.size());
+        return out;
+    }
+    std::vector<uint8_t> input(kPdfPadding, kPdfPadding + 32);
+    input.insert(input.end(), id0.begin(), id0.end());
+    std::vector<uint8_t> val = md5Of(input);
+    std::vector<uint8_t> key = fileKey;
+    rc4Crypt(key.data(), key.size(), val.data(), val.size());
+    for (int i = 1; i <= 19; ++i) {
+        std::vector<uint8_t> k = fileKey;
+        for (uint8_t& b : k) b ^= (uint8_t)i;
+        rc4Crypt(k.data(), k.size(), val.data(), val.size());
+    }
+    val.insert(val.end(), 16, 0);  // arbitrary padding bytes
+    return val;
+}
+// R6 hash (Algorithm 2.B). userKey is the 48-byte U entry for owner
+// passwords, empty for user passwords.
+std::vector<uint8_t> pdfHashR6(const std::string& password,
+                               const uint8_t* salt, size_t saltLen,
+                               const uint8_t* userKey, size_t userKeyLen) {
+    std::vector<uint8_t> input(password.begin(), password.end());
+    input.insert(input.end(), salt, salt + saltLen);
+    if (userKeyLen) input.insert(input.end(), userKey, userKey + userKeyLen);
+    std::vector<uint8_t> k = sha2Of(256, input);
+    for (int round = 0;; ++round) {
+        std::vector<uint8_t> k1;
+        k1.reserve((password.size() + k.size() + userKeyLen) * 64);
+        for (int i = 0; i < 64; ++i) {
+            k1.insert(k1.end(), password.begin(), password.end());
+            k1.insert(k1.end(), k.begin(), k.end());
+            if (userKeyLen) k1.insert(k1.end(), userKey, userKey + userKeyLen);
+        }
+        std::vector<uint8_t> e = aesCbcEncrypt(k.data(), 16, k.data() + 16,
+                                               k1.data(), k1.size(), false);
+        int mod = 0;
+        for (int i = 0; i < 16; ++i) mod += e[i];
+        mod %= 3;
+        k = sha2Of(mod == 0 ? 256 : mod == 1 ? 384 : 512, e);
+        if (round >= 64 && e.back() <= round - 32) break;
+        if (round > 10000) break;  // safety
+    }
+    k.resize(32);
+    return k;
+}
+std::vector<uint8_t> pdfHashR5R6(int R, const std::string& password,
+                                 const uint8_t* salt, size_t saltLen,
+                                 const uint8_t* userKey, size_t userKeyLen) {
+    if (R == 6) return pdfHashR6(password, salt, saltLen, userKey, userKeyLen);
+    std::vector<uint8_t> input(password.begin(), password.end());
+    input.insert(input.end(), salt, salt + saltLen);
+    if (userKeyLen) input.insert(input.end(), userKey, userKey + userKeyLen);
+    return sha2Of(256, input);
+}
+// Authenticate against the Encrypt dict. Tries the empty password, then the
+// configured candidate. On success fills security.fileKey etc.
+bool pdfAuthenticate(const PdfDoc& doc, const PdfValue& enc, PdfSecurity& sec) {
+    sec.present = true;
+    sec.V = (int)doc.numOf(enc.get("V"));
+    sec.R = (int)doc.numOf(enc.get("R"));
+    sec.lengthBits = (int)doc.numOf(enc.get("Length"), sec.V == 1 ? 40 : 128);
+    if (const PdfValue* em = doc.resolve(enc.get("EncryptMetadata")))
+        if (em->type == PdfValue::Bool) sec.encryptMetadata = em->boolean;
+    std::string filter = doc.nameOf(enc.get("Filter"));
+    if (!filter.empty() && filter != "Standard") {
+        sec.error = "PDF: unsupported security handler /" + filter;
+        return false;
+    }
+    // Crypt filters (V>=4).
+    if (sec.V >= 4) {
+        std::string stmF = doc.nameOf(enc.get("StmF"));
+        std::string strF = doc.nameOf(enc.get("StrF"));
+        if (stmF.empty()) stmF = "Identity";
+        if (strF.empty()) strF = "Identity";
+        const PdfValue* cf = doc.resolve(enc.get("CF"));
+        auto cfmOf = [&](const std::string& name) {
+            if (name == "Identity") return std::string("Identity");
+            if (cf && cf->type == PdfValue::Dict) {
+                const PdfValue* f = doc.resolve(cf->get(name.c_str()));
+                if (f && f->type == PdfValue::Dict) {
+                    std::string cfm = doc.nameOf(f->get("CFM"));
+                    if (!cfm.empty()) return cfm;
+                }
+            }
+            return std::string("V2");
+        };
+        sec.stmCfm = cfmOf(stmF);
+        sec.strCfm = cfmOf(strF);
+    } else {
+        sec.stmCfm = sec.strCfm = "V2";  // RC4
+    }
+    const PdfValue* idArr = doc.resolve(doc.trailer.get("ID"));
+    std::string id0;
+    if (idArr && idArr->type == PdfValue::Array && !idArr->arr.empty()) {
+        const PdfValue* first = doc.resolve(&idArr->arr[0]);
+        if (first && first->type == PdfValue::Str) id0 = first->str;
+    }
+    auto strEntry = [&](const char* key) {
+        const PdfValue* v = doc.resolve(enc.get(key));
+        return v && v->type == PdfValue::Str ? v->str : std::string();
+    };
+    std::vector<std::string> candidates;
+    candidates.push_back("");
+    std::string configured = pdfPasswordCandidate();
+    if (!configured.empty()) candidates.push_back(configured);
+    if (sec.R >= 5) {
+        std::string U = strEntry("U"), O = strEntry("O");
+        std::string UE = strEntry("UE"), OE = strEntry("OE");
+        if (U.size() < 48 || O.size() < 48 || UE.size() < 32 || OE.size() < 32) {
+            sec.error = "PDF: malformed R5/R6 encryption dictionary";
+            return false;
+        }
+        for (std::string pw : candidates) {
+            if (pw.size() > 127) pw.resize(127);  // SASLprep approx: truncate
+            // User password?
+            std::vector<uint8_t> hash = pdfHashR5R6(
+                sec.R, pw, (const uint8_t*)U.data() + 32, 8, nullptr, 0);
+            bool isUser = std::memcmp(hash.data(), U.data(), 32) == 0;
+            std::vector<uint8_t> fileKey;
+            if (isUser) {
+                std::vector<uint8_t> keyHash = pdfHashR5R6(
+                    sec.R, pw, (const uint8_t*)U.data() + 40, 8, nullptr, 0);
+                uint8_t iv[16] = {};
+                if (!aesCbcDecrypt(keyHash.data(), 32, iv,
+                                   (const uint8_t*)UE.data(), 32, fileKey,
+                                   false))
+                    continue;
+            } else {
+                std::vector<uint8_t> oHash = pdfHashR5R6(
+                    sec.R, pw, (const uint8_t*)O.data() + 32, 8,
+                    (const uint8_t*)U.data(), 48);
+                if (std::memcmp(oHash.data(), O.data(), 32) != 0) continue;
+                std::vector<uint8_t> keyHash = pdfHashR5R6(
+                    sec.R, pw, (const uint8_t*)O.data() + 40, 8,
+                    (const uint8_t*)U.data(), 48);
+                uint8_t iv[16] = {};
+                if (!aesCbcDecrypt(keyHash.data(), 32, iv,
+                                   (const uint8_t*)OE.data(), 32, fileKey,
+                                   false))
+                    continue;
+            }
+            if (fileKey.size() != 32) continue;
+            sec.fileKey = fileKey;
+            sec.authenticated = true;
+            return true;
+        }
+        sec.error = "PDF: encrypted, password required or incorrect";
+        return false;
+    }
+    if (sec.R < 2 || sec.R > 4) {
+        sec.error = "PDF: unsupported encryption revision R" +
+                    std::to_string(sec.R);
+        return false;
+    }
+    int keyLen = sec.R == 2 ? 5 : std::max(5, std::min(16, sec.lengthBits / 8));
+    std::string O = strEntry("O"), U = strEntry("U");
+    int32_t perms = (int32_t)doc.numOf(enc.get("P"));
+    if (O.size() < 32 || U.size() < 32) {
+        sec.error = "PDF: malformed encryption dictionary";
+        return false;
+    }
+    for (const std::string& pw : candidates) {
+        // As user password.
+        std::vector<uint8_t> fileKey = pdfFileKeyR4(
+            pdfPadPassword(pw), O, perms, id0, sec.R, keyLen,
+            sec.encryptMetadata);
+        std::vector<uint8_t> uEntry = pdfUserEntryR4(fileKey, id0, sec.R);
+        size_t cmpLen = sec.R == 2 ? 32 : 16;
+        if (std::memcmp(uEntry.data(), U.data(), cmpLen) == 0) {
+            sec.fileKey = fileKey;
+            sec.authenticated = true;
+            return true;
+        }
+        // As owner password: decrypt O to recover padded user password.
+        std::vector<uint8_t> ownerDigest = md5Of(pdfPadPassword(pw));
+        if (sec.R >= 3) {
+            for (int i = 0; i < 50; ++i) ownerDigest = md5Of(ownerDigest);
+        }
+        std::vector<uint8_t> recovered(O.begin(), O.begin() + 32);
+        if (sec.R == 2) {
+            rc4Crypt(ownerDigest.data(), keyLen, recovered.data(), 32);
+        } else {
+            for (int i = 19; i >= 0; --i) {
+                std::vector<uint8_t> k(ownerDigest.begin(),
+                                       ownerDigest.begin() + keyLen);
+                for (uint8_t& b : k) b ^= (uint8_t)i;
+                rc4Crypt(k.data(), k.size(), recovered.data(), 32);
+            }
+        }
+        fileKey = pdfFileKeyR4(recovered, O, perms, id0, sec.R, keyLen,
+                               sec.encryptMetadata);
+        uEntry = pdfUserEntryR4(fileKey, id0, sec.R);
+        if (std::memcmp(uEntry.data(), U.data(), cmpLen) == 0) {
+            sec.fileKey = fileKey;
+            sec.authenticated = true;
+            return true;
+        }
+    }
+    sec.error = "PDF: encrypted, password required or incorrect";
+    return false;
+}
+// Decrypt one string/stream payload for an object.
+bool pdfDecryptBytes(const PdfSecurity& sec, const std::string& cfm,
+                     int objNum, int objGen, const uint8_t* data, size_t n,
+                     std::vector<uint8_t>& out) {
+    if (cfm == "Identity" || cfm == "None") {
+        out.assign(data, data + n);
+        return true;
+    }
+    if (sec.R >= 5 || cfm == "AESV3") {
+        if (n < 16) { out.clear(); return n == 0; }
+        return aesCbcDecrypt(sec.fileKey.data(), 32, data, data + 16, n - 16,
+                             out, true);
+    }
+    // R<=4 per-object key.
+    std::vector<uint8_t> keyInput = sec.fileKey;
+    keyInput.push_back((uint8_t)objNum);
+    keyInput.push_back((uint8_t)(objNum >> 8));
+    keyInput.push_back((uint8_t)(objNum >> 16));
+    keyInput.push_back((uint8_t)objGen);
+    keyInput.push_back((uint8_t)(objGen >> 8));
+    bool aes = cfm == "AESV2";
+    if (aes) keyInput.insert(keyInput.end(), {'s', 'A', 'l', 'T'});
+    std::vector<uint8_t> digest = md5Of(keyInput);
+    size_t objKeyLen = std::min<size_t>(sec.fileKey.size() + 5, 16);
+    if (aes) {
+        if (n < 16) { out.clear(); return n == 0; }
+        return aesCbcDecrypt(digest.data(), objKeyLen, data, data + 16, n - 16,
+                             out, true);
+    }
+    out.assign(data, data + n);
+    rc4Crypt(digest.data(), objKeyLen, out.data(), out.size());
+    return true;
+}
+void pdfDecryptValueStrings(PdfValue& v, const PdfSecurity& sec, int objNum,
+                            int objGen) {
+    if (v.type == PdfValue::Str) {
+        std::vector<uint8_t> out;
+        if (pdfDecryptBytes(sec, sec.strCfm, objNum, objGen,
+                            (const uint8_t*)v.str.data(), v.str.size(), out))
+            v.str.assign(out.begin(), out.end());
+    } else if (v.type == PdfValue::Array) {
+        for (PdfValue& e : v.arr) pdfDecryptValueStrings(e, sec, objNum, objGen);
+    } else if (v.type == PdfValue::Dict) {
+        for (auto& kv : v.dict) pdfDecryptValueStrings(kv.second, sec, objNum, objGen);
+    }
+}
+
 bool loadPdf(const uint8_t* d, size_t n, PdfDoc& doc) {
     // Header within first 1024 bytes (spec tolerance).
     size_t hdr = std::string::npos;
@@ -2637,13 +5612,13 @@ bool loadPdf(const uint8_t* d, size_t n, PdfDoc& doc) {
         if (s.compare(p, 3, "obj") != 0 ||
             (p + 3 < n && !std::isspace((unsigned char)s[p + 3]) &&
              !std::strchr("()<>[]{}/%", s[p + 3]))) { i = p; continue; }
-        (void)num2;
         p += 3;
         PdfParser parser(s.c_str() + p, n - p);
         PdfValue value = parser.parseValue();
         size_t afterValue = p + parser.pos;
         PdfObject obj;
         obj.value = value;
+        obj.gen = (int)num2;
         size_t q = afterValue;
         while (q < n && std::isspace((unsigned char)s[q])) ++q;
         size_t endPos = s.find("endobj", q);
@@ -2687,7 +5662,11 @@ bool loadPdf(const uint8_t* d, size_t n, PdfDoc& doc) {
         if (typeV && typeV->type == PdfValue::Name && typeV->str == "ObjStm")
             doc.hasObjStm = true;
         if (typeV && typeV->type == PdfValue::Name && typeV->str == "XRef") {
-            doc.trailer = value;  // xref stream dict doubles as trailer
+            // Xref stream dict doubles as trailer; later revisions win
+            // per-key, earlier keys (Root/Encrypt/ID) survive if omitted.
+            if (doc.trailer.type != PdfValue::Dict)
+                doc.trailer.type = PdfValue::Dict;
+            for (const auto& kv : value.dict) doc.trailer.dict[kv.first] = kv.second;
         }
         // Later definitions (incremental updates) win.
         doc.objs[(int)num1] = obj;
@@ -2698,7 +5677,11 @@ bool loadPdf(const uint8_t* d, size_t n, PdfDoc& doc) {
     if (tp != std::string::npos) {
         PdfParser parser(s.c_str() + tp + 7, n - tp - 7);
         PdfValue t = parser.parseValue();
-        if (t.type == PdfValue::Dict) doc.trailer = t;
+        if (t.type == PdfValue::Dict) {
+            if (doc.trailer.type != PdfValue::Dict)
+                doc.trailer.type = PdfValue::Dict;
+            for (const auto& kv : t.dict) doc.trailer.dict[kv.first] = kv.second;
+        }
     }
     if (doc.trailer.get("Encrypt")) doc.encrypted = true;
     // Trim streams whose /Length was an indirect reference.
@@ -2715,6 +5698,89 @@ bool loadPdf(const uint8_t* d, size_t n, PdfDoc& doc) {
         }
     }
     if (doc.objs.empty()) { doc.error = "PDF: no indirect objects found"; return false; }
+    // Encryption: authenticate, then decrypt strings and streams in place.
+    // (Xref streams and the Encrypt dict itself are never encrypted;
+    // strings inside object streams are covered by the ObjStm encryption.)
+    if (doc.encrypted) {
+        const PdfValue* encRef = doc.trailer.get("Encrypt");
+        if (encRef && encRef->type == PdfValue::Ref)
+            doc.encryptObjNum = encRef->refNum;
+        const PdfValue* enc = doc.resolve(encRef);
+        if (!enc || enc->type != PdfValue::Dict) {
+            doc.error = "PDF: encryption dictionary not found";
+            return false;
+        }
+        if (!pdfAuthenticate(doc, *enc, doc.security)) {
+            doc.error = doc.security.error;
+            return false;
+        }
+        for (auto& kv : doc.objs) {
+            int objNum = kv.first;
+            PdfObject& obj = kv.second;
+            if (objNum == doc.encryptObjNum) continue;
+            std::string type = doc.nameOf(obj.value.get("Type"));
+            if (type == "XRef") continue;
+            pdfDecryptValueStrings(obj.value, doc.security, objNum, obj.gen);
+            if (obj.hasStream) {
+                bool skipStream = type == "Metadata" &&
+                                  !doc.security.encryptMetadata;
+                if (!skipStream) {
+                    std::vector<uint8_t> plain;
+                    if (pdfDecryptBytes(doc.security, doc.security.stmCfm,
+                                        objNum, obj.gen, obj.stream.data(),
+                                        obj.stream.size(), plain))
+                        obj.stream = plain;
+                }
+            }
+        }
+    }
+    // Object streams: expand compressed objects (catalog/page tree/fonts
+    // commonly live here in modern PDFs). Direct objects win over
+    // compressed ones with the same number.
+    {
+        std::vector<int> objStmNums;
+        for (const auto& kv : doc.objs)
+            if (kv.second.hasStream &&
+                doc.nameOf(kv.second.value.get("Type")) == "ObjStm")
+                objStmNums.push_back(kv.first);
+        for (int stmNum : objStmNums) {
+            const PdfObject& stm = doc.objs[stmNum];
+            int count = (int)doc.numOf(stm.value.get("N"));
+            int first = (int)doc.numOf(stm.value.get("First"));
+            std::vector<uint8_t> decoded;
+            std::string err;
+            if (!decodePdfStream(doc, stm.value, stm.stream, decoded, err))
+                continue;
+            if (first < 0 || first > (int)decoded.size()) continue;
+            std::string header(decoded.begin(), decoded.begin() + first);
+            std::vector<long> headerNums;
+            {
+                const char* hp = header.c_str();
+                size_t hi = 0;
+                while (hi < header.size()) {
+                    double v;
+                    size_t used = parseNum(hp + hi, header.size() - hi, v);
+                    if (!used) { ++hi; continue; }
+                    headerNums.push_back((long)v);
+                    hi += used;
+                }
+            }
+            for (int idx = 0; idx < count; ++idx) {
+                if (2 * idx + 1 >= (int)headerNums.size()) break;
+                int objNum = (int)headerNums[2 * idx];
+                long offset = headerNums[2 * idx + 1];
+                if (doc.objs.count(objNum)) continue;
+                size_t start = (size_t)first + (size_t)std::max(0L, offset);
+                if (start >= decoded.size()) continue;
+                PdfParser parser((const char*)decoded.data() + start,
+                                 decoded.size() - start);
+                PdfObject obj;
+                obj.value = parser.parseValue();
+                obj.gen = 0;
+                doc.objs[objNum] = obj;
+            }
+        }
+    }
     return true;
 }
 
@@ -2764,7 +5830,12 @@ void walkPages(const PdfDoc& doc, const PdfValue* nodeV, PdfPage inherited,
         walkPages(doc, &kid, cur, pages, depth + 1);
 }
 bool pdfPages(const PdfDoc& doc, std::vector<PdfPage>& pages, std::string& err) {
-    if (doc.encrypted) { err = "PDF: encrypted documents are not supported"; return false; }
+    if (doc.encrypted && !doc.security.authenticated) {
+        err = doc.security.error.empty()
+                  ? "PDF: encrypted, password required or incorrect"
+                  : doc.security.error;
+        return false;
+    }
     const PdfValue* root = doc.resolve(doc.trailer.get("Root"));
     if (!root || root->type != PdfValue::Dict) {
         // Fallback: find /Type /Catalog.
@@ -2777,15 +5848,13 @@ bool pdfPages(const PdfDoc& doc, std::vector<PdfPage>& pages, std::string& err) 
         }
     }
     if (!root) {
-        err = doc.hasObjStm ? "PDF: object streams (/ObjStm) are not supported"
-                            : "PDF: no document catalog found";
+        err = "PDF: no document catalog found";
         return false;
     }
     PdfPage inherited;
     walkPages(doc, root->get("Pages"), inherited, pages, 0);
     if (pages.empty()) {
-        err = doc.hasObjStm ? "PDF: page tree is inside object streams (/ObjStm), not supported"
-                            : "PDF: no pages found";
+        err = "PDF: no pages found";
         return false;
     }
     return true;
@@ -3047,12 +6116,52 @@ uint32_t glyphNameToUnicode(const std::string& nameIn) {
 }
 struct PdfFont {
     bool cid = false;
+    bool type3 = false;
+    std::string subtype;
+    std::string baseFont;
     std::map<uint32_t, uint32_t> toUnicode;
     std::map<int, std::string> differences;
     std::vector<double> widths;
     int firstChar = 0;
     double defaultWidth = 600;
     std::map<uint32_t, double> cidWidths;  // /W array
+    // Real font: embedded program if present, else system substitute.
+    std::shared_ptr<starfont::Font> realFont;
+    bool embedded = false;
+    std::map<uint32_t, uint32_t> cidToGid;
+    bool hasCidToGid = false;
+    // Type3
+    const PdfValue* charProcs = nullptr;
+    const PdfValue* type3Resources = nullptr;
+    double fontMatrix[6] = {0.001, 0, 0, 0.001, 0, 0};
+    uint32_t gidOf(uint32_t code) const {
+        if (!realFont) return 0;
+        if (cid) {
+            if (hasCidToGid) {
+                auto it = cidToGid.find(code);
+                if (it != cidToGid.end()) return it->second;
+            }
+            // Identity CID->GID for embedded CID fonts; otherwise unicode.
+            if (embedded && code < (uint32_t)realFont->numGlyphs()) return code;
+            uint32_t uni = unicodeOf(code);
+            uint32_t gid = realFont->glyphId(uni);
+            if (gid) return gid;
+            return code < (uint32_t)realFont->numGlyphs() ? code : 0;
+        }
+        auto dit = differences.find((int)code);
+        if (dit != differences.end()) {
+            uint32_t gid = realFont->glyphIdByName(dit->second);
+            if (gid) return gid;
+        }
+        uint32_t uni = unicodeOf(code);
+        uint32_t gid = realFont->glyphId(uni);
+        if (gid) return gid;
+        // Embedded subset fonts often map code == GID via a custom cmap
+        // that our unicode route misses; try the raw code as GID when the
+        // font is embedded and has no better mapping.
+        if (embedded && code < (uint32_t)realFont->numGlyphs()) return code;
+        return 0;
+    }
     double widthOf(uint32_t code) const {
         auto it = cidWidths.find(code);
         if (it != cidWidths.end()) return it->second;
@@ -3147,7 +6256,18 @@ struct PdfRenderer {
         PdfFont font;
         if (fd && fd->type == PdfValue::Dict) {
             std::string subtype = doc.nameOf(fd->get("Subtype"));
+            font.subtype = subtype;
             font.cid = subtype == "Type0";
+            font.type3 = subtype == "Type3";
+            font.baseFont = doc.nameOf(fd->get("BaseFont"));
+            if (font.type3) {
+                font.charProcs = doc.resolve(fd->get("CharProcs"));
+                font.type3Resources = fd->get("Resources");
+                const PdfValue* fm = doc.resolve(fd->get("FontMatrix"));
+                if (fm && fm->type == PdfValue::Array && fm->arr.size() >= 6)
+                    for (int i = 0; i < 6; ++i)
+                        font.fontMatrix[i] = doc.numOf(&fm->arr[i]);
+            }
             const PdfValue* descendant = fd;
             if (font.cid) {
                 const PdfValue* desc = doc.resolve(fd->get("DescendantFonts"));
@@ -3201,6 +6321,97 @@ struct PdfRenderer {
                 if (decodePdfStream(doc, tuObj->value, tuObj->stream, decoded, err))
                     parseToUnicode(std::string(decoded.begin(), decoded.end()), font.toUnicode);
             }
+            // Embedded font program via FontDescriptor (descendant for CID).
+            if (!font.type3) {
+                const PdfValue* descriptor = nullptr;
+                if (font.cid) {
+                    const PdfValue* desc = doc.resolve(fd->get("DescendantFonts"));
+                    if (desc && desc->type == PdfValue::Array && !desc->arr.empty()) {
+                        const PdfValue* descendant = doc.resolve(&desc->arr[0]);
+                        if (descendant) {
+                            descriptor = doc.resolve(
+                                descendant->get("FontDescriptor"));
+                            // CIDToGIDMap stream
+                            const PdfObject* mapObj =
+                                doc.resolveObj(descendant->get("CIDToGIDMap"));
+                            if (mapObj && mapObj->hasStream) {
+                                std::vector<uint8_t> decoded;
+                                std::string err;
+                                if (decodePdfStream(doc, mapObj->value,
+                                                    mapObj->stream, decoded,
+                                                    err)) {
+                                    font.hasCidToGid = true;
+                                    for (size_t i = 0; i + 1 < decoded.size();
+                                         i += 2)
+                                        font.cidToGid[(uint32_t)(i / 2)] =
+                                            ((uint32_t)decoded[i] << 8) |
+                                            decoded[i + 1];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    descriptor = doc.resolve(fd->get("FontDescriptor"));
+                }
+                if (descriptor && descriptor->type == PdfValue::Dict) {
+                    for (const char* key : {"FontFile2", "FontFile3"}) {
+                        const PdfObject* fileObj =
+                            doc.resolveObj(descriptor->get(key));
+                        if (fileObj && fileObj->hasStream) {
+                            std::vector<uint8_t> decoded;
+                            std::string err;
+                            if (decodePdfStream(doc, fileObj->value,
+                                                fileObj->stream, decoded,
+                                                err)) {
+                                auto embeddedFont =
+                                    std::make_shared<starfont::Font>();
+                                if (embeddedFont->loadFromMemory(
+                                        decoded.data(), decoded.size())) {
+                                    font.realFont = embeddedFont;
+                                    font.embedded = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (!font.realFont && descriptor->get("FontFile"))
+                        warn("PDF Type1 embedded font program not supported; "
+                             "using system substitute");
+                }
+                if (!font.realFont) {
+                    // System substitute by BaseFont name (strip subset tag
+                    // and style suffixes).
+                    std::string name = font.baseFont;
+                    size_t plus = name.find('+');
+                    if (plus != std::string::npos && plus == 6)
+                        name = name.substr(7);
+                    bool bold = name.find("Bold") != std::string::npos;
+                    bool italic = name.find("Italic") != std::string::npos ||
+                                  name.find("Oblique") != std::string::npos;
+                    std::string family = name;
+                    for (const char* suffix :
+                         {",Bold", "-Bold", ",Italic", "-Italic", ",Oblique",
+                          "-Oblique", ",BoldItalic", "-BoldItalic", "MT",
+                          "PSMT", "-Regular", ",Regular"}) {
+                        size_t pos = family.rfind(suffix);
+                        if (pos != std::string::npos &&
+                            pos + std::strlen(suffix) == family.size())
+                            family = family.substr(0, pos);
+                    }
+                    // Insert spaces before capitals: TimesNewRoman -> Times New Roman
+                    std::string spaced;
+                    for (size_t i = 0; i < family.size(); ++i) {
+                        if (i > 0 && std::isupper((unsigned char)family[i]) &&
+                            std::islower((unsigned char)family[i - 1]))
+                            spaced += ' ';
+                        spaced += family[i] == '-' || family[i] == ','
+                                      ? ' '
+                                      : family[i];
+                    }
+                    font.realFont = starfont::findSystemFont(spaced, bold,
+                                                             italic);
+                }
+            }
         }
         auto inserted = fontCache.emplace(fd, std::move(font));
         return inserted.first->second;
@@ -3215,12 +6426,18 @@ struct PdfRenderer {
         std::vector<double> dash;
         double dashPhase = 0;
         std::string fillCS = "DeviceGray", strokeCS = "DeviceGray";
+        std::string fillPatternName, strokePatternName;
+        Color fillPatternBase{0, 0, 0, 1}, strokePatternBase{0, 0, 0, 1};
         // text state
         std::string fontName;
         double fontSize = 0, charSpace = 0, wordSpace = 0, hScale = 100;
         double leading = 0, rise = 0;
         int renderMode = 0;
     };
+    std::map<std::string, std::shared_ptr<TileImage>> patternCache;
+    Paint shadingPaint(const PdfValue& shading, const Mat& ctm,
+                       const Mat& extraMatrix);
+    bool drawMeshShading(const PdfObject& shadingObj, const GState& gs);
     void runContent(const std::vector<uint8_t>& content, const PdfValue* resourcesV,
                     GState gs, int depth);
     void drawImageXObject(const PdfValue& dict, const std::vector<uint8_t>& rawStream,
@@ -3249,6 +6466,405 @@ struct PdfRenderer {
 
 Color cmykToRgb(double c, double m, double y, double k) {
     return Color{(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k), 1};
+}
+// PDF function + shading evaluation.
+bool pdfFunctionEval(const PdfDoc& doc, const PdfValue* funcV,
+                     const std::vector<double>& inputs,
+                     std::vector<double>& outputs, int depth = 0);
+bool pdfFunctionEval(const PdfDoc& doc, const PdfValue* funcV,
+                     const std::vector<double>& inputs,
+                     std::vector<double>& outputs, int depth) {
+    if (depth > 8) return false;
+    // Array of 1-input functions (one per output component).
+    const PdfValue* arr = doc.resolve(funcV);
+    if (arr && arr->type == PdfValue::Array) {
+        outputs.clear();
+        for (const PdfValue& e : arr->arr) {
+            std::vector<double> one;
+            if (!pdfFunctionEval(doc, &e, inputs, one, depth + 1) || one.empty())
+                return false;
+            outputs.push_back(one[0]);
+        }
+        return true;
+    }
+    const PdfObject* funcObj = doc.resolveObj(funcV);
+    const PdfValue* func = doc.resolve(funcV);
+    if (!func || func->type != PdfValue::Dict) return false;
+    int type = (int)doc.numOf(func->get("FunctionType"), -1);
+    auto numArray = [&](const char* key) {
+        std::vector<double> out;
+        const PdfValue* v = doc.resolve(func->get(key));
+        if (v && v->type == PdfValue::Array)
+            for (const PdfValue& e : v->arr) out.push_back(doc.numOf(&e));
+        return out;
+    };
+    std::vector<double> domain = numArray("Domain");
+    std::vector<double> range = numArray("Range");
+    std::vector<double> in = inputs;
+    for (size_t i = 0; i < in.size() && 2 * i + 1 < domain.size(); ++i)
+        in[i] = clampd(in[i], domain[2 * i], domain[2 * i + 1]);
+    auto clampRange = [&]() {
+        for (size_t i = 0; i < outputs.size() && 2 * i + 1 < range.size(); ++i)
+            outputs[i] = clampd(outputs[i], range[2 * i], range[2 * i + 1]);
+    };
+    if (type == 2) {  // exponential interpolation
+        std::vector<double> c0 = numArray("C0");
+        std::vector<double> c1 = numArray("C1");
+        if (c0.empty()) c0 = {0};
+        if (c1.empty()) c1 = {1};
+        double exponent = doc.numOf(func->get("N"), 1);
+        double t = in.empty() ? 0 : in[0];
+        double f = std::pow(clampd(t, 0, 1), exponent);
+        outputs.assign(std::max(c0.size(), c1.size()), 0);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            double a = i < c0.size() ? c0[i] : 0;
+            double b = i < c1.size() ? c1[i] : 0;
+            outputs[i] = a + (b - a) * f;
+        }
+        clampRange();
+        return true;
+    }
+    if (type == 3) {  // stitching
+        const PdfValue* funcs = doc.resolve(func->get("Functions"));
+        std::vector<double> bounds = numArray("Bounds");
+        std::vector<double> encode = numArray("Encode");
+        if (!funcs || funcs->type != PdfValue::Array || funcs->arr.empty())
+            return false;
+        double t = in.empty() ? 0 : in[0];
+        double d0 = domain.size() >= 2 ? domain[0] : 0;
+        double d1 = domain.size() >= 2 ? domain[1] : 1;
+        size_t idx = 0;
+        double lo = d0;
+        while (idx < bounds.size() && t > bounds[idx]) {
+            lo = bounds[idx];
+            ++idx;
+        }
+        double hi = idx < bounds.size() ? bounds[idx] : d1;
+        if (idx >= funcs->arr.size()) idx = funcs->arr.size() - 1;
+        double e0 = 2 * idx < encode.size() ? encode[2 * idx] : 0;
+        double e1 = 2 * idx + 1 < encode.size() ? encode[2 * idx + 1] : 1;
+        double mapped = hi > lo ? e0 + (t - lo) * (e1 - e0) / (hi - lo) : e0;
+        if (!pdfFunctionEval(doc, &funcs->arr[idx], {mapped}, outputs,
+                             depth + 1))
+            return false;
+        clampRange();
+        return true;
+    }
+    if (type == 0 && funcObj && funcObj->hasStream) {  // sampled
+        std::vector<double> size = numArray("Size");
+        int bps = (int)doc.numOf(func->get("BitsPerSample"), 8);
+        std::vector<double> encode = numArray("Encode");
+        std::vector<double> decode = numArray("Decode");
+        if (size.empty() || in.empty()) return false;
+        // 1-input sampled functions (the common shading case); multi-input
+        // approximated by first input only.
+        int samples = (int)size[0];
+        double d0 = domain.size() >= 2 ? domain[0] : 0;
+        double d1 = domain.size() >= 2 ? domain[1] : 1;
+        double e0 = encode.size() >= 2 ? encode[0] : 0;
+        double e1 = encode.size() >= 2 ? encode[1] : samples - 1;
+        double pos = d1 > d0 ? e0 + (in[0] - d0) * (e1 - e0) / (d1 - d0) : e0;
+        pos = clampd(pos, 0, samples - 1);
+        int i0 = (int)std::floor(pos);
+        int i1 = std::min(samples - 1, i0 + 1);
+        double frac = pos - i0;
+        std::vector<uint8_t> data;
+        std::string err;
+        if (!decodePdfStream(doc, funcObj->value, funcObj->stream, data, err))
+            return false;
+        int comps = range.size() >= 2 ? (int)range.size() / 2 : 1;
+        auto sampleAt = [&](int index, int comp) {
+            size_t bitPos = ((size_t)index * comps + comp) * bps;
+            size_t bytePos = bitPos / 8;
+            if (bytePos >= data.size()) return 0.0;
+            uint32_t v = 0;
+            if (bps == 8) v = data[bytePos];
+            else if (bps == 16)
+                v = ((uint32_t)data[bytePos] << 8) |
+                    (bytePos + 1 < data.size() ? data[bytePos + 1] : 0);
+            else if (bps == 32) {
+                for (int k = 0; k < 4 && bytePos + k < data.size(); ++k)
+                    v = (v << 8) | data[bytePos + k];
+            } else {
+                int shift = 8 - bps - (int)(bitPos % 8);
+                v = (data[bytePos] >> shift) & ((1u << bps) - 1);
+            }
+            double maxV = (double)((1ull << bps) - 1);
+            double t = maxV > 0 ? v / maxV : 0;
+            if (2 * comp + 1 < (int)decode.size())
+                t = decode[2 * comp] + t * (decode[2 * comp + 1] - decode[2 * comp]);
+            else if (2 * comp + 1 < (int)range.size())
+                t = range[2 * comp] + t * (range[2 * comp + 1] - range[2 * comp]);
+            return t;
+        };
+        outputs.assign(comps, 0);
+        for (int c = 0; c < comps; ++c)
+            outputs[c] = sampleAt(i0, c) * (1 - frac) + sampleAt(i1, c) * frac;
+        clampRange();
+        return true;
+    }
+    if (type == 4 && funcObj && funcObj->hasStream) {  // PostScript calculator
+        std::vector<uint8_t> data;
+        std::string err;
+        if (!decodePdfStream(doc, funcObj->value, funcObj->stream, data, err))
+            return false;
+        std::string code(data.begin(), data.end());
+        std::vector<double> stack = in;
+        // Tokenize: numbers, { } blocks (as token ranges), operators.
+        struct Tok { bool isNum; double num; std::string word; };
+        std::vector<Tok> toks;
+        for (size_t i = 0; i < code.size();) {
+            if (std::isspace((unsigned char)code[i])) { ++i; continue; }
+            if (code[i] == '%') {
+                while (i < code.size() && code[i] != '\n') ++i;
+                continue;
+            }
+            if (code[i] == '{' || code[i] == '}') {
+                toks.push_back({false, 0, std::string(1, code[i++])});
+                continue;
+            }
+            size_t start = i;
+            while (i < code.size() && !std::isspace((unsigned char)code[i]) &&
+                   code[i] != '{' && code[i] != '}')
+                ++i;
+            std::string word = code.substr(start, i - start);
+            double num;
+            size_t used = parseNum(word.c_str(), word.size(), num);
+            if (used == word.size()) toks.push_back({true, num, ""});
+            else toks.push_back({false, 0, word});
+        }
+        std::function<bool(size_t, size_t)> exec = [&](size_t begin,
+                                                       size_t end) -> bool {
+            auto pop = [&]() {
+                double v = stack.empty() ? 0 : stack.back();
+                if (!stack.empty()) stack.pop_back();
+                return v;
+            };
+            for (size_t i = begin; i < end; ++i) {
+                const Tok& tok = toks[i];
+                if (tok.isNum) { stack.push_back(tok.num); continue; }
+                const std::string& op = tok.word;
+                if (op == "{" ) {
+                    // Find matching close; block is consumed by if/ifelse,
+                    // which look ahead. Bare block: skip.
+                    int nest = 1;
+                    size_t j = i + 1;
+                    while (j < end && nest > 0) {
+                        if (toks[j].word == "{") ++nest;
+                        else if (toks[j].word == "}") --nest;
+                        ++j;
+                    }
+                    i = j - 1;
+                    continue;
+                }
+                if (op == "if" || op == "ifelse") {
+                    // Blocks precede the operator; we need them. This simple
+                    // interpreter instead expects blocks already skipped, so
+                    // handle via pre-scan below (not reached in practice for
+                    // generated functions without conditionals).
+                    continue;
+                }
+                if (op == "add") { double b = pop(), a = pop(); stack.push_back(a + b); }
+                else if (op == "sub") { double b = pop(), a = pop(); stack.push_back(a - b); }
+                else if (op == "mul") { double b = pop(), a = pop(); stack.push_back(a * b); }
+                else if (op == "div") { double b = pop(), a = pop(); stack.push_back(b != 0 ? a / b : 0); }
+                else if (op == "idiv") { double b = pop(), a = pop(); stack.push_back(b != 0 ? (int)(a / b) : 0); }
+                else if (op == "mod") { double b = pop(), a = pop(); stack.push_back(b != 0 ? std::fmod(a, b) : 0); }
+                else if (op == "neg") stack.push_back(-pop());
+                else if (op == "abs") stack.push_back(std::fabs(pop()));
+                else if (op == "sqrt") stack.push_back(std::sqrt(std::fabs(pop())));
+                else if (op == "sin") stack.push_back(std::sin(pop() * kPi / 180));
+                else if (op == "cos") stack.push_back(std::cos(pop() * kPi / 180));
+                else if (op == "atan") { double b = pop(), a = pop(); double v = std::atan2(a, b) * 180 / kPi; stack.push_back(v < 0 ? v + 360 : v); }
+                else if (op == "exp") { double b = pop(), a = pop(); stack.push_back(std::pow(a, b)); }
+                else if (op == "ln") stack.push_back(std::log(std::max(1e-30, pop())));
+                else if (op == "log") stack.push_back(std::log10(std::max(1e-30, pop())));
+                else if (op == "floor") stack.push_back(std::floor(pop()));
+                else if (op == "ceiling") stack.push_back(std::ceil(pop()));
+                else if (op == "round") stack.push_back(std::round(pop()));
+                else if (op == "truncate") stack.push_back(std::trunc(pop()));
+                else if (op == "cvi") stack.push_back((int)pop());
+                else if (op == "cvr") { /* no-op */ }
+                else if (op == "dup") { if (!stack.empty()) stack.push_back(stack.back()); }
+                else if (op == "exch") { double b = pop(), a = pop(); stack.push_back(b); stack.push_back(a); }
+                else if (op == "pop") pop();
+                else if (op == "copy") {
+                    int nCopy = (int)pop();
+                    if (nCopy > 0 && nCopy <= (int)stack.size()) {
+                        std::vector<double> part(stack.end() - nCopy, stack.end());
+                        stack.insert(stack.end(), part.begin(), part.end());
+                    }
+                } else if (op == "index") {
+                    int idx = (int)pop();
+                    double v = idx >= 0 && idx < (int)stack.size()
+                                   ? stack[stack.size() - 1 - idx] : 0;
+                    stack.push_back(v);
+                } else if (op == "roll") {
+                    int j = (int)pop(), nRoll = (int)pop();
+                    if (nRoll > 1 && nRoll <= (int)stack.size()) {
+                        j = ((j % nRoll) + nRoll) % nRoll;
+                        std::rotate(stack.end() - nRoll, stack.end() - j,
+                                    stack.end());
+                    }
+                } else if (op == "eq") { double b = pop(), a = pop(); stack.push_back(a == b ? 1 : 0); }
+                else if (op == "ne") { double b = pop(), a = pop(); stack.push_back(a != b ? 1 : 0); }
+                else if (op == "gt") { double b = pop(), a = pop(); stack.push_back(a > b ? 1 : 0); }
+                else if (op == "ge") { double b = pop(), a = pop(); stack.push_back(a >= b ? 1 : 0); }
+                else if (op == "lt") { double b = pop(), a = pop(); stack.push_back(a < b ? 1 : 0); }
+                else if (op == "le") { double b = pop(), a = pop(); stack.push_back(a <= b ? 1 : 0); }
+                else if (op == "and") { double b = pop(), a = pop(); stack.push_back((a != 0 && b != 0) ? 1 : 0); }
+                else if (op == "or") { double b = pop(), a = pop(); stack.push_back((a != 0 || b != 0) ? 1 : 0); }
+                else if (op == "not") stack.push_back(pop() == 0 ? 1 : 0);
+                else if (op == "xor") { double b = pop(), a = pop(); stack.push_back((a != 0) != (b != 0) ? 1 : 0); }
+                else if (op == "bitshift") { int sh = (int)pop(); int a = (int)pop(); stack.push_back(sh >= 0 ? a << sh : a >> (-sh)); }
+                else if (op == "true") stack.push_back(1);
+                else if (op == "false") stack.push_back(0);
+                // unknown operators ignored
+            }
+            return true;
+        };
+        // Handle if/ifelse by rewriting: evaluate with block stack.
+        // (Simple approach: run exec; conditional blocks were skipped, which
+        // is correct only when the condition is false. For correctness with
+        // common generated functions we do a second pass implementation:)
+        {
+            // Re-run with a proper interpreter that tracks blocks.
+            stack = in;
+            struct Block { size_t begin, end; };
+            std::vector<Block> blockStack;
+            std::function<bool(size_t, size_t)> run =
+                [&](size_t begin, size_t end) -> bool {
+                auto pop = [&]() {
+                    double v = stack.empty() ? 0 : stack.back();
+                    if (!stack.empty()) stack.pop_back();
+                    return v;
+                };
+                for (size_t i = begin; i < end; ++i) {
+                    const Tok& tok = toks[i];
+                    if (tok.isNum) { stack.push_back(tok.num); continue; }
+                    const std::string& op = tok.word;
+                    if (op == "{") {
+                        int nest = 1;
+                        size_t j = i + 1;
+                        while (j < end && nest > 0) {
+                            if (toks[j].word == "{") ++nest;
+                            else if (toks[j].word == "}") --nest;
+                            ++j;
+                        }
+                        blockStack.push_back({i + 1, j - 1});
+                        i = j - 1;
+                        continue;
+                    }
+                    if (op == "if") {
+                        Block blk = blockStack.empty() ? Block{0, 0}
+                                                       : blockStack.back();
+                        if (!blockStack.empty()) blockStack.pop_back();
+                        if (pop() != 0) run(blk.begin, blk.end);
+                        continue;
+                    }
+                    if (op == "ifelse") {
+                        Block elseBlk = blockStack.back(); blockStack.pop_back();
+                        Block ifBlk = blockStack.back(); blockStack.pop_back();
+                        if (pop() != 0) run(ifBlk.begin, ifBlk.end);
+                        else run(elseBlk.begin, elseBlk.end);
+                        continue;
+                    }
+                    // Delegate arithmetic to exec() on a single token by
+                    // temporarily using a one-token range: instead duplicate
+                    // via exec on the fly is complex; use a marker approach:
+                    // push op handling through exec with stack preserved.
+                    // exec() captures stack by reference, so this works.
+                    exec(i, i + 1);
+                }
+                return true;
+            };
+            run(0, toks.size());
+        }
+        outputs = stack;
+        clampRange();
+        return !outputs.empty();
+    }
+    return false;
+}
+// Convert shading color components to RGB using the shading ColorSpace.
+Color pdfShadingColor(const PdfDoc& doc, const PdfValue* csV,
+                      const std::vector<double>& comps) {
+    std::string csName;
+    const PdfValue* cs = doc.resolve(csV);
+    if (cs && cs->type == PdfValue::Name) csName = cs->str;
+    else if (cs && cs->type == PdfValue::Array && !cs->arr.empty())
+        csName = doc.nameOf(&cs->arr[0]);
+    if (csName == "DeviceRGB" || csName == "CalRGB" || comps.size() == 3) {
+        if (comps.size() >= 3)
+            return Color{clampd(comps[0], 0, 1), clampd(comps[1], 0, 1),
+                         clampd(comps[2], 0, 1), 1};
+    }
+    if (csName == "DeviceCMYK" || comps.size() == 4) {
+        if (comps.size() >= 4)
+            return cmykToRgb(comps[0], comps[1], comps[2], comps[3]);
+    }
+    if ((csName == "Separation" || csName == "DeviceN") && cs &&
+        cs->type == PdfValue::Array && cs->arr.size() >= 4) {
+        std::vector<double> alt;
+        if (pdfFunctionEval(doc, &cs->arr[3], comps, alt))
+            return pdfShadingColor(doc, &cs->arr[2], alt);
+    }
+    if (!comps.empty()) {
+        double v = clampd(comps[0], 0, 1);
+        if (csName == "Separation" || csName == "DeviceN") v = 1 - v;
+        return Color{v, v, v, 1};
+    }
+    return Color{0, 0, 0, 1};
+}
+
+
+
+// Wrap raw CCITTFaxDecode data in a minimal TIFF so libavcodec's TIFF
+// decoder (which implements CCITT Group 3/4) can decode it.
+std::vector<uint8_t> wrapCcittAsTiff(const uint8_t* data, size_t n, int w,
+                                     int h, int K, bool blackIs1,
+                                     bool byteAlign) {
+    std::vector<uint8_t> out;
+    auto put16 = [&](uint16_t v) {
+        out.push_back((uint8_t)v);
+        out.push_back((uint8_t)(v >> 8));
+    };
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+    };
+    out.push_back('I'); out.push_back('I');
+    put16(42);
+    put32(8);  // IFD offset
+    struct Entry { uint16_t tag, type; uint32_t count, value; };
+    int compression = K < 0 ? 4 : 3;
+    uint32_t tOptions = 0;
+    if (K > 0) tOptions |= 1;        // 2D encoding (T4)
+    if (byteAlign) tOptions |= 4;    // fill bits to byte-align rows
+    const int numEntries = 11;
+    uint32_t stripOffset = 8 + 2 + numEntries * 12 + 4;
+    Entry entries[numEntries] = {
+        {256, 4, 1, (uint32_t)w},              // ImageWidth
+        {257, 4, 1, (uint32_t)h},              // ImageLength
+        {258, 3, 1, 1},                        // BitsPerSample
+        {259, 3, 1, (uint32_t)compression},    // Compression
+        {262, 3, 1, blackIs1 ? 0u : 1u},       // PhotometricInterpretation
+        {273, 4, 1, stripOffset},              // StripOffsets
+        {277, 3, 1, 1},                        // SamplesPerPixel
+        {278, 4, 1, (uint32_t)h},              // RowsPerStrip
+        {279, 4, 1, (uint32_t)n},              // StripByteCounts
+        {284, 3, 1, 1},                        // PlanarConfiguration
+        {(uint16_t)(K < 0 ? 293 : 292), 4, 1, tOptions},  // T6/T4Options
+    };
+    put16(numEntries);
+    for (const Entry& e : entries) {
+        put16(e.tag);
+        put16(e.type);
+        put32(e.count);
+        put32(e.value);
+    }
+    put32(0);  // next IFD
+    out.insert(out.end(), data, data + n);
+    return out;
 }
 
 void PdfRenderer::drawImageXObject(const PdfValue& dict,
@@ -3294,13 +6910,155 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
     const PdfValue* dec = doc.resolve(dict.get("Decode"));
     if (dec && dec->type == PdfValue::Array)
         for (const PdfValue& e : dec->arr) decode.push_back(doc.numOf(&e));
+    // Direct-coded image filters (DCT/JPX/CCITT/JBIG2) decode to pixels via
+    // FFmpeg instead of raw samples.
+    {
+        std::vector<std::string> filters;
+        const PdfValue* f = doc.resolve(dict.get("Filter"));
+        if (f && f->type == PdfValue::Name) filters.push_back(f->str);
+        else if (f && f->type == PdfValue::Array)
+            for (const PdfValue& e : f->arr) filters.push_back(doc.nameOf(&e));
+        auto hasFilter = [&](const char* name) {
+            return std::find(filters.begin(), filters.end(), name) != filters.end();
+        };
+        bool isDct = hasFilter("DCTDecode") || hasFilter("DCT");
+        bool isJpx = hasFilter("JPXDecode");
+        bool isCcitt = hasFilter("CCITTFaxDecode") || hasFilter("CCF");
+        bool isJbig2 = hasFilter("JBIG2Decode");
+        if (isJbig2) {
+            warn("PDF JBIG2 image skipped (no JBIG2 decoder available)");
+            return;
+        }
+        if (isDct || isJpx || isCcitt) {
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+            // Strip any preceding ASCII filters (rare) by decoding them.
+            std::vector<uint8_t> coded = rawStream;
+            if (filters.size() > 1) {
+                PdfValue subDict;
+                subDict.type = PdfValue::Dict;
+                PdfValue subFilters;
+                subFilters.type = PdfValue::Array;
+                for (const std::string& name : filters) {
+                    if (name == "DCTDecode" || name == "DCT" ||
+                        name == "JPXDecode" || name == "CCITTFaxDecode" ||
+                        name == "CCF")
+                        break;
+                    PdfValue fv;
+                    fv.type = PdfValue::Name;
+                    fv.str = name;
+                    subFilters.arr.push_back(fv);
+                }
+                if (!subFilters.arr.empty()) {
+                    subDict.dict["Filter"] = subFilters;
+                    std::vector<uint8_t> decoded;
+                    std::string derr;
+                    if (decodePdfStream(doc, subDict, coded, decoded, derr))
+                        coded = decoded;
+                }
+            }
+            DecodedImage img;
+            std::string derr;
+            bool ok = false;
+            if (isCcitt) {
+                const PdfValue* parms = doc.resolve(dict.get("DecodeParms"));
+                if (!parms) parms = doc.resolve(dict.get("DP"));
+                if (parms && parms->type == PdfValue::Array &&
+                    !parms->arr.empty())
+                    parms = doc.resolve(&parms->arr[0]);
+                int K = parms ? (int)doc.numOf(parms->get("K")) : 0;
+                int columns = parms ? (int)doc.numOf(parms->get("Columns"), iw)
+                                    : iw;
+                bool blackIs1 = false, byteAlign = false;
+                if (parms) {
+                    const PdfValue* b = doc.resolve(parms->get("BlackIs1"));
+                    if (b && b->type == PdfValue::Bool) blackIs1 = b->boolean;
+                    const PdfValue* e = doc.resolve(
+                        parms->get("EncodedByteAlign"));
+                    if (e && e->type == PdfValue::Bool) byteAlign = e->boolean;
+                }
+                std::vector<uint8_t> tiff = wrapCcittAsTiff(
+                    coded.data(), coded.size(), columns > 0 ? columns : iw, ih,
+                    K, blackIs1, byteAlign);
+                ok = ffmpegDecodeImage(tiff.data(), tiff.size(),
+                                       AV_CODEC_ID_TIFF, img, derr);
+            } else {
+                ok = ffmpegDecodeImage(
+                    coded.data(), coded.size(),
+                    isDct ? AV_CODEC_ID_MJPEG : AV_CODEC_ID_JPEG2000, img,
+                    derr);
+            }
+            if (!ok) {
+                warn(std::string("PDF ") +
+                     (isDct ? "JPEG (DCTDecode)"
+                            : isJpx ? "JPEG2000 (JPXDecode)"
+                                    : "CCITTFaxDecode") +
+                     " image decode failed: " + derr);
+                return;
+            }
+            // Decode array inversion (common for CCITT masks: [1 0]).
+            if (decode.size() >= 2 && decode[0] > decode[1]) {
+                for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+                    img.rgba[i] = 255 - img.rgba[i];
+                    img.rgba[i + 1] = 255 - img.rgba[i + 1];
+                    img.rgba[i + 2] = 255 - img.rgba[i + 2];
+                }
+            }
+            if (imageMask) {
+                // Paint with current fill color, alpha from luminance.
+                for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+                    double lum = img.rgba[i] / 255.0;
+                    img.rgba[i] = (uint8_t)std::lround(gs.fill.r * 255);
+                    img.rgba[i + 1] = (uint8_t)std::lround(gs.fill.g * 255);
+                    img.rgba[i + 2] = (uint8_t)std::lround(gs.fill.b * 255);
+                    img.rgba[i + 3] = (uint8_t)std::lround(lum * 255);
+                }
+            }
+            // SMask
+            if (const PdfObject* sm = doc.resolveObj(dict.get("SMask"))) {
+                int smW = (int)doc.numOf(sm->value.get("Width"));
+                int smH = (int)doc.numOf(sm->value.get("Height"));
+                std::vector<uint8_t> smData;
+                std::string serr;
+                if (smW > 0 && smH > 0 &&
+                    decodePdfStream(doc, sm->value, sm->stream, smData, serr)) {
+                    int smBpc = (int)doc.numOf(
+                        sm->value.get("BitsPerComponent"), 8);
+                    size_t smRowBytes = ((size_t)smW * smBpc + 7) / 8;
+                    for (int y = 0; y < img.h; ++y)
+                        for (int x = 0; x < img.w; ++x) {
+                            int sx = std::min(smW - 1, x * smW / img.w);
+                            int sy = std::min(smH - 1, y * smH / img.h);
+                            size_t bytePos = (size_t)sy * smRowBytes +
+                                             (size_t)sx * smBpc / 8;
+                            double t = 1;
+                            if (bytePos < smData.size())
+                                t = smBpc == 8 ? smData[bytePos] / 255.0
+                                               : ((smData[bytePos] >>
+                                                   (7 - (sx * smBpc) % 8)) & 1);
+                            uint8_t& a = img.rgba[((size_t)y * img.w + x) * 4 + 3];
+                            a = (uint8_t)std::lround(a * t);
+                        }
+                }
+            }
+            Mat flip;
+            flip.d = -1;
+            flip.f = 1;
+            Mat mat = matMul(gs.ctm, flip);
+            cv.drawImage(img.rgba.data(), img.w, img.h, mat, gs.fillAlpha);
+            return;
+#else
+            warn(std::string("PDF ") +
+                 (isDct ? "JPEG (DCTDecode)"
+                        : isJpx ? "JPEG2000 (JPXDecode)" : "CCITTFaxDecode") +
+                 " image skipped (built without FFmpeg)");
+            return;
+#endif
+        }
+    }
     std::vector<uint8_t> data;
     std::string err;
     if (!decodePdfStream(doc, dict, rawStream, data, err)) {
-        if (err.find("DCTDecode") != std::string::npos)
-            warn("PDF JPEG (DCTDecode) image skipped - no JPEG decoder");
-        else
-            warn(err + " (image skipped)");
+        warn(err + " (image skipped)");
         return;
     }
     size_t rowBits = (size_t)iw * comps * bpc;
@@ -3441,6 +7199,272 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
     cv.drawImage(rgba.data(), iw, ih, mat, gs.fillAlpha);
 }
 
+Paint PdfRenderer::shadingPaint(const PdfValue& shading, const Mat& ctm,
+                                const Mat& extraMatrix) {
+    Paint paint;
+    int shType = (int)doc.numOf(shading.get("ShadingType"));
+    const PdfValue* func = shading.get("Function");
+    const PdfValue* cs = shading.get("ColorSpace");
+    auto numArray = [&](const PdfValue* v) {
+        std::vector<double> out;
+        v = doc.resolve(v);
+        if (v && v->type == PdfValue::Array)
+            for (const PdfValue& e : v->arr) out.push_back(doc.numOf(&e));
+        return out;
+    };
+    if (shType == 2 || shType == 3) {
+        std::vector<double> coords = numArray(shading.get("Coords"));
+        std::vector<double> domain = numArray(shading.get("Domain"));
+        double d0 = domain.size() >= 2 ? domain[0] : 0;
+        double d1 = domain.size() >= 2 ? domain[1] : 1;
+        auto grad = std::make_shared<GradientDef>();
+        grad->userSpace = true;
+        grad->radial = shType == 3;
+        if (!grad->radial && coords.size() >= 4) {
+            grad->x1 = coords[0]; grad->y1 = coords[1];
+            grad->x2 = coords[2]; grad->y2 = coords[3];
+        } else if (grad->radial && coords.size() >= 6) {
+            grad->fx = coords[0]; grad->fy = coords[1];
+            grad->cx = coords[3]; grad->cy = coords[4];
+            grad->r = coords[5];
+            // Focal radius coords[2] approximated as 0 (GradientDef model).
+        } else {
+            warn("PDF shading missing Coords");
+            return paint;
+        }
+        const PdfValue* extend = doc.resolve(shading.get("Extend"));
+        if (extend && extend->type == PdfValue::Array && extend->arr.size() >= 2) {
+            const PdfValue* e0 = doc.resolve(&extend->arr[0]);
+            const PdfValue* e1 = doc.resolve(&extend->arr[1]);
+            grad->extend0 = e0 && e0->type == PdfValue::Bool && e0->boolean;
+            grad->extend1 = e1 && e1->type == PdfValue::Bool && e1->boolean;
+        }
+        const int kStops = 32;
+        for (int i = 0; i <= kStops; ++i) {
+            double t = (double)i / kStops;
+            std::vector<double> comps;
+            Color c{0, 0, 0, 1};
+            if (pdfFunctionEval(doc, func, {d0 + t * (d1 - d0)}, comps))
+                c = pdfShadingColor(doc, cs, comps);
+            grad->stops.push_back({t, c});
+        }
+        PaintSpec spec;
+        spec.kind = PaintSpec::Gradient;
+        spec.grad = grad;
+        // Gradient coords are in shading space; extraMatrix maps shading
+        // space to user space, ctm maps user to device.
+        paint = resolvePaint(spec, matMul(ctm, extraMatrix), 0, 0, 1, 1);
+        return paint;
+    }
+    if (shType == 1) {
+        std::vector<double> domain = numArray(shading.get("Domain"));
+        double x0 = domain.size() >= 4 ? domain[0] : 0;
+        double x1 = domain.size() >= 4 ? domain[1] : 1;
+        double y0 = domain.size() >= 4 ? domain[2] : 0;
+        double y1 = domain.size() >= 4 ? domain[3] : 1;
+        Mat matrix;
+        std::vector<double> mv = numArray(shading.get("Matrix"));
+        if (mv.size() >= 6) {
+            matrix.a = mv[0]; matrix.b = mv[1]; matrix.c = mv[2];
+            matrix.d = mv[3]; matrix.e = mv[4]; matrix.f = mv[5];
+        }
+        double scale = ctm.scaleFactor();
+        int tileW = (int)clampd(std::lround(std::fabs(x1 - x0) * scale), 2, 512);
+        int tileH = (int)clampd(std::lround(std::fabs(y1 - y0) * scale), 2, 512);
+        auto tile = std::make_shared<TileImage>();
+        tile->w = tileW;
+        tile->h = tileH;
+        tile->rgba.assign((size_t)tileW * tileH * 4, 0);
+        for (int y = 0; y < tileH; ++y) {
+            double fy = y1 - (y + 0.5) / tileH * (y1 - y0);
+            for (int x = 0; x < tileW; ++x) {
+                double fx = x0 + (x + 0.5) / tileW * (x1 - x0);
+                std::vector<double> comps;
+                Color c{0, 0, 0, 0};
+                if (pdfFunctionEval(doc, func, {fx, fy}, comps))
+                    c = pdfShadingColor(doc, cs, comps);
+                uint8_t* px = &tile->rgba[((size_t)y * tileW + x) * 4];
+                px[0] = (uint8_t)std::lround(clampd(c.r, 0, 1) * 255);
+                px[1] = (uint8_t)std::lround(clampd(c.g, 0, 1) * 255);
+                px[2] = (uint8_t)std::lround(clampd(c.b, 0, 1) * 255);
+                px[3] = 255;
+            }
+        }
+        Mat invCtm, invMatrix;
+        if (!matInv(ctm, invCtm) ||
+            !matInv(matMul(extraMatrix, matrix), invMatrix))
+            return paint;
+        paint.kind = PaintSpec::Pattern;
+        paint.tile = tile;
+        paint.tileClamp = true;
+        double sx = (x1 - x0) != 0 ? tileW / (x1 - x0) : 1;
+        double sy = (y1 - y0) != 0 ? tileH / (y1 - y0) : 1;
+        paint.devToTile = matMul(matScale(sx, -sy),
+                                 matMul(matTranslate(-x0, -y1),
+                                        matMul(invMatrix, invCtm)));
+        return paint;
+    }
+    warn("PDF shading type " + std::to_string(shType) + " not supported here");
+    return paint;
+}
+
+bool PdfRenderer::drawMeshShading(const PdfObject& shadingObj,
+                                  const GState& gs) {
+    const PdfValue& shading = shadingObj.value;
+    int shType = (int)doc.numOf(shading.get("ShadingType"));
+    if (shType != 4 && shType != 5) {
+        warn("PDF mesh shading type " + std::to_string(shType) +
+             " (Coons/tensor patch) not implemented");
+        return false;
+    }
+    std::vector<uint8_t> data;
+    std::string err;
+    if (!decodePdfStream(doc, shading, shadingObj.stream, data, err)) {
+        warn("PDF mesh shading stream: " + err);
+        return false;
+    }
+    int bitsPerFlag = (int)doc.numOf(shading.get("BitsPerFlag"), 8);
+    int bitsPerCoord = (int)doc.numOf(shading.get("BitsPerCoordinate"), 16);
+    int bitsPerComp = (int)doc.numOf(shading.get("BitsPerComponent"), 8);
+    std::vector<double> decode;
+    const PdfValue* dec = doc.resolve(shading.get("Decode"));
+    if (dec && dec->type == PdfValue::Array)
+        for (const PdfValue& e : dec->arr) decode.push_back(doc.numOf(&e));
+    if (decode.size() < 4) decode = {0, 1, 0, 1};
+    const PdfValue* cs = shading.get("ColorSpace");
+    const PdfValue* func = shading.get("Function");
+    int comps = func ? 1 : (int)(decode.size() - 4) / 2;
+    if (comps <= 0) comps = 3;
+    size_t bitPos = 0;
+    auto readBits = [&](int bits) -> uint32_t {
+        uint32_t v = 0;
+        for (int i = 0; i < bits; ++i) {
+            size_t bp = bitPos + i;
+            v = (v << 1) | (bp / 8 < data.size()
+                                ? (data[bp / 8] >> (7 - bp % 8)) & 1
+                                : 0);
+        }
+        bitPos += bits;
+        return v;
+    };
+    auto interp = [&](uint32_t v, int bits, double lo, double hi) {
+        double maxV = (double)((1ull << bits) - 1);
+        return lo + (maxV > 0 ? v / maxV : 0) * (hi - lo);
+    };
+    struct Vertex { Pt pos; Color color; };
+    auto readVertex = [&](bool withFlag, int& flag) {
+        flag = withFlag ? (int)readBits(bitsPerFlag) : 0;
+        double x = interp(readBits(bitsPerCoord), bitsPerCoord, decode[0],
+                          decode[1]);
+        double y = interp(readBits(bitsPerCoord), bitsPerCoord, decode[2],
+                          decode[3]);
+        std::vector<double> compVals;
+        for (int c = 0; c < comps; ++c) {
+            double lo = 4 + 2 * c < (int)decode.size() ? decode[4 + 2 * c] : 0;
+            double hi = 4 + 2 * c + 1 < (int)decode.size()
+                            ? decode[4 + 2 * c + 1]
+                            : 1;
+            compVals.push_back(interp(readBits(bitsPerComp), bitsPerComp, lo, hi));
+        }
+        Color color;
+        if (func) {
+            std::vector<double> out;
+            if (pdfFunctionEval(doc, func, compVals, out))
+                color = pdfShadingColor(doc, cs, out);
+            else
+                color = Color{0, 0, 0, 1};
+        } else {
+            color = pdfShadingColor(doc, cs, compVals);
+        }
+        return Vertex{gs.ctm.apply({x, y}), color};
+    };
+    auto drawTriangle = [&](const Vertex& a, const Vertex& b, const Vertex& c) {
+        double minX = std::min({a.pos.x, b.pos.x, c.pos.x});
+        double maxX = std::max({a.pos.x, b.pos.x, c.pos.x});
+        double minY = std::min({a.pos.y, b.pos.y, c.pos.y});
+        double maxY = std::max({a.pos.y, b.pos.y, c.pos.y});
+        int x0 = std::max(0, (int)std::floor(minX));
+        int x1 = std::min(cv.sw() - 1, (int)std::ceil(maxX));
+        int y0 = std::max(0, (int)std::floor(minY));
+        int y1 = std::min(cv.sh() - 1, (int)std::ceil(maxY));
+        double denom = (b.pos.y - c.pos.y) * (a.pos.x - c.pos.x) +
+                       (c.pos.x - b.pos.x) * (a.pos.y - c.pos.y);
+        if (std::fabs(denom) < 1e-12) return;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                double px = x + 0.5, py = y + 0.5;
+                double w0 = ((b.pos.y - c.pos.y) * (px - c.pos.x) +
+                             (c.pos.x - b.pos.x) * (py - c.pos.y)) / denom;
+                double w1 = ((c.pos.y - a.pos.y) * (px - c.pos.x) +
+                             (a.pos.x - c.pos.x) * (py - c.pos.y)) / denom;
+                double w2 = 1 - w0 - w1;
+                if (w0 < -0.001 || w1 < -0.001 || w2 < -0.001) continue;
+                Color col{a.color.r * w0 + b.color.r * w1 + c.color.r * w2,
+                          a.color.g * w0 + b.color.g * w1 + c.color.g * w2,
+                          a.color.b * w0 + b.color.b * w1 + c.color.b * w2, 1};
+                cv.blendPx(x, y, col, gs.fillAlpha);
+            }
+        }
+    };
+    size_t totalBits = data.size() * 8;
+    if (shType == 4) {
+        std::vector<Vertex> prev;
+        while (bitPos + bitsPerFlag + 2 * bitsPerCoord +
+                   comps * bitsPerComp <=
+               totalBits) {
+            int flag;
+            Vertex v = readVertex(true, flag);
+            if (flag == 0 || prev.size() < 3) {
+                // Start new triangle: read two more vertices (their flags
+                // are present in the stream and should be 0).
+                std::vector<Vertex> tri;
+                tri.push_back(v);
+                for (int k = 0; k < 2; ++k) {
+                    if (bitPos + bitsPerFlag + 2 * bitsPerCoord +
+                            comps * bitsPerComp >
+                        totalBits)
+                        break;
+                    int f2;
+                    tri.push_back(readVertex(true, f2));
+                }
+                if (tri.size() == 3) {
+                    drawTriangle(tri[0], tri[1], tri[2]);
+                    prev = tri;
+                } else break;
+            } else if (flag == 1) {
+                std::vector<Vertex> tri = {prev[1], prev[2], v};
+                drawTriangle(tri[0], tri[1], tri[2]);
+                prev = tri;
+            } else {
+                std::vector<Vertex> tri = {prev[0], prev[2], v};
+                drawTriangle(tri[0], tri[1], tri[2]);
+                prev = tri;
+            }
+        }
+        return true;
+    }
+    // Type 5 lattice.
+    int perRow = (int)doc.numOf(shading.get("VerticesPerRow"));
+    if (perRow < 2) return false;
+    std::vector<Vertex> verts;
+    while (bitPos + 2 * bitsPerCoord + comps * bitsPerComp <= totalBits) {
+        int flag;
+        verts.push_back(readVertex(false, flag));
+    }
+    int rows = (int)verts.size() / perRow;
+    for (int r = 0; r + 1 < rows; ++r) {
+        for (int c = 0; c + 1 < perRow; ++c) {
+            const Vertex& a = verts[r * perRow + c];
+            const Vertex& b = verts[r * perRow + c + 1];
+            const Vertex& d = verts[(r + 1) * perRow + c];
+            const Vertex& e = verts[(r + 1) * perRow + c + 1];
+            drawTriangle(a, b, d);
+            drawTriangle(b, e, d);
+        }
+    }
+    return true;
+}
+
 void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                              const PdfValue* resourcesV, GState gs, int depth) {
     const PdfValue* resources = doc.resolve(resourcesV);
@@ -3481,15 +7505,156 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
             clipPending = false;
         }
     };
+    // Pattern paint (tiling PatternType 1 / shading PatternType 2).
+    std::function<Paint(bool)> makePatternPaint = [&](bool isFill) -> Paint {
+        Paint paint;
+        std::string name = isFill ? gs.fillPatternName : gs.strokePatternName;
+        Color baseColor = isFill ? gs.fillPatternBase : gs.strokePatternBase;
+        const PdfValue* patterns = resDict("Pattern");
+        const PdfValue* patV = patterns ? patterns->get(name.c_str()) : nullptr;
+        const PdfObject* patObj = doc.resolveObj(patV);
+        const PdfValue* pat = doc.resolve(patV);
+        if (!pat || pat->type != PdfValue::Dict) {
+            warn("PDF pattern /" + name + " not found");
+            paint.kind = PaintSpec::Solid;
+            paint.color = baseColor;
+            return paint;
+        }
+        int patternType = (int)doc.numOf(pat->get("PatternType"));
+        Mat matrix;
+        const PdfValue* mv = doc.resolve(pat->get("Matrix"));
+        if (mv && mv->type == PdfValue::Array && mv->arr.size() >= 6) {
+            matrix.a = doc.numOf(&mv->arr[0]); matrix.b = doc.numOf(&mv->arr[1]);
+            matrix.c = doc.numOf(&mv->arr[2]); matrix.d = doc.numOf(&mv->arr[3]);
+            matrix.e = doc.numOf(&mv->arr[4]); matrix.f = doc.numOf(&mv->arr[5]);
+        }
+        if (patternType == 2) {
+            const PdfValue* shading = doc.resolve(pat->get("Shading"));
+            if (shading && shading->type == PdfValue::Dict)
+                return shadingPaint(*shading, gs.ctm, matrix);
+            warn("PDF shading pattern without Shading dict");
+            paint.kind = PaintSpec::Solid;
+            paint.color = baseColor;
+            return paint;
+        }
+        if (patternType != 1 || !patObj || !patObj->hasStream) {
+            warn("PDF pattern type " + std::to_string(patternType) +
+                 " not supported");
+            paint.kind = PaintSpec::Solid;
+            paint.color = baseColor;
+            return paint;
+        }
+        int paintType = (int)doc.numOf(pat->get("PaintType"), 1);
+        double bbox[4] = {0, 0, 1, 1};
+        const PdfValue* bb = doc.resolve(pat->get("BBox"));
+        if (bb && bb->type == PdfValue::Array && bb->arr.size() >= 4)
+            for (int i = 0; i < 4; ++i) bbox[i] = doc.numOf(&bb->arr[i]);
+        double stepX = std::fabs(doc.numOf(pat->get("XStep"), bbox[2] - bbox[0]));
+        double stepY = std::fabs(doc.numOf(pat->get("YStep"), bbox[3] - bbox[1]));
+        if (stepX <= 0) stepX = std::fabs(bbox[2] - bbox[0]);
+        if (stepY <= 0) stepY = std::fabs(bbox[3] - bbox[1]);
+        if (stepX <= 0 || stepY <= 0) {
+            paint.kind = PaintSpec::Solid;
+            paint.color = baseColor;
+            return paint;
+        }
+        double devScale = gs.ctm.scaleFactor() * matrix.scaleFactor();
+        int tilePxW = (int)clampd(std::lround(stepX * devScale), 1, 2048);
+        int tilePxH = (int)clampd(std::lround(stepY * devScale), 1, 2048);
+        std::string cacheKey = name + ":" + std::to_string(tilePxW) + "x" +
+                               std::to_string(tilePxH);
+        auto cached = patternCache.find(cacheKey);
+        std::shared_ptr<TileImage> tile;
+        if (cached != patternCache.end()) {
+            tile = cached->second;
+        } else {
+            Canvas tileCanvas;
+            tileCanvas.W = tilePxW;
+            tileCanvas.H = tilePxH;
+            tileCanvas.SS = 2;
+            tileCanvas.px.assign((size_t)tilePxW * 2 * tilePxH * 2 * 4, 0);
+            std::vector<uint8_t> decoded;
+            std::string err;
+            if (decodePdfStream(doc, patObj->value, patObj->stream, decoded,
+                                err)) {
+                PdfRenderer sub(doc, tileCanvas);
+                sub.fontCache = fontCache;
+                GState tileGs;
+                // Pattern space (y-up) -> tile canvas (y-down), covering
+                // [bbox.x0, bbox.x0+stepX] x [bbox.y0, bbox.y0+stepY].
+                tileGs.ctm = matMul(
+                    matScale(tileCanvas.SS * tilePxW / stepX,
+                             -tileCanvas.SS * tilePxH / stepY),
+                    matTranslate(-bbox[0], -(bbox[1] + stepY)));
+                tileGs.fill = Color{0, 0, 0, 1};
+                tileGs.stroke = Color{0, 0, 0, 1};
+                const PdfValue* patRes = pat->get("Resources");
+                sub.runContent(decoded, patRes ? patRes : resourcesV, tileGs,
+                               depth + 1);
+                if (!sub.warnings.empty()) warn(sub.warnings);
+            } else {
+                warn("PDF pattern stream: " + err);
+            }
+            StarRasterImage img;
+            tileCanvas.finish(img);
+            tile = std::make_shared<TileImage>();
+            tile->w = img.width;
+            tile->h = img.height;
+            tile->rgba.assign(img.bgra.size(), 0);
+            for (size_t i = 0; i + 3 < img.bgra.size(); i += 4) {
+                tile->rgba[i] = img.bgra[i + 2];
+                tile->rgba[i + 1] = img.bgra[i + 1];
+                tile->rgba[i + 2] = img.bgra[i];
+                tile->rgba[i + 3] = img.bgra[i + 3];
+            }
+            patternCache[cacheKey] = tile;
+        }
+        Mat invCtm, invMatrix;
+        if (!matInv(gs.ctm, invCtm) || !matInv(matrix, invMatrix)) {
+            paint.kind = PaintSpec::Solid;
+            paint.color = baseColor;
+            return paint;
+        }
+        paint.kind = PaintSpec::Pattern;
+        paint.tile = tile;
+        paint.useTint = paintType == 2;
+        paint.color = baseColor;
+        paint.devToTile = matMul(
+            matScale(tile->w / stepX, -(double)tile->h / stepY),
+            matMul(matTranslate(-bbox[0], -(bbox[1] + stepY)),
+                   matMul(invMatrix, invCtm)));
+        return paint;
+    };
+    auto fillWithPattern = [&](const Path& path, bool isFill,
+                               bool evenOdd = false) {
+        Paint p = makePatternPaint(isFill);
+        cv.fillPath(path, p, evenOdd, isFill ? gs.fillAlpha : gs.strokeAlpha);
+    };
+    auto strokeWithPattern = [&](const Path& path, double widthDev) {
+        Paint p = makePatternPaint(false);
+        double scale = gs.ctm.scaleFactor();
+        std::vector<double> dashDev;
+        for (double v : gs.dash) dashDev.push_back(v * scale);
+        strokePathOn(cv, path, p, widthDev, gs.cap, gs.join, gs.miterLimit,
+                     dashDev, gs.dashPhase * scale, gs.strokeAlpha);
+    };
     auto paintFill = [&](bool evenOdd) {
+        if (!gs.fillPatternName.empty()) {
+            fillWithPattern(pb.path, true, evenOdd);
+            return;
+        }
         PaintSpec spec; spec.kind = PaintSpec::Solid; spec.color = gs.fill;
         Paint p = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
         cv.fillPath(pb.path, p, evenOdd, gs.fillAlpha);
     };
     auto paintStroke = [&]() {
+        double scale = gs.ctm.scaleFactor();
+        if (!gs.strokePatternName.empty()) {
+            strokeWithPattern(pb.path, gs.lineWidth * scale);
+            return;
+        }
         PaintSpec spec; spec.kind = PaintSpec::Solid; spec.color = gs.stroke;
         Paint p = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
-        double scale = gs.ctm.scaleFactor();
         std::vector<double> dashDev;
         for (double v : gs.dash) dashDev.push_back(v * scale);
         strokePathOn(cv, pb.path, p, gs.lineWidth * scale, gs.cap, gs.join,
@@ -3502,14 +7667,12 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
     };
     std::function<void(const std::string&, double)> showText =
         [&](const std::string& bytes, double extraAdjustEm) {
-            if (gs.fontSize == 0 || gs.renderMode == 3) {
-                // still advance below via width computation when possible
-                if (gs.fontSize == 0) return;
-            }
+            if (gs.fontSize == 0) return;
             const PdfValue* fonts = resDict("Font");
             const PdfValue* fontDictV = fonts ? fonts->get(gs.fontName.c_str()) : nullptr;
             const PdfFont& font = fontFor(fontDictV);
-            double penEm = 0;
+            struct GlyphItem { uint32_t code; double advanceEm; };
+            std::vector<GlyphItem> items;
             size_t i = 0;
             while (i < bytes.size()) {
                 uint32_t code;
@@ -3520,35 +7683,156 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                 } else {
                     code = (uint8_t)bytes[i++];
                 }
-                uint32_t uni = font.unicodeOf(code);
-                std::string ascii = unicodeToAscii(uni);
-                double advanceEm = font.widthOf(code) / 1000.0;
-                if (gs.renderMode != 3 && !ascii.empty() && ascii != " ") {
-                    double widthUnits = textWidthUnits(ascii);
-                    double scaleX = widthUnits > 0 ? advanceEm / widthUnits : advanceEm / 5;
-                    Mat mat = matMul(gs.ctm, matMul(textMat,
-                        matMul(matScale(gs.fontSize * gs.hScale / 100.0, gs.fontSize),
-                               matMul(matTranslate(penEm, gs.rise / gs.fontSize),
-                                      matScale(scaleX, 1.0 / 7.0)))));
-                    double strokeW = 0.55 * mat.scaleFactor();
-                    if (gs.renderMode == 1 || gs.renderMode == 2) {
-                        PaintSpec spec; spec.kind = PaintSpec::Solid; spec.color = gs.stroke;
-                        Paint p = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
-                        double w = std::max(strokeW, gs.lineWidth * gs.ctm.scaleFactor());
-                        drawText(cv, ascii, mat, p, w, gs.strokeAlpha);
+                double advanceEm = font.widthOf(code) / 1000.0 +
+                                   gs.charSpace / gs.fontSize;
+                if (code == 32 && !font.cid)
+                    advanceEm += gs.wordSpace / gs.fontSize;
+                items.push_back({code, advanceEm});
+            }
+            double totalEm = extraAdjustEm;
+            for (const auto& item : items) totalEm += item.advanceEm;
+            if (gs.renderMode != 3 && !items.empty()) {
+                Mat textSpace = matMul(
+                    gs.ctm,
+                    matMul(textMat,
+                           matMul(matTranslate(0, gs.rise),
+                                  matScale(gs.fontSize * gs.hScale / 100.0,
+                                           gs.fontSize))));
+                if (font.type3 && font.charProcs) {
+                    // Type3: run each CharProc content stream in glyph space.
+                    double penEm = 0;
+                    for (const auto& item : items) {
+                        auto nameIt = font.differences.find((int)item.code);
+                        if (nameIt != font.differences.end()) {
+                            const PdfObject* proc = doc.resolveObj(
+                                font.charProcs->get(nameIt->second.c_str()));
+                            if (proc && proc->hasStream && depth < 16) {
+                                std::vector<uint8_t> decoded;
+                                std::string err;
+                                if (decodePdfStream(doc, proc->value,
+                                                    proc->stream, decoded,
+                                                    err)) {
+                                    Mat fm;
+                                    fm.a = font.fontMatrix[0];
+                                    fm.b = font.fontMatrix[1];
+                                    fm.c = font.fontMatrix[2];
+                                    fm.d = font.fontMatrix[3];
+                                    fm.e = font.fontMatrix[4];
+                                    fm.f = font.fontMatrix[5];
+                                    GState gs2 = gs;
+                                    gs2.ctm = matMul(
+                                        textSpace,
+                                        matMul(matTranslate(penEm, 0), fm));
+                                    // d0 glyphs set their own color; d1 use
+                                    // current fill. runContent starts from
+                                    // gs2 colors, which covers d1.
+                                    runContent(decoded,
+                                               font.type3Resources
+                                                   ? font.type3Resources
+                                                   : resourcesV,
+                                               gs2, depth + 1);
+                                }
+                            }
+                        }
+                        penEm += item.advanceEm;
                     }
-                    if (gs.renderMode != 1) {
-                        PaintSpec spec; spec.kind = PaintSpec::Solid; spec.color = gs.fill;
-                        Paint p = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
-                        drawText(cv, ascii, mat, p, strokeW, gs.fillAlpha);
+                } else if (font.realFont) {
+                    std::vector<starfont::ShapedGlyph> glyphs;
+                    std::vector<double> overrides;
+                    for (const auto& item : items) {
+                        starfont::ShapedGlyph g;
+                        g.gid = font.gidOf(item.code);
+                        g.codepoint = font.unicodeOf(item.code);
+                        g.xAdvance = item.advanceEm *
+                                     font.realFont->unitsPerEm();
+                        glyphs.push_back(g);
+                        overrides.push_back(item.advanceEm);
+                    }
+                    Path path;
+                    buildShapedPath(*font.realFont, glyphs, Mat(), textSpace,
+                                    0, overrides, path);
+                    // buildShapedPath applied ctm=identity, mat=textSpace,
+                    // so path is already in device px.
+                    int mode = gs.renderMode;
+                    if (mode != 1 && mode != 7) {
+                        PaintSpec spec;
+                        spec.kind = PaintSpec::Solid;
+                        spec.color = gs.fill;
+                        Paint paint = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
+                        if (gs.fillPatternName.empty())
+                            cv.fillPath(path, paint, false, gs.fillAlpha);
+                        else
+                            fillWithPattern(path, true);
+                    }
+                    if (mode == 1 || mode == 2 || mode == 5 || mode == 6) {
+                        PaintSpec spec;
+                        spec.kind = PaintSpec::Solid;
+                        spec.color = gs.stroke;
+                        Paint paint = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
+                        double w = std::max(gs.lineWidth *
+                                                gs.ctm.scaleFactor(),
+                                            0.5);
+                        if (gs.strokePatternName.empty())
+                            strokePathOn(cv, path, paint, w, gs.cap, gs.join,
+                                         gs.miterLimit, std::vector<double>(),
+                                         0, gs.strokeAlpha);
+                        else
+                            strokeWithPattern(path, w);
+                    }
+                    if (mode >= 4) cv.intersectClip(path, false);
+                } else {
+                    // Stroke-font fallback.
+                    double penEm = 0;
+                    for (const auto& item : items) {
+                        uint32_t uni = font.unicodeOf(item.code);
+                        std::string ascii = unicodeToAscii(uni);
+                        if (!ascii.empty() && ascii != " ") {
+                            double widthUnits = textWidthUnits(ascii);
+                            double scaleX = widthUnits > 0
+                                                ? item.advanceEm / widthUnits
+                                                : item.advanceEm / 5;
+                            Mat mat = matMul(
+                                gs.ctm,
+                                matMul(textMat,
+                                       matMul(matScale(gs.fontSize *
+                                                           gs.hScale / 100.0,
+                                                       gs.fontSize),
+                                              matMul(matTranslate(
+                                                         penEm,
+                                                         gs.rise / gs.fontSize),
+                                                     matScale(scaleX,
+                                                              1.0 / 7.0)))));
+                            double strokeW = 0.55 * mat.scaleFactor();
+                            if (gs.renderMode == 1 || gs.renderMode == 2) {
+                                PaintSpec spec;
+                                spec.kind = PaintSpec::Solid;
+                                spec.color = gs.stroke;
+                                Paint paint =
+                                    resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
+                                double w = std::max(
+                                    strokeW,
+                                    gs.lineWidth * gs.ctm.scaleFactor());
+                                drawText(cv, ascii, mat, paint, w,
+                                         gs.strokeAlpha);
+                            }
+                            if (gs.renderMode != 1) {
+                                PaintSpec spec;
+                                spec.kind = PaintSpec::Solid;
+                                spec.color = gs.fill;
+                                Paint paint =
+                                    resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
+                                drawText(cv, ascii, mat, paint, strokeW,
+                                         gs.fillAlpha);
+                            }
+                        }
+                        penEm += item.advanceEm;
                     }
                 }
-                penEm += advanceEm + gs.charSpace / gs.fontSize;
-                if (code == 32 && !font.cid) penEm += gs.wordSpace / gs.fontSize;
             }
-            penEm += extraAdjustEm;
             textMat = matMul(textMat,
-                             matTranslate(penEm * gs.fontSize * gs.hScale / 100.0, 0));
+                             matTranslate(totalEm * gs.fontSize *
+                                              gs.hScale / 100.0,
+                                          0));
         };
 
     for (;;) {
@@ -3674,27 +7958,87 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                         for (const PdfValue& e : arr->arr) gs.dash.push_back(doc.numOf(&e));
                     gs.dashPhase = doc.numOf(&dashArr->arr[1]);
                 }
+                // Soft mask: render the transparency group form offscreen
+                // and intersect its luminance/alpha into the clip mask.
+                // (Restored by Q via the clip stack.)
+                const PdfValue* smask = doc.resolve(state->get("SMask"));
+                if (smask && smask->type == PdfValue::Dict && depth < 16) {
+                    const PdfObject* group =
+                        doc.resolveObj(smask->get("G"));
+                    if (group && group->hasStream) {
+                        Canvas maskCanvas;
+                        maskCanvas.W = cv.W;
+                        maskCanvas.H = cv.H;
+                        maskCanvas.SS = cv.SS;
+                        maskCanvas.px.assign(cv.px.size(), 0);
+                        PdfRenderer sub(doc, maskCanvas);
+                        sub.fontCache = fontCache;
+                        // Backdrop color BC fills the group initially.
+                        const PdfValue* bc = doc.resolve(smask->get("BC"));
+                        if (bc && bc->type == PdfValue::Array &&
+                            !bc->arr.empty()) {
+                            std::vector<double> comps;
+                            for (const PdfValue& e : bc->arr)
+                                comps.push_back(doc.numOf(&e));
+                            Color backdrop = pdfShadingColor(
+                                doc, nullptr, comps);
+                            for (size_t i = 0; i < maskCanvas.px.size();
+                                 i += 4) {
+                                maskCanvas.px[i] =
+                                    (uint8_t)std::lround(backdrop.b * 255);
+                                maskCanvas.px[i + 1] =
+                                    (uint8_t)std::lround(backdrop.g * 255);
+                                maskCanvas.px[i + 2] =
+                                    (uint8_t)std::lround(backdrop.r * 255);
+                                maskCanvas.px[i + 3] = 255;
+                            }
+                        }
+                        sub.drawFormXObject(*group, resourcesV, gs,
+                                            depth + 1);
+                        if (!sub.warnings.empty()) warn(sub.warnings);
+                        bool alphaType =
+                            doc.nameOf(smask->get("S")) == "Alpha";
+                        if (cv.clip.empty())
+                            cv.clip.assign((size_t)cv.sw() * cv.sh(), 255);
+                        for (size_t i = 0; i < cv.clip.size(); ++i) {
+                            const uint8_t* mp = &maskCanvas.px[i * 4];
+                            double maskValue =
+                                alphaType
+                                    ? mp[3] / 255.0
+                                    : (0.2125 * mp[2] + 0.7154 * mp[1] +
+                                       0.0721 * mp[0]) / 255.0;
+                            cv.clip[i] = (uint8_t)std::lround(
+                                cv.clip[i] * maskValue);
+                        }
+                    }
+                }
             }
         }
         // --- color
         else if (op == "rg" && operands.size() >= 3) {
             gs.fill = Color{clampd(num(0), 0, 1), clampd(num(1), 0, 1), clampd(num(2), 0, 1), 1};
             gs.fillCS = "DeviceRGB";
+            gs.fillPatternName.clear();
         } else if (op == "RG" && operands.size() >= 3) {
             gs.stroke = Color{clampd(num(0), 0, 1), clampd(num(1), 0, 1), clampd(num(2), 0, 1), 1};
             gs.strokeCS = "DeviceRGB";
+            gs.strokePatternName.clear();
         } else if (op == "g") {
             double v = clampd(num(0), 0, 1);
             gs.fill = Color{v, v, v, 1}; gs.fillCS = "DeviceGray";
+            gs.fillPatternName.clear();
         } else if (op == "G") {
             double v = clampd(num(0), 0, 1);
             gs.stroke = Color{v, v, v, 1}; gs.strokeCS = "DeviceGray";
+            gs.strokePatternName.clear();
         } else if (op == "k" && operands.size() >= 4) {
             gs.fill = cmykToRgb(num(0), num(1), num(2), num(3));
             gs.fillCS = "DeviceCMYK";
+            gs.fillPatternName.clear();
         } else if (op == "K" && operands.size() >= 4) {
             gs.stroke = cmykToRgb(num(0), num(1), num(2), num(3));
             gs.strokeCS = "DeviceCMYK";
+            gs.strokePatternName.clear();
         } else if ((op == "cs" || op == "CS") && !operands.empty()) {
             std::string csName = operands[0].str;
             const PdfValue* css = resDict("ColorSpace");
@@ -3704,14 +8048,19 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
             else if (csDef && csDef->type == PdfValue::Name)
                 csName = csDef->str;
             if (op == "cs") gs.fillCS = csName; else gs.strokeCS = csName;
-            if (csName == "Pattern") warn("PDF pattern color approximated");
+            // Pattern color space: name operand comes with scn/SCN.
         } else if (op == "sc" || op == "SC" || op == "scn" || op == "SCN") {
             bool fill = op == "sc" || op == "scn";
             std::string csName = fill ? gs.fillCS : gs.strokeCS;
             Color c{0, 0, 0, 1};
             std::vector<double> comps;
-            for (size_t i = 0; i < operands.size(); ++i)
-                if (operands[i].type == PdfValue::Num) comps.push_back(operands[i].num);
+            std::string patternName;
+            for (size_t i = 0; i < operands.size(); ++i) {
+                if (operands[i].type == PdfValue::Num)
+                    comps.push_back(operands[i].num);
+                else if (operands[i].type == PdfValue::Name)
+                    patternName = operands[i].str;
+            }
             if (csName == "DeviceRGB" || csName == "CalRGB" || comps.size() == 3) {
                 if (comps.size() >= 3)
                     c = Color{clampd(comps[0], 0, 1), clampd(comps[1], 0, 1), clampd(comps[2], 0, 1), 1};
@@ -3723,7 +8072,15 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                                : clampd(comps[0], 0, 1);
                 c = Color{v, v, v, 1};
             }
-            if (fill) gs.fill = c; else gs.stroke = c;
+            if (fill) {
+                gs.fill = c;
+                gs.fillPatternName = patternName;
+                if (!patternName.empty()) gs.fillPatternBase = c;
+            } else {
+                gs.stroke = c;
+                gs.strokePatternName = patternName;
+                if (!patternName.empty()) gs.strokePatternBase = c;
+            }
         }
         // --- path construction
         else if (op == "m" && operands.size() >= 2) { pb.ctm = gs.ctm; pb.moveTo({num(0), num(1)}); }
@@ -3770,67 +8127,25 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
             }
         } else if (op == "sh" && !operands.empty()) {
             const PdfValue* shadings = resDict("Shading");
-            const PdfValue* sh = shadings ? doc.resolve(shadings->get(operands[0].str.c_str())) : nullptr;
+            const PdfValue* shV = shadings ? shadings->get(operands[0].str.c_str()) : nullptr;
+            const PdfValue* sh = doc.resolve(shV);
+            const PdfObject* shObj = doc.resolveObj(shV);
             if (sh && sh->type == PdfValue::Dict) {
                 int shType = (int)doc.numOf(sh->get("ShadingType"));
-                const PdfValue* coords = doc.resolve(sh->get("Coords"));
-                const PdfValue* func = doc.resolve(sh->get("Function"));
-                if ((shType == 2 || shType == 3) && coords &&
-                    coords->type == PdfValue::Array && func &&
-                    func->type == PdfValue::Dict) {
-                    auto grad = std::make_shared<GradientDef>();
-                    grad->userSpace = true;
-                    grad->radial = shType == 3;
-                    std::vector<double> co;
-                    for (const PdfValue& e : coords->arr) co.push_back(doc.numOf(&e));
-                    if (!grad->radial && co.size() >= 4) {
-                        grad->x1 = co[0]; grad->y1 = co[1]; grad->x2 = co[2]; grad->y2 = co[3];
-                    } else if (grad->radial && co.size() >= 6) {
-                        grad->fx = co[0]; grad->fy = co[1];
-                        grad->cx = co[3]; grad->cy = co[4]; grad->r = co[5];
-                    }
-                    // Function type 2 (exponential) or type 3 (stitching,
-                    // approximated by its end functions' C0/C1).
-                    const PdfValue* f0 = func;
-                    if ((int)doc.numOf(func->get("FunctionType")) == 3) {
-                        const PdfValue* funcs = doc.resolve(func->get("Functions"));
-                        if (funcs && funcs->type == PdfValue::Array && !funcs->arr.empty())
-                            f0 = doc.resolve(&funcs->arr[0]);
-                    }
-                    auto colorOf = [&](const PdfValue* arrV) {
-                        Color c{0, 0, 0, 1};
-                        const PdfValue* arr = doc.resolve(arrV);
-                        if (arr && arr->type == PdfValue::Array) {
-                            std::vector<double> v;
-                            for (const PdfValue& e : arr->arr) v.push_back(doc.numOf(&e));
-                            if (v.size() == 1) c = Color{v[0], v[0], v[0], 1};
-                            else if (v.size() == 3) c = Color{v[0], v[1], v[2], 1};
-                            else if (v.size() == 4) c = cmykToRgb(v[0], v[1], v[2], v[3]);
-                        }
-                        return c;
-                    };
-                    Color c0 = colorOf(f0 ? f0->get("C0") : nullptr);
-                    Color c1 = colorOf(f0 ? f0->get("C1") : nullptr);
-                    double exponent = f0 ? doc.numOf(f0->get("N"), 1) : 1;
-                    for (int i = 0; i <= 8; ++i) {
-                        double t = i / 8.0;
-                        double f = std::pow(t, exponent);
-                        grad->stops.push_back({t, Color{
-                            c0.r + (c1.r - c0.r) * f, c0.g + (c1.g - c0.g) * f,
-                            c0.b + (c1.b - c0.b) * f, 1}});
-                    }
-                    PaintSpec spec;
-                    spec.kind = PaintSpec::Gradient;
-                    spec.grad = grad;
-                    Paint p = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
-                    Path pageRect;
-                    SubPath sp; sp.closed = true;
-                    sp.pts = {{0, 0}, {(double)cv.sw(), 0},
-                              {(double)cv.sw(), (double)cv.sh()}, {0, (double)cv.sh()}};
-                    pageRect.subs.push_back(sp);
-                    cv.fillPath(pageRect, p, false, gs.fillAlpha);
+                if ((shType == 4 || shType == 5 || shType == 6 ||
+                     shType == 7) && shObj && shObj->hasStream) {
+                    drawMeshShading(*shObj, gs);
                 } else {
-                    warn("PDF shading type not supported");
+                    Paint paint = shadingPaint(*sh, gs.ctm, Mat());
+                    if (paint.kind != PaintSpec::None) {
+                        Path pageRect;
+                        SubPath sp; sp.closed = true;
+                        sp.pts = {{0, 0}, {(double)cv.sw(), 0},
+                                  {(double)cv.sw(), (double)cv.sh()},
+                                  {0, (double)cv.sh()}};
+                        pageRect.subs.push_back(sp);
+                        cv.fillPath(pageRect, paint, false, gs.fillAlpha);
+                    }
                 }
             }
         }
@@ -4582,6 +8897,1297 @@ bool renderEpsBytes(const uint8_t* d, size_t n, int reqW, int reqH, StarRasterIm
     return true;
 }
 
+// ---------------------------------------------------------------- self-test
+// In-memory v2.9.0 self-test: generates SVG/PDF documents, renders them
+// through the public API and pixel-checks the results. No font binaries or
+// other assets are embedded; the real-font test reads a system font.
+struct SelfTestCtx {
+    std::wstring& report;
+    int passed = 0, failed = 0, skipped = 0;
+    explicit SelfTestCtx(std::wstring& r) : report(r) {}
+    static std::wstring wide(const std::string& s) {
+        std::wstring out;
+        for (unsigned char c : s) out += (wchar_t)c;
+        return out;
+    }
+    void line(const char* status, const std::string& name,
+              const std::string& detail) {
+        report += wide(status);
+        report += L" ";
+        report += wide(name);
+        if (!detail.empty()) {
+            report += L" - ";
+            report += wide(detail);
+        }
+        report += L"\n";
+    }
+    void check(bool ok, const std::string& name,
+               const std::string& detail = "") {
+        if (ok) ++passed; else ++failed;
+        line(ok ? "PASS" : "FAIL", name, detail);
+    }
+    void skip(const std::string& name, const std::string& detail) {
+        ++skipped;
+        line("SKIP", name, detail);
+    }
+};
+struct TestPixel { int r = 0, g = 0, b = 0, a = 0; };
+TestPixel testPixelAt(const StarRasterImage& img, int x, int y) {
+    TestPixel p;
+    if (x < 0 || y < 0 || x >= img.width || y >= img.height) return p;
+    const uint8_t* px = &img.bgra[((size_t)y * img.width + x) * 4];
+    p.b = px[0]; p.g = px[1]; p.r = px[2]; p.a = px[3];
+    return p;
+}
+int testInkCount(const StarRasterImage& img) {
+    int n = 0;
+    for (size_t i = 3; i < img.bgra.size(); i += 4)
+        if (img.bgra[i] > 16) ++n;
+    return n;
+}
+std::string testPixelStr(const TestPixel& p) {
+    return "rgba(" + std::to_string(p.r) + "," + std::to_string(p.g) + "," +
+           std::to_string(p.b) + "," + std::to_string(p.a) + ")";
+}
+bool testRenderSvg(const std::string& svg, StarRasterImage& img, int w = 100,
+                   int h = 100) {
+    return StarRenderSvg((const uint8_t*)svg.data(), svg.size(), w, h, img);
+}
+bool testRenderPdf(const std::string& pdf, StarRasterImage& img, int w = 100,
+                   int h = 100) {
+    return StarRenderPdfPage((const uint8_t*)pdf.data(), pdf.size(), 0, w, h,
+                             img);
+}
+std::string testSvgWrap(const std::string& inner) {
+    return "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' "
+           "viewBox='0 0 100 100'>" + inner + "</svg>";
+}
+std::string testHexOf(const uint8_t* d, size_t n) {
+    static const char* tbl = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < n; ++i) {
+        out += tbl[d[i] >> 4];
+        out += tbl[d[i] & 15];
+    }
+    return out;
+}
+std::string testHexOf(const std::vector<uint8_t>& v) {
+    return testHexOf(v.data(), v.size());
+}
+std::vector<uint8_t> testBytesFromHex(const std::string& hex) {
+    auto val = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
+    };
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+        out.push_back((uint8_t)(val(hex[i]) * 16 + val(hex[i + 1])));
+    return out;
+}
+// zlib stream made of stored (uncompressed) DEFLATE blocks.
+std::vector<uint8_t> testZlibStore(const uint8_t* d, size_t n) {
+    std::vector<uint8_t> out = {0x78, 0x01};
+    size_t pos = 0;
+    do {
+        size_t chunk = std::min<size_t>(n - pos, 65535);
+        bool last = pos + chunk >= n;
+        out.push_back(last ? 1 : 0);
+        out.push_back((uint8_t)chunk);
+        out.push_back((uint8_t)(chunk >> 8));
+        uint16_t nlen = (uint16_t)~(uint16_t)chunk;
+        out.push_back((uint8_t)nlen);
+        out.push_back((uint8_t)(nlen >> 8));
+        out.insert(out.end(), d + pos, d + pos + chunk);
+        pos += chunk;
+    } while (pos < n);
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + d[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    uint32_t adler = (b << 16) | a;
+    for (int i = 3; i >= 0; --i) out.push_back((uint8_t)(adler >> (8 * i)));
+    return out;
+}
+std::vector<uint8_t> testZlibStore(const std::string& s) {
+    return testZlibStore((const uint8_t*)s.data(), s.size());
+}
+// Minimal PNG encoder (RGBA8, stored zlib) for <image> data URIs.
+std::vector<uint8_t> testPngEncode(int w, int h,
+                                   const std::vector<uint8_t>& rgba) {
+    std::vector<uint8_t> raw;
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgba.begin() + (size_t)y * w * 4,
+                   rgba.begin() + (size_t)(y + 1) * w * 4);
+    }
+    std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+    auto chunk = [&](const char* type, const std::vector<uint8_t>& data) {
+        uint32_t len = (uint32_t)data.size();
+        for (int i = 3; i >= 0; --i) png.push_back((uint8_t)(len >> (8 * i)));
+        size_t crcStart = png.size();
+        png.insert(png.end(), type, type + 4);
+        png.insert(png.end(), data.begin(), data.end());
+        uint32_t crc = crc32Of(png.data() + crcStart, 4 + data.size());
+        for (int i = 3; i >= 0; --i) png.push_back((uint8_t)(crc >> (8 * i)));
+    };
+    std::vector<uint8_t> ihdr = {(uint8_t)(w >> 24), (uint8_t)(w >> 16),
+                                 (uint8_t)(w >> 8), (uint8_t)w,
+                                 (uint8_t)(h >> 24), (uint8_t)(h >> 16),
+                                 (uint8_t)(h >> 8), (uint8_t)h,
+                                 8, 6, 0, 0, 0};
+    chunk("IHDR", ihdr);
+    chunk("IDAT", testZlibStore(raw.data(), raw.size()));
+    chunk("IEND", {});
+    return png;
+}
+// Tiny PDF writer for generated test documents.
+struct TestPdf {
+    std::vector<std::string> objs{std::string()};  // 1-indexed
+    int add(const std::string& body) {
+        objs.push_back(body);
+        return (int)objs.size() - 1;
+    }
+    void set(int num, const std::string& body) {
+        if (num >= (int)objs.size()) objs.resize(num + 1);
+        objs[num] = body;
+    }
+    static std::string streamObj(const std::string& dictExtra,
+                                 const std::string& data) {
+        return "<< /Length " + std::to_string(data.size()) + " " + dictExtra +
+               " >>\nstream\n" + data + "\nendstream";
+    }
+    static std::string streamObj(const std::string& dictExtra,
+                                 const std::vector<uint8_t>& data) {
+        return streamObj(dictExtra,
+                         std::string((const char*)data.data(), data.size()));
+    }
+    std::string buildClassic(int root, int encrypt = -1, int info = -1,
+                             const std::string& idHex = "") const {
+        std::string out = "%PDF-1.7\n";
+        std::vector<size_t> offsets(objs.size(), 0);
+        for (size_t i = 1; i < objs.size(); ++i) {
+            offsets[i] = out.size();
+            out += std::to_string(i) + " 0 obj\n" + objs[i] + "\nendobj\n";
+        }
+        size_t xrefPos = out.size();
+        out += "xref\n0 " + std::to_string(objs.size()) + "\n";
+        out += "0000000000 65535 f \n";
+        char buf[32];
+        for (size_t i = 1; i < objs.size(); ++i) {
+            std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", offsets[i]);
+            out += buf;
+        }
+        out += "trailer\n<< /Size " + std::to_string(objs.size()) +
+               " /Root " + std::to_string(root) + " 0 R";
+        if (encrypt > 0)
+            out += " /Encrypt " + std::to_string(encrypt) + " 0 R";
+        if (info > 0) out += " /Info " + std::to_string(info) + " 0 R";
+        if (!idHex.empty())
+            out += " /ID [<" + idHex + "><" + idHex + ">]";
+        out += " >>\nstartxref\n" + std::to_string(xrefPos) + "\n%%EOF\n";
+        return out;
+    }
+    // Xref-stream build: last object is the xref stream (placeholder body
+    // replaced here); `compressed` maps object number -> index in ObjStm.
+    std::string buildXrefStream(int root, int objStmNum,
+                                const std::map<int, int>& compressed) const {
+        int xrefNum = (int)objs.size() - 1;
+        std::string out = "%PDF-1.7\n";
+        std::vector<size_t> offsets(objs.size(), 0);
+        for (int i = 1; i < xrefNum; ++i) {
+            if (compressed.count(i)) continue;
+            offsets[i] = out.size();
+            out += std::to_string(i) + " 0 obj\n" + objs[i] + "\nendobj\n";
+        }
+        size_t xrefPos = out.size();
+        std::vector<uint8_t> entries;
+        for (size_t i = 0; i < objs.size(); ++i) {
+            uint8_t type = 0;
+            uint32_t field2 = 0;
+            uint16_t field3 = 65535;
+            auto it = compressed.find((int)i);
+            if (it != compressed.end()) {
+                type = 2;
+                field2 = (uint32_t)objStmNum;
+                field3 = (uint16_t)it->second;
+            } else if (i >= 1) {
+                type = 1;
+                field2 = (uint32_t)(i == (size_t)xrefNum ? xrefPos
+                                                         : offsets[i]);
+                field3 = 0;
+            }
+            entries.push_back(type);
+            for (int k = 3; k >= 0; --k)
+                entries.push_back((uint8_t)(field2 >> (8 * k)));
+            entries.push_back((uint8_t)(field3 >> 8));
+            entries.push_back((uint8_t)field3);
+        }
+        std::string xrefBody = streamObj(
+            "/Type /XRef /Size " + std::to_string(objs.size()) +
+                " /W [1 4 2] /Root " + std::to_string(root) + " 0 R",
+            entries);
+        out += std::to_string(xrefNum) + " 0 obj\n" + xrefBody +
+               "\nendobj\nstartxref\n" + std::to_string(xrefPos) +
+               "\n%%EOF\n";
+        return out;
+    }
+};
+// One-page 100x100pt PDF; extra objects start at number 5.
+std::string testPagePdf(const std::string& content,
+                        const std::string& resources,
+                        const std::vector<std::string>& extras = {}) {
+    TestPdf pdf;
+    pdf.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+            "/Resources " + resources + " /Contents 4 0 R >>");
+    pdf.add(TestPdf::streamObj("", content));
+    for (const std::string& e : extras) pdf.add(e);
+    return pdf.buildClassic(1);
+}
+// Generate an encrypted PDF (red rect page + /Info title string) with the
+// Standard security handler at revision R (3=RC4-128, 4=AES-128 V4,
+// 5/6=AES-256 V5). Deterministic salts/IVs; test data only.
+std::string testMakeEncryptedPdf(int R, const std::string& userPw,
+                                 const std::string& ownerPw,
+                                 bool identityStrings = false) {
+    const std::string content = "1 0 0 rg 10 10 80 80 re f";
+    const std::string title = "StarPlayer29";
+    const int32_t perms = -3904;
+    std::vector<uint8_t> id0(16);
+    for (int i = 0; i < 16; ++i) id0[i] = (uint8_t)(0x10 + i);
+    TestPdf pdf;
+    pdf.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+            "/Resources << >> /Contents 4 0 R >>");
+    pdf.add("");  // 4 content (encrypted)
+    pdf.add("");  // 5 encrypt dict
+    pdf.add("");  // 6 info
+    std::vector<uint8_t> contentEnc, titleEnc;
+    std::string encDict;
+    if (R <= 4) {
+        const int keyLen = 16;
+        // Owner entry: RC4-encrypt padded user password with owner key.
+        std::vector<uint8_t> ownerDigest = md5Of(pdfPadPassword(ownerPw));
+        for (int i = 0; i < 50; ++i) ownerDigest = md5Of(ownerDigest);
+        std::vector<uint8_t> O = pdfPadPassword(userPw);
+        for (int i = 0; i <= 19; ++i) {
+            std::vector<uint8_t> k(ownerDigest.begin(),
+                                   ownerDigest.begin() + keyLen);
+            for (uint8_t& b : k) b ^= (uint8_t)i;
+            rc4Crypt(k.data(), k.size(), O.data(), O.size());
+        }
+        std::string id0Str((const char*)id0.data(), id0.size());
+        std::string oStr((const char*)O.data(), O.size());
+        std::vector<uint8_t> fileKey = pdfFileKeyR4(
+            pdfPadPassword(userPw), oStr, perms, id0Str, R, keyLen, true);
+        std::vector<uint8_t> U = pdfUserEntryR4(fileKey, id0Str, R);
+        auto encryptObj = [&](int objNum, const std::string& plain,
+                              bool aes) {
+            std::vector<uint8_t> keyInput = fileKey;
+            keyInput.push_back((uint8_t)objNum);
+            keyInput.push_back((uint8_t)(objNum >> 8));
+            keyInput.push_back((uint8_t)(objNum >> 16));
+            keyInput.push_back(0);
+            keyInput.push_back(0);
+            if (aes) keyInput.insert(keyInput.end(), {'s', 'A', 'l', 'T'});
+            std::vector<uint8_t> digest = md5Of(keyInput);
+            if (!aes) {
+                std::vector<uint8_t> out(plain.begin(), plain.end());
+                rc4Crypt(digest.data(), 16, out.data(), out.size());
+                return out;
+            }
+            uint8_t iv[16];
+            for (int i = 0; i < 16; ++i) iv[i] = (uint8_t)(0x40 + objNum + i);
+            std::vector<uint8_t> out(iv, iv + 16);
+            std::vector<uint8_t> cipher = aesCbcEncrypt(
+                digest.data(), 16, iv, (const uint8_t*)plain.data(),
+                plain.size(), true);
+            out.insert(out.end(), cipher.begin(), cipher.end());
+            return out;
+        };
+        bool aes = R == 4;
+        contentEnc = encryptObj(4, content, aes);
+        titleEnc = identityStrings
+                       ? std::vector<uint8_t>(title.begin(), title.end())
+                       : encryptObj(6, title, aes);
+        encDict = "<< /Filter /Standard /V " + std::to_string(aes ? 4 : 2) +
+                  " /R " + std::to_string(R) + " /Length 128 /P " +
+                  std::to_string(perms) + " /O <" + testHexOf(O) + "> /U <" +
+                  testHexOf(U) + ">";
+        if (aes) {
+            encDict += " /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV2 "
+                       "/Length 16 >> >> /StmF /StdCF /StrF /";
+            encDict += identityStrings ? "Identity" : "StdCF";
+        }
+        encDict += " >>";
+    } else {
+        std::vector<uint8_t> fileKey(32);
+        for (int i = 0; i < 32; ++i) fileKey[i] = (uint8_t)(i * 7 + 3);
+        auto salt = [](int base) {
+            std::vector<uint8_t> s(8);
+            for (int i = 0; i < 8; ++i) s[i] = (uint8_t)(base + i);
+            return s;
+        };
+        std::vector<uint8_t> uVal = salt(0xA0), uKey = salt(0xB0);
+        std::vector<uint8_t> oVal = salt(0xC0), oKey = salt(0xD0);
+        uint8_t zeroIv[16] = {};
+        std::vector<uint8_t> U = pdfHashR5R6(R, userPw, uVal.data(), 8,
+                                             nullptr, 0);
+        U.insert(U.end(), uVal.begin(), uVal.end());
+        U.insert(U.end(), uKey.begin(), uKey.end());
+        std::vector<uint8_t> uKeyHash =
+            pdfHashR5R6(R, userPw, uKey.data(), 8, nullptr, 0);
+        std::vector<uint8_t> UE = aesCbcEncrypt(
+            uKeyHash.data(), 32, zeroIv, fileKey.data(), 32, false);
+        std::vector<uint8_t> O =
+            pdfHashR5R6(R, ownerPw, oVal.data(), 8, U.data(), 48);
+        O.insert(O.end(), oVal.begin(), oVal.end());
+        O.insert(O.end(), oKey.begin(), oKey.end());
+        std::vector<uint8_t> oKeyHash =
+            pdfHashR5R6(R, ownerPw, oKey.data(), 8, U.data(), 48);
+        std::vector<uint8_t> OE = aesCbcEncrypt(
+            oKeyHash.data(), 32, zeroIv, fileKey.data(), 32, false);
+        std::vector<uint8_t> permsPlain(16, 0);
+        for (int i = 0; i < 4; ++i)
+            permsPlain[i] = (uint8_t)((uint32_t)perms >> (8 * i));
+        permsPlain[4] = permsPlain[5] = permsPlain[6] = permsPlain[7] = 0xFF;
+        permsPlain[8] = 'T';
+        permsPlain[9] = 'a';
+        permsPlain[10] = 'd';
+        permsPlain[11] = 'b';
+        permsPlain[12] = 1; permsPlain[13] = 2;
+        permsPlain[14] = 3; permsPlain[15] = 4;
+        std::vector<uint8_t> permsEnc = aesCbcEncrypt(
+            fileKey.data(), 32, zeroIv, permsPlain.data(), 16, false);
+        auto encryptAes256 = [&](int ivBase, const std::string& plain) {
+            uint8_t iv[16];
+            for (int i = 0; i < 16; ++i) iv[i] = (uint8_t)(ivBase + i);
+            std::vector<uint8_t> out(iv, iv + 16);
+            std::vector<uint8_t> cipher = aesCbcEncrypt(
+                fileKey.data(), 32, iv, (const uint8_t*)plain.data(),
+                plain.size(), true);
+            out.insert(out.end(), cipher.begin(), cipher.end());
+            return out;
+        };
+        contentEnc = encryptAes256(0x50, content);
+        titleEnc = encryptAes256(0x60, title);
+        encDict = "<< /Filter /Standard /V 5 /R " + std::to_string(R) +
+                  " /Length 256 /P " + std::to_string(perms) + " /O <" +
+                  testHexOf(O) + "> /U <" + testHexOf(U) + "> /OE <" +
+                  testHexOf(OE) + "> /UE <" + testHexOf(UE) + "> /Perms <" +
+                  testHexOf(permsEnc) +
+                  "> /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 "
+                  "/Length 32 >> >> /StmF /StdCF /StrF /StdCF >>";
+    }
+    pdf.set(4, TestPdf::streamObj("", contentEnc));
+    pdf.set(5, encDict);
+    pdf.set(6, "<< /Title <" + testHexOf(titleEnc) + "> >>");
+    return pdf.buildClassic(1, 5, 6, testHexOf(id0));
+}
+void testForceEmptyPassword() {
+    std::lock_guard<std::mutex> lock(g_pdfPasswordMutex);
+    g_pdfPassword.clear();
+    g_pdfPasswordSet = true;  // explicit empty: env var not consulted
+}
+void testCheckEncrypted(SelfTestCtx& ctx, const std::string& name,
+                        const std::string& pdf, const std::string& userPw,
+                        const std::string& ownerPw, bool opensWithoutPw) {
+    std::string err;
+    testForceEmptyPassword();
+    int count = StarPdfPageCount((const uint8_t*)pdf.data(), pdf.size(), err);
+    ctx.check(opensWithoutPw ? count == 1 : count == -1,
+              name + " no-password",
+              "pages=" + std::to_string(count) + " " + err);
+    if (!userPw.empty()) {
+        StarSvgPdfSetPassword(L"wrong-password");
+        count = StarPdfPageCount((const uint8_t*)pdf.data(), pdf.size(), err);
+        ctx.check(count == -1, name + " wrong-password rejected", err);
+    }
+    if (userPw.empty())
+        testForceEmptyPassword();
+    else
+        StarSvgPdfSetPassword(SelfTestCtx::wide(userPw).c_str());
+    StarRasterImage img;
+    bool ok = testRenderPdf(pdf, img);
+    TestPixel center = testPixelAt(img, 50, 50);
+    // Also verify the encrypted /Info title string decrypts.
+    PdfDoc doc;
+    bool loaded = loadPdf((const uint8_t*)pdf.data(), pdf.size(), doc);
+    std::string title;
+    if (loaded) {
+        auto it = doc.objs.find(6);
+        if (it != doc.objs.end())
+            if (const PdfValue* t = it->second.value.get("Title"))
+                title = t->str;
+    }
+    ctx.check(ok && center.r > 200 && center.g < 60 && title == "StarPlayer29",
+              name + " user-password decrypts",
+              "center=" + testPixelStr(center) + " title='" + title + "' " +
+                  img.error);
+    if (!ownerPw.empty() && ownerPw != userPw) {
+        StarSvgPdfSetPassword(SelfTestCtx::wide(ownerPw).c_str());
+        StarRasterImage img2;
+        bool ok2 = testRenderPdf(pdf, img2);
+        TestPixel c2 = testPixelAt(img2, 50, 50);
+        ctx.check(ok2 && c2.r > 200 && c2.g < 60,
+                  name + " owner-password decrypts",
+                  "center=" + testPixelStr(c2) + " " + img2.error);
+    }
+}
+
+bool starSvgPdf29SelfTestInternal(std::wstring& report) {
+    SelfTestCtx ctx(report);
+    // Save/restore the process-wide PDF password around the test.
+    std::string savedPassword;
+    bool savedPasswordSet = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pdfPasswordMutex);
+        savedPassword = g_pdfPassword;
+        savedPasswordSet = g_pdfPasswordSet;
+    }
+    // --- crypto known-answer tests (guard against same-bug cancellation
+    // between the encrypted-PDF generator below and the decryptor) ---
+    {
+        std::vector<uint8_t> md5 = md5Of((const uint8_t*)"abc", 3);
+        ctx.check(testHexOf(md5) == "900150983cd24fb0d6963f7d28e17f72",
+                  "crypto md5", testHexOf(md5));
+        std::vector<uint8_t> sha = sha2Of(256, (const uint8_t*)"abc", 3);
+        ctx.check(testHexOf(sha) ==
+                      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff"
+                      "61f20015ad",
+                  "crypto sha256", testHexOf(sha));
+        uint8_t key[16], plain[16], zeroIv[16] = {};
+        for (int i = 0; i < 16; ++i) {
+            key[i] = (uint8_t)i;
+            plain[i] = (uint8_t)(i * 0x11);
+        }
+        std::vector<uint8_t> cipher =
+            aesCbcEncrypt(key, 16, zeroIv, plain, 16, false);
+        ctx.check(testHexOf(cipher) == "69c4e0d86a7b0430d8cdb78070b4c55a",
+                  "crypto aes128", testHexOf(cipher));
+        std::vector<uint8_t> rc4 = {'P', 'l', 'a', 'i', 'n', 't', 'e', 'x', 't'};
+        rc4Crypt((const uint8_t*)"Key", 3, rc4.data(), rc4.size());
+        ctx.check(testHexOf(rc4) == "bbf316e8d940af0ad3", "crypto rc4",
+                  testHexOf(rc4));
+    }
+    // --- SVG filters ---
+    auto filterSvg = [](const std::string& filterInner,
+                        const std::string& rectAttrs,
+                        const std::string& filterAttrs =
+                            "x='-50%' y='-50%' width='200%' height='200%'") {
+        return testSvgWrap("<defs><filter id='f' " + filterAttrs + ">" +
+                           filterInner + "</filter></defs><rect " +
+                           rectAttrs + " filter='url(#f)'/>");
+    };
+    const std::string redRect =
+        "x='35' y='35' width='30' height='30' fill='#ff0000'";
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feGaussianBlur stdDeviation='3'/>", redRect), img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        TestPixel edge = testPixelAt(img, 31, 50);
+        TestPixel far = testPixelAt(img, 8, 50);
+        ctx.check(ok && center.r > 180 && edge.a > 10 && far.a < 10,
+                  "svg feGaussianBlur",
+                  "center=" + testPixelStr(center) +
+                      " edge=" + testPixelStr(edge) +
+                      " far=" + testPixelStr(far) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feColorMatrix type='matrix' values='0 0 1 0 0 "
+                      "0 1 0 0 0 1 0 0 0 0 0 0 0 1 0'/>",
+                      redRect),
+            img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.b > 200 && center.r < 60,
+                  "svg feColorMatrix swap R/B",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feFlood flood-color='#0000ff' result='flood'/>"
+                      "<feComposite in='flood' in2='SourceGraphic' "
+                      "operator='in'/>",
+                      redRect),
+            img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        TestPixel outside = testPixelAt(img, 10, 10);
+        ctx.check(ok && center.b > 200 && center.r < 60 && outside.a < 10,
+                  "svg feComposite in",
+                  "center=" + testPixelStr(center) +
+                      " outside=" + testPixelStr(outside) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feFlood flood-color='#0000ff' result='flood'/>"
+                      "<feBlend in='flood' in2='SourceGraphic' "
+                      "mode='multiply'/>",
+                      redRect),
+            img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.a > 200 && center.r < 60 && center.b < 60,
+                  "svg feBlend multiply",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feOffset dx='30' dy='0'/>",
+                      "x='20' y='35' width='20' height='30' fill='#ff0000'",
+                      "filterUnits='userSpaceOnUse' x='0' y='0' "
+                      "width='100' height='100'"),
+            img);
+        TestPixel shifted = testPixelAt(img, 60, 50);
+        TestPixel original = testPixelAt(img, 30, 50);
+        ctx.check(ok && shifted.r > 200 && original.a < 10, "svg feOffset",
+                  "shifted=" + testPixelStr(shifted) +
+                      " original=" + testPixelStr(original) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feFlood flood-color='#00ff00' flood-opacity='1'/>",
+                      redRect,
+                      "filterUnits='userSpaceOnUse' x='0' y='0' "
+                      "width='100' height='100'"),
+            img);
+        TestPixel corner = testPixelAt(img, 5, 5);
+        ctx.check(ok && corner.g > 200 && corner.r < 60, "svg feFlood",
+                  "corner=" + testPixelStr(corner) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feOffset in='SourceGraphic' dx='40' dy='0' "
+                      "result='shifted'/><feMerge><feMergeNode "
+                      "in='SourceGraphic'/><feMergeNode in='shifted'/>"
+                      "</feMerge>",
+                      "x='10' y='35' width='20' height='30' fill='#ff0000'",
+                      "filterUnits='userSpaceOnUse' x='0' y='0' "
+                      "width='100' height='100'"),
+            img);
+        TestPixel first = testPixelAt(img, 20, 50);
+        TestPixel second = testPixelAt(img, 60, 50);
+        ctx.check(ok && first.r > 200 && second.r > 200, "svg feMerge",
+                  "first=" + testPixelStr(first) +
+                      " second=" + testPixelStr(second) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feDropShadow dx='18' dy='0' stdDeviation='2' "
+                      "flood-color='#000000' flood-opacity='0.85'/>",
+                      "x='25' y='35' width='25' height='30' fill='#ff0000'"),
+            img);
+        TestPixel center = testPixelAt(img, 37, 50);
+        TestPixel shadow = testPixelAt(img, 62, 50);
+        ctx.check(ok && center.r > 180 && shadow.a > 60 && shadow.r < 90,
+                  "svg feDropShadow",
+                  "center=" + testPixelStr(center) +
+                      " shadow=" + testPixelStr(shadow) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feTurbulence type='fractalNoise' "
+                      "baseFrequency='0.09' numOctaves='2' seed='3'/>",
+                      "x='10' y='10' width='80' height='80' fill='#ff0000'"),
+            img);
+        std::set<int> redValues;
+        for (int y = 20; y < 80; y += 3)
+            for (int x = 20; x < 80; x += 3)
+                redValues.insert(testPixelAt(img, x, y).r);
+        ctx.check(ok && testInkCount(img) > 1000 && redValues.size() > 8,
+                  "svg feTurbulence",
+                  "ink=" + std::to_string(testInkCount(img)) +
+                      " distinctR=" + std::to_string(redValues.size()) + " " +
+                      img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feComponentTransfer><feFuncR type='linear' "
+                      "slope='0' intercept='1'/><feFuncG type='linear' "
+                      "slope='0' intercept='0'/><feFuncB type='linear' "
+                      "slope='0' intercept='0'/></feComponentTransfer>",
+                      "x='35' y='35' width='30' height='30' fill='#000000'"),
+            img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.r > 200 && center.g < 60,
+                  "svg feComponentTransfer",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            filterSvg("<feMorphology operator='dilate' radius='5'/>",
+                      "x='40' y='40' width='20' height='20' fill='#ff0000'"),
+            img);
+        TestPixel grown = testPixelAt(img, 36, 50);
+        TestPixel far = testPixelAt(img, 20, 50);
+        ctx.check(ok && grown.a > 100 && far.a < 10, "svg feMorphology",
+                  "grown=" + testPixelStr(grown) +
+                      " far=" + testPixelStr(far) + " " + img.error);
+    }
+    // --- SVG image / marker / pattern / mask ---
+    {
+        std::vector<uint8_t> rgba;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                if (x < 2) rgba.insert(rgba.end(), {255, 0, 0, 255});
+                else rgba.insert(rgba.end(), {0, 255, 0, 255});
+            }
+        std::vector<uint8_t> png = testPngEncode(4, 4, rgba);
+        std::string uri = "data:image/png;base64," +
+                          base64Encode(png.data(), png.size());
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap("<image x='10' y='10' width='80' height='80' "
+                        "preserveAspectRatio='none' href='" + uri + "'/>"),
+            img);
+        TestPixel left = testPixelAt(img, 25, 50);
+        TestPixel right = testPixelAt(img, 75, 50);
+        ctx.check(ok && left.r > 200 && left.g < 60 && right.g > 200 &&
+                      right.r < 60,
+                  "svg image png data-uri",
+                  "left=" + testPixelStr(left) +
+                      " right=" + testPixelStr(right) + " " + img.error);
+        // External relative file (same PNG written to the working dir).
+        const char* path = "starplayer29-selftest-image.png";
+        std::FILE* f = std::fopen(path, "wb");
+        if (!f) {
+            ctx.skip("svg image external relative file",
+                     "working directory not writable");
+        } else {
+            std::fwrite(png.data(), 1, png.size(), f);
+            std::fclose(f);
+            StarRasterImage img2;
+            bool ok2 = testRenderSvg(
+                testSvgWrap("<image x='10' y='10' width='80' height='80' "
+                            "preserveAspectRatio='none' href='" +
+                            std::string(path) + "'/>"),
+                img2);
+            TestPixel l2 = testPixelAt(img2, 25, 50);
+            ctx.check(ok2 && l2.r > 200 && l2.g < 60,
+                      "svg image external relative file",
+                      "left=" + testPixelStr(l2) + " " + img2.error);
+            std::remove(path);
+        }
+    }
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+    {
+        DecodedImage red;
+        red.w = 16;
+        red.h = 16;
+        for (int i = 0; i < 16 * 16; ++i)
+            red.rgba.insert(red.rgba.end(), {255, 0, 0, 255});
+        std::vector<uint8_t> jpeg;
+        std::string encErr;
+        if (!ffmpegEncodeImage(red, AV_CODEC_ID_MJPEG, jpeg, encErr)) {
+            ctx.skip("svg image jpeg data-uri", "mjpeg encode: " + encErr);
+        } else {
+            std::string uri = "data:image/jpeg;base64," +
+                              base64Encode(jpeg.data(), jpeg.size());
+            StarRasterImage img;
+            bool ok = testRenderSvg(
+                testSvgWrap("<image x='10' y='10' width='80' height='80' "
+                            "preserveAspectRatio='none' href='" + uri +
+                            "'/>"),
+                img);
+            TestPixel center = testPixelAt(img, 50, 50);
+            ctx.check(ok && center.r > 180 && center.g < 90,
+                      "svg image jpeg data-uri",
+                      "center=" + testPixelStr(center) + " " + img.error);
+        }
+    }
+#else
+    ctx.skip("svg image jpeg data-uri", "built without FFmpeg headers");
+#endif
+    {
+        std::string nested =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' "
+            "height='10' viewBox='0 0 10 10'><rect width='10' height='10' "
+            "fill='#0000ff'/></svg>";
+        std::string uri = "data:image/svg+xml;base64," +
+                          base64Encode((const uint8_t*)nested.data(),
+                                       nested.size());
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap("<image x='10' y='10' width='80' height='80' "
+                        "preserveAspectRatio='none' href='" + uri + "'/>"),
+            img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.b > 200 && center.r < 60,
+                  "svg image nested svg data-uri",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap(
+                "<defs><marker id='arrow' markerWidth='20' "
+                "markerHeight='20' refX='10' refY='5' orient='auto' "
+                "markerUnits='userSpaceOnUse' viewBox='0 0 10 10'>"
+                "<path d='M0,0 L10,5 L0,10 z' fill='#ff0000' "
+                "stroke='none'/></marker>"
+                "</defs><path d='M10,50 L70,50' stroke='#000000' "
+                "stroke-width='2' fill='none' marker-end='url(#arrow)'/>"),
+            img);
+        TestPixel head = testPixelAt(img, 60, 47);
+        TestPixel shaft = testPixelAt(img, 25, 50);
+        ctx.check(ok && head.r > 180 && head.g < 90 && shaft.a > 100 &&
+                      shaft.r < 90,
+                  "svg marker-end orient auto",
+                  "head=" + testPixelStr(head) +
+                      " shaft=" + testPixelStr(shaft) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap(
+                "<defs><pattern id='p' width='20' height='20' "
+                "patternUnits='userSpaceOnUse' "
+                "patternTransform='scale(2)'>"
+                "<rect x='0' y='0' width='10' height='20' fill='#ff0000'/>"
+                "<rect x='10' y='0' width='10' height='20' fill='#0000ff'/>"
+                "</pattern></defs>"
+                "<rect x='0' y='0' width='100' height='100' "
+                "fill='url(#p)'/>"),
+            img);
+        TestPixel a = testPixelAt(img, 5, 50);
+        TestPixel b = testPixelAt(img, 25, 50);
+        TestPixel c = testPixelAt(img, 45, 50);
+        ctx.check(ok && a.r > 200 && b.b > 200 && c.r > 200,
+                  "svg pattern patternTransform scale",
+                  "a=" + testPixelStr(a) + " b=" + testPixelStr(b) +
+                      " c=" + testPixelStr(c) + " " + img.error);
+    }
+    {
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap(
+                "<defs><mask id='m' maskUnits='userSpaceOnUse' x='0' "
+                "y='0' width='100' height='100'>"
+                "<rect x='0' y='0' width='50' height='100' fill='#ffffff'/>"
+                "</mask></defs>"
+                "<rect x='0' y='0' width='100' height='100' fill='#ff0000' "
+                "mask='url(#m)'/>"),
+            img);
+        TestPixel left = testPixelAt(img, 25, 50);
+        TestPixel right = testPixelAt(img, 75, 50);
+        ctx.check(ok && left.r > 200 && right.a < 10, "svg mask luminance",
+                  "left=" + testPixelStr(left) +
+                      " right=" + testPixelStr(right) + " " + img.error);
+    }
+    // --- PDF object stream + xref stream ---
+    {
+        TestPdf pdf;
+        std::string catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+        std::string pages = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+        std::string page =
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+            "/Resources << >> /Contents 4 0 R >>";
+        pdf.add(catalog);  // 1 (compressed)
+        pdf.add(pages);    // 2 (compressed)
+        pdf.add(page);     // 3 (compressed)
+        pdf.add(TestPdf::streamObj("", "1 0 0 rg 10 10 80 80 re f"));  // 4
+        std::string header = "1 0 2 " + std::to_string(catalog.size()) +
+                             " 3 " +
+                             std::to_string(catalog.size() + pages.size()) +
+                             " ";
+        std::string objStmData = header + catalog + pages + page;
+        std::vector<uint8_t> compressed = testZlibStore(objStmData);
+        pdf.add(TestPdf::streamObj(
+            "/Type /ObjStm /N 3 /First " + std::to_string(header.size()) +
+                " /Filter /FlateDecode",
+            compressed));  // 5
+        pdf.add("");       // 6 xref stream placeholder
+        std::string bytes = pdf.buildXrefStream(1, 5, {{1, 0}, {2, 1}, {3, 2}});
+        std::string err;
+        int count = StarPdfPageCount((const uint8_t*)bytes.data(),
+                                     bytes.size(), err);
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        TestPixel corner = testPixelAt(img, 3, 3);
+        ctx.check(count == 1 && ok && center.r > 200 && corner.r > 240 &&
+                      corner.g > 240,
+                  "pdf object stream + xref stream",
+                  "pages=" + std::to_string(count) +
+                      " center=" + testPixelStr(center) + " " + err + " " +
+                      img.error);
+    }
+    // --- PDF encryption revisions ---
+    testCheckEncrypted(ctx, "pdf encrypted R3 RC4-128",
+                       testMakeEncryptedPdf(3, "test1234", "owner1234"),
+                       "test1234", "owner1234", false);
+    testCheckEncrypted(ctx, "pdf encrypted R4 AES-128",
+                       testMakeEncryptedPdf(4, "test1234", "owner1234"),
+                       "test1234", "owner1234", false);
+    testCheckEncrypted(ctx, "pdf encrypted R4 identity strings",
+                       testMakeEncryptedPdf(4, "test1234", "owner1234", true),
+                       "test1234", "owner1234", false);
+    testCheckEncrypted(ctx, "pdf encrypted R4 empty user password",
+                       testMakeEncryptedPdf(4, "", "owner1234"), "",
+                       "owner1234", true);
+    testCheckEncrypted(ctx, "pdf encrypted R5 AES-256",
+                       testMakeEncryptedPdf(5, "test1234", "owner1234"),
+                       "test1234", "owner1234", false);
+    testCheckEncrypted(ctx, "pdf encrypted R6 AES-256",
+                       testMakeEncryptedPdf(6, "test1234", "owner1234"),
+                       "test1234", "owner1234", false);
+    // --- PDF image filters ---
+    auto imagePdf = [](const std::string& imageDict,
+                       const std::vector<uint8_t>& data,
+                       const std::string& content) {
+        return testPagePdf(
+            content, "<< /XObject << /Im1 5 0 R >> >>",
+            {TestPdf::streamObj(imageDict, data)});
+    };
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+    {
+        DecodedImage red;
+        red.w = 16;
+        red.h = 16;
+        for (int i = 0; i < 16 * 16; ++i)
+            red.rgba.insert(red.rgba.end(), {255, 0, 0, 255});
+        std::vector<uint8_t> jpeg;
+        std::string encErr;
+        if (!ffmpegEncodeImage(red, AV_CODEC_ID_MJPEG, jpeg, encErr)) {
+            ctx.skip("pdf DCTDecode image", "mjpeg encode: " + encErr);
+        } else {
+            std::string bytes = imagePdf(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 16 "
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                "/Filter /DCTDecode",
+                jpeg, "q 80 0 0 80 10 10 cm /Im1 Do Q");
+            StarRasterImage img;
+            bool ok = testRenderPdf(bytes, img);
+            TestPixel center = testPixelAt(img, 50, 50);
+            ctx.check(ok && center.r > 180 && center.g < 90,
+                      "pdf DCTDecode image",
+                      "center=" + testPixelStr(center) + " " + img.error);
+        }
+        std::vector<uint8_t> jp2;
+        encErr.clear();
+        if (!ffmpegEncodeImage(red, AV_CODEC_ID_JPEG2000, jp2, encErr)) {
+            ctx.skip("pdf JPXDecode image", "jpeg2000 encode: " + encErr);
+        } else {
+            std::string bytes = imagePdf(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 16 "
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                "/Filter /JPXDecode",
+                jp2, "q 80 0 0 80 10 10 cm /Im1 Do Q");
+            StarRasterImage img;
+            bool ok = testRenderPdf(bytes, img);
+            TestPixel center = testPixelAt(img, 50, 50);
+            ctx.check(ok && center.r > 160 && center.g < 110,
+                      "pdf JPXDecode image",
+                      "center=" + testPixelStr(center) + " " + img.error);
+        }
+    }
+    {
+        // CCITT Group4 raw strip for a 64x32 1-bit image (white, black
+        // rectangle x=16..47 y=8..23), generated during development with
+        // PIL/libtiff; embedded as test bytes, no asset file.
+        std::vector<uint8_t> ccitt = testBytesFromHex(
+            "26a0786ffffc82e37fffffffffffffff8ffff0010010");
+        std::string bytes = imagePdf(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 32 "
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 "
+            "/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 64 "
+            "/Rows 32 /BlackIs1 false >>",
+            ccitt, "q 64 0 0 32 18 34 cm /Im1 Do Q");
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        TestPixel corner = testPixelAt(img, 20, 36);
+        ctx.check(ok && center.r < 60 && corner.r > 200,
+                  "pdf CCITTFaxDecode image",
+                  "center=" + testPixelStr(center) +
+                      " corner=" + testPixelStr(corner) + " " + img.error);
+    }
+#else
+    ctx.skip("pdf DCTDecode image", "built without FFmpeg headers");
+    ctx.skip("pdf JPXDecode image", "built without FFmpeg headers");
+    ctx.skip("pdf CCITTFaxDecode image", "built without FFmpeg headers");
+#endif
+    ctx.skip("pdf JBIG2Decode image",
+             "no JBIG2 decoder in FFmpeg avcodec; images skipped with warning");
+    // --- PDF Type3 font ---
+    {
+        std::string charProc = TestPdf::streamObj(
+            "", "1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 1000 1000 re f");
+        std::string font =
+            "<< /Type /Font /Subtype /Type3 /Name /F1 "
+            "/FontBBox [0 0 1000 1000] "
+            "/FontMatrix [0.001 0 0 0.001 0 0] "
+            "/CharProcs << /A 6 0 R >> "
+            "/Encoding << /Type /Encoding /Differences [65 /A] >> "
+            "/FirstChar 65 /LastChar 65 /Widths [1000] "
+            "/Resources << >> >>";
+        std::string bytes = testPagePdf(
+            "BT /F1 50 Tf 10 25 Td (A) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>", {font, charProc});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 35, 50);
+        TestPixel outside = testPixelAt(img, 85, 50);
+        ctx.check(ok && center.r > 200 && outside.r > 240,
+                  "pdf Type3 font CharProc",
+                  "center=" + testPixelStr(center) +
+                      " outside=" + testPixelStr(outside) + " " + img.error);
+    }
+    // --- PDF tiling + shading patterns, mesh shading, soft mask ---
+    {
+        std::string pattern = TestPdf::streamObj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 "
+            "/BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>",
+            "1 0 0 rg 0 0 10 20 re f 0 0 1 rg 10 0 10 20 re f");
+        std::string bytes = testPagePdf(
+            "/Pattern cs /P1 scn 0 0 100 100 re f",
+            "<< /Pattern << /P1 5 0 R >> >>", {pattern});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel a = testPixelAt(img, 5, 50);
+        TestPixel b = testPixelAt(img, 15, 50);
+        TestPixel c = testPixelAt(img, 25, 50);
+        ctx.check(ok && a.r > 200 && b.b > 200 && c.r > 200,
+                  "pdf tiling pattern",
+                  "a=" + testPixelStr(a) + " b=" + testPixelStr(b) +
+                      " c=" + testPixelStr(c) + " " + img.error);
+    }
+    {
+        std::string pattern =
+            "<< /Type /Pattern /PatternType 2 /Shading "
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB "
+            "/Coords [0 0 100 0] /Domain [0 1] /Extend [true true] "
+            "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] "
+            "/C1 [0 0 1] /N 1 >> >> >>";
+        std::string bytes = testPagePdf(
+            "/Pattern cs /P1 scn 0 0 100 100 re f",
+            "<< /Pattern << /P1 5 0 R >> >>", {pattern});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel left = testPixelAt(img, 8, 50);
+        TestPixel right = testPixelAt(img, 92, 50);
+        ctx.check(ok && left.r > 180 && left.b < 90 && right.b > 180 &&
+                      right.r < 90,
+                  "pdf shading pattern axial",
+                  "left=" + testPixelStr(left) +
+                      " right=" + testPixelStr(right) + " " + img.error);
+    }
+    {
+        std::string pattern =
+            "<< /Type /Pattern /PatternType 2 /Shading "
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB "
+            "/Coords [0 0 100 0] /Domain [0 1] /Extend [true true] "
+            "/Function << /FunctionType 3 /Domain [0 1] "
+            "/Functions [<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] "
+            "/C1 [0 1 0] /N 1 >> << /FunctionType 2 /Domain [0 1] "
+            "/C0 [0 1 0] /C1 [0 0 1] /N 1 >>] /Bounds [0.5] "
+            "/Encode [0 1 0 1] >> >> >>";
+        std::string bytes = testPagePdf(
+            "/Pattern cs /P1 scn 0 0 100 100 re f",
+            "<< /Pattern << /P1 5 0 R >> >>", {pattern});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.g > 180 && center.r < 90 && center.b < 90,
+                  "pdf stitching function shading",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        std::vector<uint8_t> data;
+        int bitPos = 0;
+        auto writeBits = [&](uint32_t value, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                size_t bytePos = (size_t)bitPos / 8;
+                if (bytePos >= data.size()) data.push_back(0);
+                if ((value >> i) & 1)
+                    data[bytePos] |= (uint8_t)(1 << (7 - bitPos % 8));
+                ++bitPos;
+            }
+        };
+        auto vertex = [&](double x, double y, int r, int g, int b) {
+            writeBits(0, 8);
+            writeBits((uint32_t)std::lround(x / 100 * 65535), 16);
+            writeBits((uint32_t)std::lround(y / 100 * 65535), 16);
+            writeBits((uint32_t)r, 8);
+            writeBits((uint32_t)g, 8);
+            writeBits((uint32_t)b, 8);
+        };
+        vertex(10, 10, 255, 0, 0);
+        vertex(90, 10, 0, 255, 0);
+        vertex(50, 90, 0, 0, 255);
+        std::string shading = TestPdf::streamObj(
+            "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerFlag 8 "
+            "/BitsPerCoordinate 16 /BitsPerComponent 8 "
+            "/Decode [0 100 0 100 0 1 0 1 0 1]",
+            data);
+        std::string bytes = testPagePdf(
+            "/Sh1 sh", "<< /Shading << /Sh1 5 0 R >> >>", {shading});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        ctx.check(ok && center.r > 25 && center.g > 25 && center.b > 60 &&
+                      center.r < 200,
+                  "pdf mesh shading type4",
+                  "center=" + testPixelStr(center) + " " + img.error);
+    }
+    {
+        std::string form = TestPdf::streamObj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+            "/Group << /S /Transparency /CS /DeviceGray >> "
+            "/Resources << >>",
+            "1 g 0 0 50 100 re f");
+        std::string bytes = testPagePdf(
+            "q /GS1 gs 1 0 0 rg 0 0 100 100 re f Q",
+            "<< /ExtGState << /GS1 << /Type /ExtGState /SMask "
+            "<< /S /Luminosity /G 5 0 R >> >> >> >>",
+            {form});
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel left = testPixelAt(img, 25, 50);
+        TestPixel right = testPixelAt(img, 75, 50);
+        ctx.check(ok && left.r > 200 && right.r > 240 && right.g > 240,
+                  "pdf ExtGState soft mask",
+                  "left=" + testPixelStr(left) +
+                      " right=" + testPixelStr(right) + " " + img.error);
+    }
+    // --- real font rendering + shaping ---
+    std::shared_ptr<starfont::Font> font = starfont::findAnyFont();
+    if (!font) {
+        ctx.skip("real-font text render",
+                 "no system font found in search dirs");
+        ctx.skip("font shaping hebrew rtl", "no system font found");
+    } else {
+        std::string family = font->familyName();
+        std::string safeFamily;
+        for (char c : family)
+            safeFamily += (std::isalnum((unsigned char)c) || c == ' ' ||
+                           c == '-')
+                              ? c
+                              : ' ';
+        StarRasterImage img;
+        bool ok = testRenderSvg(
+            testSvgWrap("<text x='5' y='65' font-family='" + safeFamily +
+                        "' font-size='48' fill='#000000'>Ag</text>"),
+            img);
+        int realInk = testInkCount(img);
+        // Stroke-font rendering of the same text for coverage comparison.
+        Canvas strokeCanvas;
+        strokeCanvas.init(100, 100, false);
+        Paint black;
+        black.kind = PaintSpec::Solid;
+        black.color = Color{0, 0, 0, 1};
+        double unit = 48.0 / 7.0;
+        Mat mat = matMul(matScale(strokeCanvas.SS, strokeCanvas.SS),
+                         matMul(matTranslate(5, 65), matScale(unit, -unit)));
+        drawText(strokeCanvas, "Ag", mat, black,
+                 0.55 * unit * strokeCanvas.SS, 1.0);
+        StarRasterImage strokeImg;
+        strokeCanvas.finish(strokeImg);
+        int strokeInk = testInkCount(strokeImg);
+        ctx.check(ok && realInk > 100 && strokeInk > 0 &&
+                      std::abs(realInk - strokeInk) >
+                          std::max(30, std::min(realInk, strokeInk) / 5),
+                  "real-font text render vs stroke font",
+                  "family='" + family + "' path='" + font->sourcePath() +
+                      "' upem=" + std::to_string(font->unitsPerEm()) +
+                      " glyphs=" + std::to_string(font->numGlyphs()) +
+                      " realInk=" + std::to_string(realInk) +
+                      " strokeInk=" + std::to_string(strokeInk) + " " +
+                      img.error);
+        struct CountSink : starfont::OutlineSink {
+            int moves = 0, lines = 0, curves = 0;
+            double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+            void track(double x, double y) {
+                minX = std::min(minX, x); maxX = std::max(maxX, x);
+                minY = std::min(minY, y); maxY = std::max(maxY, y);
+            }
+            void moveTo(double x, double y) override { ++moves; track(x, y); }
+            void lineTo(double x, double y) override { ++lines; track(x, y); }
+            void quadTo(double cx, double cy, double x, double y) override {
+                ++curves; track(cx, cy); track(x, y);
+            }
+            void cubicTo(double a, double b, double c, double d, double x,
+                         double y) override {
+                ++curves; track(a, b); track(c, d); track(x, y);
+            }
+            void closePath() override {}
+        };
+        CountSink sink;
+        uint32_t gidA = font->glyphId('A');
+        bool outlineOk = gidA != 0 && font->outline(gidA, sink);
+        ctx.check(outlineOk && sink.moves >= 1 &&
+                      sink.lines + sink.curves >= 3 && sink.maxX > sink.minX,
+                  "font glyph outline",
+                  "gidA=" + std::to_string(gidA) +
+                      " moves=" + std::to_string(sink.moves) +
+                      " lines=" + std::to_string(sink.lines) +
+                      " curves=" + std::to_string(sink.curves));
+        // @font-face with the system font file as a data URI (read at test
+        // time; nothing is embedded in the binary).
+        {
+            std::vector<uint8_t> fontBytes;
+            if (std::FILE* f = std::fopen(font->sourcePath().c_str(), "rb")) {
+                uint8_t buf[65536];
+                size_t got;
+                while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0 &&
+                       fontBytes.size() < (4u << 20))
+                    fontBytes.insert(fontBytes.end(), buf, buf + got);
+                std::fclose(f);
+            }
+            if (fontBytes.empty() || fontBytes.size() >= (4u << 20)) {
+                ctx.skip("svg @font-face data-uri",
+                         "system font file not readable or too large");
+            } else {
+                std::string uri = "data:font/ttf;base64," +
+                                  base64Encode(fontBytes.data(),
+                                               fontBytes.size());
+                StarRasterImage faceImg;
+                bool faceOk = testRenderSvg(
+                    testSvgWrap(
+                        "<style>@font-face { font-family: 'StarTestFace'; "
+                        "src: url(" + uri + "); }</style>"
+                        "<text x='5' y='65' font-family='StarTestFace' "
+                        "font-size='48' fill='#000000'>Ag</text>"),
+                    faceImg);
+                ctx.check(faceOk && testInkCount(faceImg) > 100,
+                          "svg @font-face data-uri",
+                          "ink=" + std::to_string(testInkCount(faceImg)) +
+                              " " + faceImg.error);
+            }
+        }
+        // Hebrew RTL visual ordering (logical alef-bet-gimel displays
+        // gimel-bet-alef left to right).
+        std::vector<uint32_t> hebrew = {0x05D0, 0x05D1, 0x05D2};
+        std::vector<uint32_t> visual = starfont::bidiVisualOrder(hebrew);
+        auto shaped = starfont::shape(*font, hebrew);
+        bool shapedOrder = shaped.size() == 3 &&
+                           shaped[0].codepoint == 0x05D2 &&
+                           shaped[1].codepoint == 0x05D1 &&
+                           shaped[2].codepoint == 0x05D0;
+        ctx.check(visual == std::vector<uint32_t>({0x05D2, 0x05D1, 0x05D0}) &&
+                      shapedOrder,
+                  "font shaping hebrew rtl",
+                  "visualSize=" + std::to_string(visual.size()) +
+                      " shaped=" + std::to_string(shaped.size()));
+        // Arabic joining: three beh in logical order display final,
+        // medial, initial left to right.
+        auto arabic = starfont::shape(
+            *font, std::vector<uint32_t>({0x0628, 0x0628, 0x0628}));
+        ctx.check(arabic.size() == 3 && arabic[0].joinForm == 3 &&
+                      arabic[1].joinForm == 2 && arabic[2].joinForm == 1,
+                  "font shaping arabic joining forms",
+                  arabic.size() == 3
+                      ? "forms=" + std::to_string(arabic[0].joinForm) + "," +
+                            std::to_string(arabic[1].joinForm) + "," +
+                            std::to_string(arabic[2].joinForm)
+                      : "glyphs=" + std::to_string(arabic.size()));
+        // Combining mark: zero advance.
+        auto combining = starfont::shape(
+            *font, std::vector<uint32_t>({'e', 0x0301}));
+        ctx.check(combining.size() == 2 && combining[0].xAdvance > 0 &&
+                      combining[1].xAdvance == 0,
+                  "font shaping combining mark",
+                  "glyphs=" + std::to_string(combining.size()));
+        // Kerning / ligature when the system font provides them.
+        double kern = font->kern(font->glyphId('A'), font->glyphId('V'));
+        if (kern != 0)
+            ctx.check(kern < 0, "font kern AV",
+                      "kern=" + std::to_string((int)kern));
+        else
+            ctx.skip("font kern AV", "system font has no AV kern pair");
+        auto ligature = starfont::shapeUtf8(*font, "fi");
+        if (ligature.size() == 1)
+            ctx.check(true, "font GSUB liga fi",
+                      "gid=" + std::to_string(ligature[0].gid));
+        else
+            ctx.skip("font GSUB liga fi",
+                     "system font has no fi ligature");
+    }
+    // --- bare CFF (Type1C) generated in-test ---
+    {
+        // Minimal CFF: .notdef + 'A' triangle, charset SID 34 = "A".
+        std::vector<uint8_t> cff = {1, 0, 4, 1};  // header
+        // Name INDEX "Test"
+        cff.insert(cff.end(), {0, 1, 1, 1, 5, 'T', 'e', 's', 't'});
+        // TopDict INDEX: charset @37, CharStrings @40, CharstringType 2.
+        auto int32Operand = [&](std::vector<uint8_t>& out, int32_t v) {
+            out.push_back(29);
+            for (int i = 3; i >= 0; --i) out.push_back((uint8_t)(v >> (8 * i)));
+        };
+        std::vector<uint8_t> topDict;
+        int32Operand(topDict, 37);
+        topDict.push_back(15);  // charset
+        int32Operand(topDict, 40);
+        topDict.push_back(17);  // CharStrings
+        topDict.push_back(141); // integer 2
+        topDict.push_back(12);
+        topDict.push_back(6);   // CharstringType
+        cff.insert(cff.end(), {0, 1, 1, 1,
+                               (uint8_t)(1 + topDict.size())});
+        cff.insert(cff.end(), topDict.begin(), topDict.end());
+        cff.insert(cff.end(), {0, 0});  // String INDEX (empty)
+        cff.insert(cff.end(), {0, 0});  // GlobalSubr INDEX (empty)
+        // Charset format 0 at offset 37: one SID (34 = "A").
+        cff.insert(cff.end(), {0, 0, 34});
+        // CharStrings INDEX at offset 40: .notdef = endchar; A = triangle.
+        std::vector<uint8_t> glyphA = {189, 139, 21,        // 50 0 rmoveto
+                                       248, 136, 139, 5,    // 500 0 rlineto
+                                       251, 142, 249, 80, 5,// -250 700 rlineto
+                                       14};                 // endchar
+        cff.insert(cff.end(), {0, 2, 1, 1, 2,
+                               (uint8_t)(2 + glyphA.size()), 14});
+        cff.insert(cff.end(), glyphA.begin(), glyphA.end());
+        starfont::Font cffFont;
+        bool loaded = cffFont.loadFromMemory(cff.data(), cff.size());
+        struct CountSink : starfont::OutlineSink {
+            int moves = 0, lines = 0;
+            void moveTo(double, double) override { ++moves; }
+            void lineTo(double, double) override { ++lines; }
+            void quadTo(double, double, double, double) override {}
+            void cubicTo(double, double, double, double, double,
+                         double) override {}
+            void closePath() override {}
+        };
+        CountSink sink;
+        uint32_t gid = loaded ? cffFont.glyphIdByName("A") : 0;
+        bool outlineOk = gid != 0 && cffFont.outline(gid, sink);
+        ctx.check(loaded && cffFont.isCff() && cffFont.numGlyphs() == 2 &&
+                      gid == 1 && outlineOk && sink.moves >= 1 &&
+                      sink.lines >= 2,
+                  "font bare CFF Type2 charstring",
+                  "loaded=" + std::to_string(loaded) +
+                      " glyphs=" + std::to_string(cffFont.numGlyphs()) +
+                      " gidA=" + std::to_string(gid) +
+                      " moves=" + std::to_string(sink.moves) +
+                      " lines=" + std::to_string(sink.lines));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pdfPasswordMutex);
+        g_pdfPassword = savedPassword;
+        g_pdfPasswordSet = savedPasswordSet;
+    }
+    ctx.line("SUMMARY", "starplayer 2.9.0 self-test",
+             "pass=" + std::to_string(ctx.passed) +
+                 " fail=" + std::to_string(ctx.failed) +
+                 " skip=" + std::to_string(ctx.skipped));
+    return ctx.failed == 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- public API
@@ -4654,4 +10260,54 @@ bool StarRenderEps(const uint8_t* d, size_t n, int reqW, int reqH, StarRasterIma
     out = StarRasterImage();
     if (!d || n == 0) { out.error = "EPS: empty input"; return false; }
     return renderEpsBytes(d, n, reqW, reqH, out);
+}
+
+void StarSvgPdfSetPassword(const wchar_t* password) {
+    std::lock_guard<std::mutex> lock(g_pdfPasswordMutex);
+    if (!password || !*password) {
+        g_pdfPassword.clear();
+        g_pdfPasswordSet = false;
+        return;
+    }
+    // Decode to codepoints (UTF-16 surrogate pairs on Windows, UTF-32
+    // wchar_t elsewhere).
+    std::vector<uint32_t> cps;
+    for (const wchar_t* p = password; *p; ++p) {
+        uint32_t cp = (uint32_t)*p;
+        if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + ((uint32_t)p[1] - 0xDC00);
+            ++p;
+        }
+        cps.push_back(cp);
+    }
+    bool latin1 = true;
+    for (uint32_t cp : cps)
+        if (cp >= 256) latin1 = false;
+    g_pdfPassword.clear();
+    if (latin1) {
+        // R<=4 passwords are byte strings; Latin-1 preserves them exactly.
+        for (uint32_t cp : cps) g_pdfPassword += (char)cp;
+    } else {
+        for (uint32_t cp : cps) {
+            if (cp < 0x80) {
+                g_pdfPassword += (char)cp;
+            } else if (cp < 0x800) {
+                g_pdfPassword += (char)(0xC0 | (cp >> 6));
+                g_pdfPassword += (char)(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+                g_pdfPassword += (char)(0xE0 | (cp >> 12));
+                g_pdfPassword += (char)(0x80 | ((cp >> 6) & 0x3F));
+                g_pdfPassword += (char)(0x80 | (cp & 0x3F));
+            } else {
+                g_pdfPassword += (char)(0xF0 | (cp >> 18));
+                g_pdfPassword += (char)(0x80 | ((cp >> 12) & 0x3F));
+                g_pdfPassword += (char)(0x80 | ((cp >> 6) & 0x3F));
+                g_pdfPassword += (char)(0x80 | (cp & 0x3F));
+            }
+        }
+    }
+    g_pdfPasswordSet = true;
+}
+bool StarSvgPdf29SelfTest(std::wstring& report) {
+    return starSvgPdf29SelfTestInternal(report);
 }

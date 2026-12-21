@@ -3230,6 +3230,102 @@ int AvioWrite(void* opaque, const uint8_t* buf, int bufSize) {
     if (FAILED(hr) || written == 0) return AVERROR(EIO);
     return (int)written;
 }
+// Explicit URL-extension -> muxer mapping for the containers the Star
+// media sinks support (src/MfSink.cpp). MfSink.cpp itself cannot be linked
+// into the shim -- it calls real mfplat APIs (MFCreateAttributes,
+// MFCreateDXGISurfaceBuffer, ...) that the shim replaces -- so the shim
+// mirrors its container/codec choices here instead. Returns nullptr for
+// other extensions (caller falls back to av_guess_format).
+const char* MuxerNameForUrl(const std::string& path) {
+    size_t dot = path.find_last_of('.');
+    size_t slash = path.find_last_of("\\/");
+    if (dot == std::string::npos ||
+        (slash != std::string::npos && dot < slash))
+        return nullptr;
+    std::string ext = path.substr(dot + 1);
+    for (auto& c : ext) c = (char)tolower((unsigned char)c);
+    if (ext == "mkv" || ext == "mka" || ext == "mks") return "matroska";
+    if (ext == "webm") return "webm";
+    if (ext == "mp4" || ext == "m4v" || ext == "m4a") return "mp4";
+    if (ext == "mov") return "mov";
+    if (ext == "avi") return "avi";
+    if (ext == "ogg" || ext == "oga" || ext == "ogv" || ext == "opus") return "ogg";
+    if (ext == "asf" || ext == "wmv" || ext == "wma") return "asf";
+    return nullptr;
+}
+
+// Raw target type (NV12/RGB32/PCM/Float) into a Star-sink container: pick
+// the same encode codec MfSink.cpp picks instead of muxing raw frames
+// (which WebM/MP4/... reject). Returns false for other containers, where
+// the caller keeps the raw codec (e.g. PCM into WAV).
+bool PickRawEncodeCodec(const char* muxerName, bool video,
+                        AVCodecID& codecId, const AVCodec*& encoder) {
+    struct Candidate { AVCodecID codec; const char* names[3]; };
+    static const Candidate kWebmVideo[] = {
+        { AV_CODEC_ID_VP9, { "libvpx-vp9", nullptr, nullptr } },
+        { AV_CODEC_ID_VP8, { "libvpx", nullptr, nullptr } },
+    };
+    static const Candidate kOggVideo[] = {
+        { AV_CODEC_ID_THEORA, { "libtheora", "theora", nullptr } },
+    };
+    static const Candidate kAsfVideo[] = {
+        { AV_CODEC_ID_WMV3, { "wmv3", nullptr, nullptr } },
+        { AV_CODEC_ID_MPEG4, { "mpeg4", nullptr, nullptr } },
+    };
+    static const Candidate kDefaultVideo[] = {
+        { AV_CODEC_ID_H264, { "libx264", "libopenh264", nullptr } },
+        { AV_CODEC_ID_MPEG4, { "mpeg4", nullptr, nullptr } },
+    };
+    static const Candidate kWebmOggAudio[] = {
+        { AV_CODEC_ID_OPUS, { "libopus", "opus", nullptr } },
+        { AV_CODEC_ID_VORBIS, { "libvorbis", "vorbis", nullptr } },
+    };
+    static const Candidate kAsfAudio[] = {
+        { AV_CODEC_ID_WMAV2, { "wmav2", nullptr, nullptr } },
+        { AV_CODEC_ID_AAC, { "aac", nullptr, nullptr } },
+    };
+    static const Candidate kDefaultAudio[] = {
+        { AV_CODEC_ID_AAC, { "aac", nullptr, nullptr } },
+        { AV_CODEC_ID_MP3, { "libmp3lame", nullptr, nullptr } },
+        { AV_CODEC_ID_FLAC, { "flac", nullptr, nullptr } },
+    };
+    if (!muxerName) return false;
+    const Candidate* table = nullptr;
+    size_t count = 0;
+    if (video) {
+        if (!strcmp(muxerName, "webm")) { table = kWebmVideo; count = 2; }
+        else if (!strcmp(muxerName, "ogg")) { table = kOggVideo; count = 1; }
+        else if (!strcmp(muxerName, "asf")) { table = kAsfVideo; count = 2; }
+        else if (!strcmp(muxerName, "matroska") || !strcmp(muxerName, "mp4") ||
+                 !strcmp(muxerName, "mov") || !strcmp(muxerName, "avi")) {
+            table = kDefaultVideo; count = 2;
+        } else return false;
+    } else {
+        if (!strcmp(muxerName, "webm") || !strcmp(muxerName, "ogg")) {
+            table = kWebmOggAudio; count = 2;
+        } else if (!strcmp(muxerName, "asf")) { table = kAsfAudio; count = 2; }
+        else if (!strcmp(muxerName, "matroska") || !strcmp(muxerName, "mp4") ||
+                 !strcmp(muxerName, "mov") || !strcmp(muxerName, "avi")) {
+            table = kDefaultAudio; count = 3;
+        } else return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        for (const char* name : table[i].names) {
+            if (!name) continue;
+            // *_mf encoders wrap Media Foundation: never recurse into MF.
+            size_t len = strlen(name);
+            if (len > 3 && !strcmp(name + len - 3, "_mf")) continue;
+            const AVCodec* codec = avcodec_find_encoder_by_name(name);
+            if (codec) {
+                codecId = table[i].codec;
+                encoder = codec;
+                return true;
+            }
+        }
+    }
+    return false; // no encoder in this build: caller reports invalid type
+}
+
 const AVCodec* FindEncoderForSubtype(REFGUID subtype, AVCodecID codecId) {
     static const struct { const char* names; } kUnused[] = {};
     (void)kUnused;
@@ -3260,7 +3356,11 @@ HRESULT CSinkWriter::OpenOutputLocked() {
     if (path.rfind("file:///", 0) == 0) path = path.substr(8);
     else if (path.rfind("file://", 0) == 0) path = path.substr(7);
     const AVOutputFormat* format = nullptr;
-    if (!path.empty())
+    // Star-sink containers first (mkv/webm/mp4/mov/avi/ogg/asf by
+    // extension, mirroring MfSink.cpp), then FFmpeg's guess, then MP4.
+    if (const char* muxer = MuxerNameForUrl(path))
+        format = av_guess_format(muxer, nullptr, nullptr);
+    if (!format && !path.empty())
         format = av_guess_format(nullptr, path.c_str(), nullptr);
     if (!format) format = av_guess_format("mp4", nullptr, nullptr);
     if (!format) return MF_E_INVALIDMEDIATYPE;
@@ -3313,11 +3413,34 @@ HRESULT CSinkWriter::OpenOutputLocked() {
                                                     par->extradata, extraSize, &extraSize)))
                     par->extradata_size = (int)extraSize;
             }
+            // WebM only carries VP8/VP9/AV1 + Opus/Vorbis; fail cleanly
+            // here instead of at avformat_write_header.
+            if (!strcmp(m_fmt->oformat->name, "webm") &&
+                codecId != AV_CODEC_ID_VP8 && codecId != AV_CODEC_ID_VP9 &&
+                codecId != AV_CODEC_ID_AV1 && codecId != AV_CODEC_ID_OPUS &&
+                codecId != AV_CODEC_ID_VORBIS)
+                return MF_E_INVALIDMEDIATYPE;
             st.avStream->time_base = AVRational{1, 10000000};
             continue;
         }
 
-        const AVCodec* encoder = FindEncoderForSubtype(targetSubtype, codecId);
+        const AVCodec* encoder = nullptr;
+        if (IsRawSubtype(targetSubtype)) {
+            const char* muxer = m_fmt->oformat->name;
+            bool starContainer = !strcmp(muxer, "matroska") ||
+                                 !strcmp(muxer, "webm") || !strcmp(muxer, "mp4") ||
+                                 !strcmp(muxer, "mov") || !strcmp(muxer, "avi") ||
+                                 !strcmp(muxer, "ogg") || !strcmp(muxer, "asf");
+            if (PickRawEncodeCodec(muxer, st.video, codecId, encoder)) {
+                par->codec_id = codecId; // container codec, not rawvideo/PCM
+            } else if (starContainer) {
+                return MF_E_INVALIDMEDIATYPE; // no container encoder in build
+            } else {
+                encoder = FindEncoderForSubtype(targetSubtype, codecId);
+            }
+        } else {
+            encoder = FindEncoderForSubtype(targetSubtype, codecId);
+        }
         if (!encoder) return MF_E_INVALIDMEDIATYPE; // no encoder in this FFmpeg build
         st.enc = avcodec_alloc_context3(encoder);
         if (!st.enc) return E_OUTOFMEMORY;
@@ -3377,6 +3500,7 @@ HRESULT CSinkWriter::OpenOutputLocked() {
             if (m_fmt->oformat->flags & AVFMT_GLOBALHEADER)
                 st.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         }
+        st.enc->thread_count = 1; // deterministic; threaded x264 faults under Wine
         if (avcodec_open2(st.enc, encoder, nullptr) < 0)
             return MF_E_INVALIDMEDIATYPE;
         if (avcodec_parameters_from_context(par, st.enc) < 0)
@@ -3547,12 +3671,61 @@ HRESULT STDMETHODCALLTYPE CSinkWriter::WriteSample(DWORD index, IMFSample* sampl
         AVPixelFormat inFmt = rgb32 ? AV_PIX_FMT_BGRA : AV_PIX_FMT_NV12;
         const uint8_t* inPlanes[4] = { data, data + (size_t)inW * inH, nullptr, nullptr };
         int inStrides[4] = { rgb32 ? inW * 4 : inW, inW, 0, 0 };
-        st.sws = sws_getCachedContext(st.sws, inW, inH, inFmt,
-                                      st.enc->width, st.enc->height,
-                                      st.enc->pix_fmt, SWS_BILINEAR,
-                                      nullptr, nullptr, nullptr);
-        if (!st.sws) { av_frame_free(&frame); buffer->Unlock(); return E_OUTOFMEMORY; }
-        sws_scale(st.sws, inPlanes, inStrides, 0, inH, frame->data, frame->linesize);
+        // Equal-size NV12/RGB32 -> YUV420P/NV12 by hand: swscale's SIMD
+        // paths fault on this input under Wine (observed AVX-512 host).
+        bool manual = false;
+        if (inW == st.enc->width && inH == st.enc->height &&
+            (st.enc->pix_fmt == AV_PIX_FMT_YUV420P || st.enc->pix_fmt == AV_PIX_FMT_NV12)) {
+            manual = true;
+            // Copy out of the caller's buffer first (padded, own heap).
+            std::vector<uint8_t> owned(data, data + curLen);
+            const uint8_t* srcData = owned.data();
+            if (!rgb32) {
+                for (int y = 0; y < inH; y++)
+                    memcpy(frame->data[0] + (size_t)y * frame->linesize[0],
+                           srcData + (size_t)y * inW, inW);
+                const uint8_t* uv = srcData + (size_t)inW * inH;
+                if (st.enc->pix_fmt == AV_PIX_FMT_NV12) {
+                    for (int y = 0; y < inH / 2; y++)
+                        memcpy(frame->data[1] + (size_t)y * frame->linesize[1],
+                               uv + (size_t)y * inW, inW);
+                } else {
+                    for (int y = 0; y < inH / 2; y++)
+                        for (int x = 0; x < inW / 2; x++) {
+                            frame->data[1][(size_t)y * frame->linesize[1] + x] = uv[(size_t)y * inW + x * 2];
+                            frame->data[2][(size_t)y * frame->linesize[2] + x] = uv[(size_t)y * inW + x * 2 + 1];
+                        }
+                }
+            } else {
+                auto clip = [](int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); };
+                for (int y = 0; y < inH; y++)
+                    for (int x = 0; x < inW; x++) {
+                        const uint8_t* px = srcData + ((size_t)y * inW + x) * 4;
+                        int b = px[0], g = px[1], r = px[2];
+                        frame->data[0][(size_t)y * frame->linesize[0] + x] =
+                            clip(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                        if ((x & 1) == 0 && (y & 1) == 0) {
+                            int u = clip(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                            int v = clip(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                            if (st.enc->pix_fmt == AV_PIX_FMT_NV12) {
+                                frame->data[1][(size_t)(y / 2) * frame->linesize[1] + x] = (uint8_t)u;
+                                frame->data[1][(size_t)(y / 2) * frame->linesize[1] + x + 1] = (uint8_t)v;
+                            } else {
+                                frame->data[1][(size_t)(y / 2) * frame->linesize[1] + x / 2] = (uint8_t)u;
+                                frame->data[2][(size_t)(y / 2) * frame->linesize[2] + x / 2] = (uint8_t)v;
+                            }
+                        }
+                    }
+            }
+        }
+        if (!manual) {
+            st.sws = sws_getCachedContext(st.sws, inW, inH, inFmt,
+                                          st.enc->width, st.enc->height,
+                                          st.enc->pix_fmt, SWS_BILINEAR,
+                                          nullptr, nullptr, nullptr);
+            if (!st.sws) { av_frame_free(&frame); buffer->Unlock(); return E_OUTOFMEMORY; }
+            sws_scale(st.sws, inPlanes, inStrides, 0, inH, frame->data, frame->linesize);
+        }
         buffer->Unlock();
         frame->pts = RescaleFrom100ns(sampleTime, st.enc->time_base);
         hr = WriteEncodedFrameLocked(st, frame);

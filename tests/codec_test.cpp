@@ -1,4 +1,4 @@
-// StarPlayer v2.7.0 codec round-trip test (Wine / real Windows).
+// StarPlayer v2.9.0 codec round-trip test (Wine / real Windows).
 // Directly instantiates the COM classes (no registration needed) and checks:
 //  WIC encode -> WIC decode for png/jpeg/bmp/gif/tiff/webp/qoi/tga (+avif/jxl/exr/dpx if encoder exists)
 //  WIC decode of stock PNG/JPEG/BMP/GIF/TIFF/ICO generated samples
@@ -14,6 +14,8 @@
 #include "../src/WicMetadataEmbed.h"
 #include "../src/MftPerCodec.h"
 #include "../src/MftDecoder.h"
+#include "../src/MftHardware.h"
+#include "../src/MfSink.h"
 #include <mfapi.h>
 #include <cstdio>
 
@@ -404,6 +406,8 @@ int main() {
     MetadataRoundTripTest();
     TiffMultipageTest();
     PerCodecMftTest();
+    { std::wstring r; bool ok = StarHardwareSelfTest(r); printf("%ls\n", r.c_str()); Report("hw-mft-async-sinks", ok); }
+    { std::wstring r; bool ok = StarSvgPdf29SelfTest(r); printf("%ls\n", r.c_str()); Report("svg-pdf-font-filters", ok); }
     printf("RESULT pass=%d fail=%d skip=%d\n", g_pass, g_fail, g_skip);
     MFShutdown();
     CoUninitialize();

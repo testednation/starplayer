@@ -1,10 +1,18 @@
 #pragma once
-// WicSvgPdf.h - dependency-free SVG / SVGZ / PDF / EPS rasterizer for StarPlayer.
+// WicSvgPdf.h - SVG / SVGZ / PDF / EPS rasterizer for StarPlayer.
 //
-// Pure C++17. No COM, no FFmpeg, no windows.h, no zlib: DEFLATE/gzip
-// decompression, CRC32 and Adler32 are implemented in WicSvgPdf.cpp, so this
-// translation unit links standalone on every toolchain (incl. mingw without
-// a libz import library).
+// Pure C++17, no COM, no windows.h, no zlib: DEFLATE/gzip decompression,
+// CRC32/Adler32, MD5/SHA-2/RC4/AES (PDF Standard security handler R2-R6),
+// PNG/GIF/BMP decoding and the TTF/OTF font engine (WicFont) are implemented
+// in-tree. FFmpeg libavcodec/libswscale are used when their headers are on
+// the include path (DCTDecode/JPXDecode/CCITTFaxDecode PDF images and JPEG
+// SVG <image>); without them those images are skipped with a warning and
+// everything else still links standalone.
+//
+// v2.9.0: real font rendering (system + embedded + @font-face, shaping with
+// bidi/Arabic joining), PDF xref streams + object streams, encrypted PDFs
+// (RC4/AES-128/AES-256), DCT/JPX/CCITT images, Type3 fonts, tiling +
+// shading patterns, SVG filters/markers/patterns/<image>/mask.
 //
 // Output is always top-down BGRA (blue, green, red, alpha byte order) with
 // straight (non-premultiplied) alpha. SVG/EPS render on a transparent
@@ -32,8 +40,8 @@ bool StarIsSvg(const uint8_t* d, size_t n);
 bool StarIsSvgz(const uint8_t* d, size_t n);
 bool StarIsPdf(const uint8_t* d, size_t n);
 
-// Number of pages, or -1 when the document is unsupported (encrypted,
-// object streams required, no page tree) with `err` explaining why.
+// Number of pages, or -1 when the document is unsupported (encrypted with
+// an unknown password, no page tree) with `err` explaining why.
 int StarPdfPageCount(const uint8_t* d, size_t n, std::string& err);
 
 // reqW/reqH: requested output size in pixels. 0 means "intrinsic" (SVG
@@ -43,3 +51,17 @@ int StarPdfPageCount(const uint8_t* d, size_t n, std::string& err);
 bool StarRenderSvg(const uint8_t* d, size_t n, int reqW, int reqH, StarRasterImage& out);
 bool StarRenderPdfPage(const uint8_t* d, size_t n, int page, int reqW, int reqH, StarRasterImage& out);
 bool StarRenderEps(const uint8_t* d, size_t n, int reqW, int reqH, StarRasterImage& out);
+
+// Process-wide default password for encrypted PDFs (Standard security
+// handler R2-R6). Empty/null clears it. When no password is set here, the
+// STARPLAYER_PDF_PASSWORD environment variable is consulted. The empty
+// password is always tried first (owner-locked files open without one).
+void StarSvgPdfSetPassword(const wchar_t* password);
+
+// In-memory self-test for the v2.9.0 feature set: SVG filter primitives,
+// <image>/<marker>/<pattern>, PDF object+xref streams, encrypted PDFs
+// (R3/R4/R5/R6 generated in-test; correct password renders, wrong fails),
+// DCTDecode/JPXDecode/CCITTFaxDecode images, Type3 + tiling/shading
+// patterns, real-font rendering vs the stroke font, Hebrew RTL ordering.
+// Appends PASS/FAIL/SKIP lines to `report`; returns true when nothing FAILs.
+bool StarSvgPdf29SelfTest(std::wstring& report);

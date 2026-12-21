@@ -24,7 +24,8 @@ enum SystemCodecFlags : DWORD {
     CODEC_MF_HANDLERS     = 0x200,// v2.7.0 MF byte-stream + scheme handlers (MKV/WebM/AVI/... containers, HLS/DASH/RTSP)
     CODEC_MFT_ENCODERS    = 0x400,// v2.7.0 MF encoder + video-processor MFTs
     CODEC_WIC_ENCODER     = 0x800,// v2.7.0 WIC bitmap encoder (PNG/JPEG/WebP/AVIF/JXL/...)
-    CODEC_ALL_NATIVE      = CODEC_WIC | CODEC_MFT | CODEC_SHELL_THUMBS | CODEC_SYSTEM_PATH | CODEC_SHELL_NAMESPACE | CODEC_CLI_ALIAS | CODEC_OPEN_WITH_MEDIA | CODEC_MF_HANDLERS | CODEC_MFT_ENCODERS | CODEC_WIC_ENCODER
+    CODEC_HW_MFT_SINKS    = 0x1000,// v2.9.0 async hardware MFTs + media sinks/muxers
+    CODEC_ALL_NATIVE      = CODEC_WIC | CODEC_MFT | CODEC_SHELL_THUMBS | CODEC_SYSTEM_PATH | CODEC_SHELL_NAMESPACE | CODEC_CLI_ALIAS | CODEC_OPEN_WITH_MEDIA | CODEC_MF_HANDLERS | CODEC_MFT_ENCODERS | CODEC_WIC_ENCODER | CODEC_HW_MFT_SINKS
 };
 
 struct SystemCodecStatus {
@@ -106,4 +107,7 @@ namespace SystemCodecs {
     bool RestoreStockCodecs(std::wstring& summaryOut);
     std::wstring StockBackupPath();
     bool TestMfLive(std::wstring& reportOut);
+    // v2.9.0 async hardware MFTs + media sinks
+    bool RegisterHardwareAndSinks(const std::wstring& dllPath, std::wstring& errOut);
+    bool UnregisterHardwareAndSinks();
 }

@@ -126,11 +126,27 @@ supported. `BeginWriting`/`WriteSample`/`Finalize`/`Flush` (flush ends
 encoder input — call before `Finalize`)/`GetStatistics` work;
 `SendStreamTick`/`PlaceMarker`/`NotifyEndOfSegment` are accepted no-ops;
 `GetServiceForStream` → `E_NOTIMPL`. Output to an `IMFByteStream` is
-supported (custom AVIO); container is guessed from the URL extension,
-defaulting to MP4.
+supported (custom AVIO).
 
-Honest stub: `MFCreateSinkWriterFromMediaSink` → `E_NOTIMPL` (no media
-sinks).
+Container choice mirrors the Star media sinks (`src/MfSink.cpp`, v2.9.0):
+`.mkv`→Matroska, `.webm`→WebM, `.mp4`/`.m4v`/`.m4a`→MP4, `.mov`→MOV,
+`.avi`→AVI, `.ogg`/`.oga`/`.ogv`/`.opus`→Ogg, `.asf`/`.wmv`/`.wma`→ASF
+(explicit extension table first, then FFmpeg's guess, defaulting to MP4).
+`MfSink.cpp` itself is **not** linked into the shim — it calls real mfplat
+APIs (`MFCreateAttributes`, `MFCreateDXGISurfaceBuffer`, …) that the shim
+replaces — so `mfshim_common.cpp` mirrors its choices instead: a raw
+target type (NV12/RGB32/PCM/Float) into one of those containers is encoded
+with the container codec (WebM→VP9/VP8 + Opus/Vorbis, Ogg→Theora +
+Opus/Vorbis, ASF→WMV3/MPEG-4 + WMA/AAC, MKV/MP4/MOV/AVI→H.264/MPEG-4 +
+AAC/MP3/FLAC; `*_mf` encoders never used) rather than muxing raw frames,
+and WebM stream-copy of a non-WebM codec fails with
+`MF_E_INVALIDMEDIATYPE` at `BeginWriting`. `shim_test --sink-test`
+exercises MKV stream-copy + NV12 encode and WebM encode (explicit and
+raw target) and re-opens the results.
+
+Honest stub: `MFCreateSinkWriterFromMediaSink` → `E_NOTIMPL` (the shim
+has no `IMFMediaSink` implementation; the Star media sinks in
+`StarPlayerShellExt.dll` are for real-MF machines).
 
 ### Not exported (importing apps will fail to load — by design)
 

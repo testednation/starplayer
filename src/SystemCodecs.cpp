@@ -1,6 +1,8 @@
 #include "SystemCodecs.h"
 #include "MftDecoder.h"
 #include "MftPerCodec.h"
+#include "MftHardware.h"
+#include "MfSink.h"
 #include "Version.h"
 #include <wincodec.h>
 #include <mfapi.h>
@@ -69,10 +71,14 @@ bool IsProcessElevated() {
     // Wine / already-admin contexts report TokenIsElevated=0 but HKLM is
     // writable; probe the actual key we need instead of trusting the token.
     HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      L"SOFTWARE\\Microsoft\\Windows Media Foundation",
-                      0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+    DWORD disp = 0;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SOFTWARE\\Microsoft\\Windows Media Foundation\\StarPlayerProbe",
+                        0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
+                        nullptr, &hKey, &disp) == ERROR_SUCCESS) {
         RegCloseKey(hKey);
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows Media Foundation\\StarPlayerProbe");
         return true;
     }
     return false;
@@ -1122,6 +1128,21 @@ SystemCodecStatus QueryStatus() {
     return st;
 }
 
+bool RegisterHardwareAndSinks(const std::wstring& dllPath, std::wstring& errOut) {
+    std::wstring report;
+    HRESULT hr1 = StarRegisterHardwareMfts(dllPath.c_str(), StarLoadHardwareMftEnabled(), report);
+    HRESULT hr2 = StarRegisterMediaSinks(dllPath.c_str(), report);
+    LogDebug(L"Hardware MFT/sink registration hr=0x%08X/0x%08X\n%ls", (unsigned)hr1, (unsigned)hr2, report.c_str());
+    if (FAILED(hr1) || FAILED(hr2)) { errOut = report; return false; }
+    return true;
+}
+bool UnregisterHardwareAndSinks() {
+    std::wstring report;
+    StarUnregisterHardwareMfts(report);
+    StarUnregisterMediaSinks(report);
+    return true;
+}
+
 bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
     std::wstring dllPath = GetShellExtDllPath();
     std::wstring appDir = GetAppDirectory();
@@ -1148,10 +1169,14 @@ bool ApplySelection(DWORD desiredFlags, std::wstring& summaryOut) {
         err.clear();
         if (RegisterMftEncoders(dllPath, err)) ss << L"- Media Foundation Encoders + Video Processor (MFT): INSTALLED\r\n";
         else { ss << L"- MF encoders: FAILED (" << err << L")\r\n"; allOk = false; }
+        err.clear();
+        if (RegisterHardwareAndSinks(dllPath, err)) ss << L"- Async Hardware MFTs (DXVA/D3D11) + Media Sinks (MKV/WebM/MP4/MOV/AVI/OGG/ASF): INSTALLED\r\n";
+        else { ss << L"- Hardware MFTs/sinks: FAILED (" << err << L")\r\n"; allOk = false; }
     } else {
         UnregisterMftCodecs();
         UnregisterMfHandlers();
         UnregisterMftEncoders();
+        UnregisterHardwareAndSinks();
         ss << L"- Media Foundation Decoders (MFT): Unregistered\r\n";
     }
     if (desiredFlags & (CODEC_WIC | CODEC_WIC_ENCODER)) {
@@ -1234,6 +1259,7 @@ bool UninstallAll(std::wstring& summaryOut) {
     UnregisterMftCodecs();
     UnregisterMfHandlers();
     UnregisterMftEncoders();
+    UnregisterHardwareAndSinks();
     UnregisterShellExtensions(dllPath);
     UnregisterSystemFFmpegPath(appDir);
     UnregisterShellNamespace();
