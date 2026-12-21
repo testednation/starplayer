@@ -17,11 +17,18 @@ private:
     UINT m_height;
     std::vector<uint8_t> m_bgra; // top-down 32bpp BGRA (stride = m_width * 4)
     std::vector<std::pair<std::wstring,std::wstring>> m_metadata;
+    // Per-frame tags (animation FrameDelay/Delay ms, LoopCount); merged
+    // over m_metadata in GetMetadataQueryReader and preserved across
+    // SetMetadata calls.
+    std::vector<std::pair<std::wstring,std::wstring>> m_frameMetadata;
     std::vector<uint8_t> m_exif, m_xmp, m_icc;
     ComPtr<CStarWicFrameDecode> m_thumbnail;
 public:
     void SetMetadata(std::vector<std::pair<std::wstring,std::wstring>> md,
                      std::vector<uint8_t> exif, std::vector<uint8_t> xmp, std::vector<uint8_t> icc);
+    void SetFrameMetadata(std::vector<std::pair<std::wstring,std::wstring>> md) {
+        m_frameMetadata = std::move(md);
+    }
     void SetThumbnail(ComPtr<CStarWicFrameDecode> thumb);
 
 public:

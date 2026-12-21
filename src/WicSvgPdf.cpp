@@ -6,6 +6,7 @@
 // See WicSvgPdf.h for the contract.
 #include "WicSvgPdf.h"
 #include "WicFont.h"
+#include "Jbig2Decode.h"
 
 #include <algorithm>
 #include <array>
@@ -6925,12 +6926,7 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
         bool isJpx = hasFilter("JPXDecode");
         bool isCcitt = hasFilter("CCITTFaxDecode") || hasFilter("CCF");
         bool isJbig2 = hasFilter("JBIG2Decode");
-        if (isJbig2) {
-            warn("PDF JBIG2 image skipped (no JBIG2 decoder available)");
-            return;
-        }
-        if (isDct || isJpx || isCcitt) {
-#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+        if (isDct || isJpx || isCcitt || isJbig2) {
             // Strip any preceding ASCII filters (rare) by decoding them.
             std::vector<uint8_t> coded = rawStream;
             if (filters.size() > 1) {
@@ -6941,7 +6937,7 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
                 for (const std::string& name : filters) {
                     if (name == "DCTDecode" || name == "DCT" ||
                         name == "JPXDecode" || name == "CCITTFaxDecode" ||
-                        name == "CCF")
+                        name == "CCF" || name == "JBIG2Decode")
                         break;
                     PdfValue fv;
                     fv.type = PdfValue::Name;
@@ -6959,7 +6955,55 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
             DecodedImage img;
             std::string derr;
             bool ok = false;
-            if (isCcitt) {
+            if (isJbig2) {
+                // Native decoder (bundled FFmpeg has no JBIG2 decoder).
+                // JBIG2Globals lives in the DecodeParms for this filter.
+                std::vector<uint8_t> globals;
+                const PdfValue* dp = doc.resolve(dict.get("DecodeParms"));
+                if (!dp) dp = doc.resolve(dict.get("DP"));
+                const PdfValue* parms = dp;
+                if (dp && dp->type == PdfValue::Array) {
+                    size_t idx = 0;
+                    for (size_t i = 0; i < filters.size(); ++i)
+                        if (filters[i] == "JBIG2Decode") idx = i;
+                    parms = idx < dp->arr.size() ? doc.resolve(&dp->arr[idx])
+                                                 : nullptr;
+                }
+                if (parms) {
+                    if (const PdfObject* g =
+                            doc.resolveObj(parms->get("JBIG2Globals"))) {
+                        globals = g->stream;
+                        if (g->value.get("Filter")) {
+                            std::vector<uint8_t> decoded;
+                            std::string gerr;
+                            if (decodePdfStream(doc, g->value, globals,
+                                                decoded, gerr))
+                                globals = decoded;
+                        }
+                    }
+                }
+                StarJbig2Image jb;
+                ok = StarDecodeJbig2(
+                    coded.data(), coded.size(),
+                    globals.empty() ? nullptr : globals.data(),
+                    globals.size(), iw, ih, jb);
+                if (ok) {
+                    img.w = jb.width;
+                    img.h = jb.height;
+                    img.rgba.resize((size_t)img.w * img.h * 4);
+                    for (size_t i = 0; i < jb.bits.size(); ++i) {
+                        uint8_t gray = jb.bits[i] ? 0 : 255; // 1 = black
+                        img.rgba[i * 4] = gray;
+                        img.rgba[i * 4 + 1] = gray;
+                        img.rgba[i * 4 + 2] = gray;
+                        img.rgba[i * 4 + 3] = 255;
+                    }
+                } else {
+                    derr = jb.error;
+                }
+            }
+#ifdef STAR_SVG_PDF_HAVE_FFMPEG
+            else if (isCcitt) {
                 const PdfValue* parms = doc.resolve(dict.get("DecodeParms"));
                 if (!parms) parms = doc.resolve(dict.get("DP"));
                 if (parms && parms->type == PdfValue::Array &&
@@ -6987,11 +7031,21 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
                     isDct ? AV_CODEC_ID_MJPEG : AV_CODEC_ID_JPEG2000, img,
                     derr);
             }
-            if (!ok) {
+#else
+            else {
                 warn(std::string("PDF ") +
                      (isDct ? "JPEG (DCTDecode)"
-                            : isJpx ? "JPEG2000 (JPXDecode)"
-                                    : "CCITTFaxDecode") +
+                            : isJpx ? "JPEG2000 (JPXDecode)" : "CCITTFaxDecode") +
+                     " image skipped (built without FFmpeg)");
+                return;
+            }
+#endif
+            if (!ok) {
+                warn(std::string("PDF ") +
+                     (isJbig2 ? "JBIG2Decode"
+                              : isDct ? "JPEG (DCTDecode)"
+                                      : isJpx ? "JPEG2000 (JPXDecode)"
+                                              : "CCITTFaxDecode") +
                      " image decode failed: " + derr);
                 return;
             }
@@ -7046,13 +7100,6 @@ void PdfRenderer::drawImageXObject(const PdfValue& dict,
             Mat mat = matMul(gs.ctm, flip);
             cv.drawImage(img.rgba.data(), img.w, img.h, mat, gs.fillAlpha);
             return;
-#else
-            warn(std::string("PDF ") +
-                 (isDct ? "JPEG (DCTDecode)"
-                        : isJpx ? "JPEG2000 (JPXDecode)" : "CCITTFaxDecode") +
-                 " image skipped (built without FFmpeg)");
-            return;
-#endif
         }
     }
     std::vector<uint8_t> data;
@@ -9822,8 +9869,81 @@ bool starSvgPdf29SelfTestInternal(std::wstring& report) {
     ctx.skip("pdf JPXDecode image", "built without FFmpeg headers");
     ctx.skip("pdf CCITTFaxDecode image", "built without FFmpeg headers");
 #endif
-    ctx.skip("pdf JBIG2Decode image",
-             "no JBIG2 decoder in FFmpeg avcodec; images skipped with warning");
+    {
+        // JBIG2 fixtures hand-generated during development (MQ arithmetic
+        // coding, validated pixel-exact against Poppler); embedded hex.
+        // Generic region: 64x32, black rectangle x=16..47 y=8..23.
+        std::vector<uint8_t> jbGeneric = testBytesFromHex(
+            "00000001301f010000001300000040000000200000004800000048000000"
+            "00000002271f010000002500000040000000200000000000000000000803"
+            "fffdff02fefefea6f467d469110ea07fffac");
+        std::string bytes = imagePdf(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 32 "
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 "
+            "/Filter /JBIG2Decode",
+            jbGeneric, "q 64 0 0 32 18 34 cm /Im1 Do Q");
+        StarRasterImage img;
+        bool ok = testRenderPdf(bytes, img);
+        TestPixel center = testPixelAt(img, 50, 50);
+        TestPixel corner = testPixelAt(img, 20, 36);
+        ctx.check(ok && center.r < 60 && corner.r > 200,
+                  "pdf JBIG2Decode generic region",
+                  "center=" + testPixelStr(center) +
+                      " corner=" + testPixelStr(corner) + " " + img.error);
+        // Symbol dictionary in JBIG2Globals + text region: hollow box at
+        // (10,10), X at (20,10), box at (14,22) in a 48x36 image.
+        std::vector<uint8_t> jbGlobals = testBytesFromHex(
+            "00000001001f0000000026000003fffdff02fefefe0000000200000002"
+            "4a7a1b503f5f78639950514ab7bf0b0fb3ffffac");
+        std::vector<uint8_t> jbText = testBytesFromHex(
+            "00000002301f010000001300000030000000240000004800000048000000"
+            "00000003073f01010000001f000000300000002400000000000000000000"
+            "1000000003a0261ac3205fffac");
+        bytes = testPagePdf(
+            "q 48 0 0 36 26 32 cm /Im1 Do Q",
+            "<< /XObject << /Im1 5 0 R >> >>",
+            {TestPdf::streamObj(
+                 "/Type /XObject /Subtype /Image /Width 48 /Height 36 "
+                 "/ColorSpace /DeviceGray /BitsPerComponent 1 "
+                 "/Filter /JBIG2Decode "
+                 "/DecodeParms << /JBIG2Globals 6 0 R >>",
+                 jbText),
+             TestPdf::streamObj("", jbGlobals)});
+        ok = testRenderPdf(bytes, img);
+        TestPixel boxTop = testPixelAt(img, 39, 42);
+        TestPixel boxHole = testPixelAt(img, 39, 45);
+        TestPixel xCenter = testPixelAt(img, 49, 45);
+        ctx.check(ok && boxTop.r < 60 && boxHole.r > 200 && xCenter.r < 60,
+                  "pdf JBIG2Decode symbol/text region",
+                  "boxTop=" + testPixelStr(boxTop) +
+                      " boxHole=" + testPixelStr(boxHole) +
+                      " xCenter=" + testPixelStr(xCenter) + " " + img.error);
+        // Pattern dictionary + halftone region: 8x2 grid of 4x4 patterns
+        // (empty, sparse, checker, full) in a 32x8 image.
+        std::vector<uint8_t> jbHalf = testBytesFromHex(
+            "00000001301f010000001300000020000000080000004800000048000000"
+            "00000002101f00000000110004040000000357404492b82e0d3fffac"
+            "00000003173f02010000002d000000200000000800000000000000000000"
+            "000000080000000200000000000000000400000035174bee5fffac");
+        bytes = imagePdf(
+            "/Type /XObject /Subtype /Image /Width 32 /Height 8 "
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 "
+            "/Filter /JBIG2Decode",
+            jbHalf, "q 64 0 0 16 18 42 cm /Im1 Do Q");
+        ok = testRenderPdf(bytes, img);
+        TestPixel full = testPixelAt(img, 45, 45);
+        TestPixel empty = testPixelAt(img, 20, 45);
+        TestPixel sparseOn = testPixelAt(img, 27, 43);
+        TestPixel sparseOff = testPixelAt(img, 29, 43);
+        ctx.check(ok && full.r < 60 && empty.r > 200 && sparseOn.r < 60 &&
+                      sparseOff.r > 200,
+                  "pdf JBIG2Decode halftone region",
+                  "full=" + testPixelStr(full) +
+                      " empty=" + testPixelStr(empty) +
+                      " sparseOn=" + testPixelStr(sparseOn) +
+                      " sparseOff=" + testPixelStr(sparseOff) + " " +
+                      img.error);
+    }
     // --- PDF Type3 font ---
     {
         std::string charProc = TestPdf::streamObj(
@@ -10181,7 +10301,7 @@ bool starSvgPdf29SelfTestInternal(std::wstring& report) {
         g_pdfPassword = savedPassword;
         g_pdfPasswordSet = savedPasswordSet;
     }
-    ctx.line("SUMMARY", "starplayer 3.0.0 self-test",
+    ctx.line("SUMMARY", "starplayer 3.1.0 self-test",
              "pass=" + std::to_string(ctx.passed) +
                  " fail=" + std::to_string(ctx.failed) +
                  " skip=" + std::to_string(ctx.skipped));

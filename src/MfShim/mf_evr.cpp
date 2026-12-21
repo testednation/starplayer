@@ -296,7 +296,7 @@ class CEvrSink : public IMFMediaSink,
                  public IMFVideoDisplayControl,
                  public IMFGetService,
                  public IMFClockStateSink,
-                 public IStarShimRendererStats,
+                 public IStarShimRendererStats2,
                  public RefCounted {
     friend class CEvrStreamSink;
     HWND m_hwnd = nullptr;
@@ -748,6 +748,10 @@ public:
     BOOL STDMETHODCALLTYPE IsNullRenderer() override {
         return m_headless ? TRUE : FALSE;
     }
+    LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() override {
+        std::lock_guard<std::mutex> lock_(m_lock);
+        return m_lastTime;
+    }
     // IMFMediaSink
     HRESULT STDMETHODCALLTYPE GetCharacteristics(DWORD* characteristics) override {
         if (!characteristics) return E_POINTER;
@@ -1023,6 +1027,9 @@ HRESULT STDMETHODCALLTYPE CEvrSink::QueryInterface(REFIID riid, void** ppv) {
     if (IsEqualGUID(riid, IID_IStarShimRendererStats)) {
         *ppv = static_cast<IStarShimRendererStats*>(this); AddRef(); return S_OK;
     }
+    if (IsEqualGUID(riid, IID_IStarShimRendererStats2)) {
+        *ppv = static_cast<IStarShimRendererStats2*>(this); AddRef(); return S_OK;
+    }
     return E_NOINTERFACE;
 }
 ULONG STDMETHODCALLTYPE CEvrSink::AddRef() { return RefCounted::AddRef(); }
@@ -1138,7 +1145,7 @@ class CSarSink : public IMFMediaSink,
                  public IMFAudioStreamVolume,
                  public IMFGetService,
                  public IMFClockStateSink,
-                 public IStarShimRendererStats,
+                 public IStarShimRendererStats2,
                  public RefCounted {
     friend class CSarStreamSink;
     ComPtr<CSarStreamSink> m_streamSink;
@@ -1148,6 +1155,7 @@ class CSarSink : public IMFMediaSink,
     std::atomic<bool> m_threadStop{false};
     std::atomic<bool> m_shutdown{false};
     std::atomic<UINT64> m_rendered{0};
+    std::atomic<LONGLONG> m_lastTime{0};
     std::mutex m_lock;
     float m_masterVolume = 1.0f;
     bool m_muted = false;
@@ -1341,6 +1349,7 @@ class CSarSink : public IMFMediaSink,
                 ApplyVolume(m_pendingPcm.data(), m_pendingPcm.size());
                 m_pendingPcm.clear();
             }
+            m_lastTime = item.time;
             m_rendered++;
             m_streamSink->QueueSinkEvent(MEStreamSinkRequestSample);
         }
@@ -1358,6 +1367,9 @@ public:
     UINT64 STDMETHODCALLTYPE GetDroppedCount() override { return 0; }
     BOOL STDMETHODCALLTYPE IsNullRenderer() override {
         return (m_nullDevice || !m_wasapiTried) ? TRUE : FALSE;
+    }
+    LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() override {
+        return m_lastTime;
     }
     HRESULT STDMETHODCALLTYPE GetCharacteristics(DWORD* characteristics) override {
         if (!characteristics) return E_POINTER;
@@ -1531,6 +1543,9 @@ HRESULT STDMETHODCALLTYPE CSarSink::QueryInterface(REFIID riid, void** ppv) {
     }
     if (IsEqualGUID(riid, IID_IStarShimRendererStats)) {
         *ppv = static_cast<IStarShimRendererStats*>(this); AddRef(); return S_OK;
+    }
+    if (IsEqualGUID(riid, IID_IStarShimRendererStats2)) {
+        *ppv = static_cast<IStarShimRendererStats2*>(this); AddRef(); return S_OK;
     }
     return E_NOINTERFACE;
 }

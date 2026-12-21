@@ -60,6 +60,10 @@ STDAPI MFCreateMediaSession(IMFAttributes* pConfiguration,
                             IMFMediaSession** ppMS) {
     return CreateMediaSession(pConfiguration, ppMS);
 }
+STDAPI MFCreateSequencerSource(IUnknown* pReserved,
+                               IMFSequencerSource** ppSequencerSource) {
+    return CreateSequencerSource(pReserved, ppSequencerSource);
+}
 STDAPI MFCreateTopology(IMFTopology** ppTopo) {
     return CreateTopology(ppTopo);
 }

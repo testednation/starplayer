@@ -84,7 +84,7 @@ via its `DllGetClassObject`, falling back to normal COM activation.
 
 Honest stub: `MFCreateDXGISurfaceBuffer` → `E_NOTIMPL` (no D3D/DXVA).
 
-### mf.dll (`mf.def`, 19 exports)
+### mf.dll (`mf.def`, 20 exports)
 
 Implemented: `MFCreateSourceResolver` (`CreateObjectFromURL` /
 `CreateObjectFromByteStream`, sync and async; returns an `IMFMediaSource`
@@ -96,8 +96,8 @@ Microsoft's sources — insert a decoder MFT, e.g. StarPlayer's),
 no `E_NOTIMPL` stub exports left in mf.dll.
 
 Media session / topology / clock (`src/MfShim/mf_session.cpp`):
-`MFCreateMediaSession`, `MFCreateTopology`, `MFCreateTopologyNode`,
-`MFCreateTopoLoader`, `MFCreatePresentationClock`,
+`MFCreateMediaSession`, `MFCreateSequencerSource`, `MFCreateTopology`,
+`MFCreateTopologyNode`, `MFCreateTopoLoader`, `MFCreatePresentationClock`,
 `MFCreateSystemTimeSource`, `MFGetService`, `MFGetTopoNodeCurrentType`.
 The session implements `IMFMediaSession` (`SetTopology` / `Start` /
 `Pause` / `Stop` / `Close` / `Shutdown` / `GetClock` / `GetFullTopology`
@@ -105,14 +105,19 @@ The session implements `IMFMediaSession` (`SetTopology` / `Start` /
 `IMFMediaEventGenerator` queueing `MESessionTopologySet`,
 `MESessionTopologyStatus`, `MESessionStarted`, `MESessionPaused`,
 `MESessionStopped`, `MESessionClosed`, `MESessionEnded` and
-`MESessionRateChanged`; `IMFGetService` on the session returns rate
-control (`MF_RATE_CONTROL_SERVICE`, `IMFRateControl`/`IMFRateSupport`,
-forward rates 0.25×–4×, reverse → `MF_E_REVERSE_UNSUPPORTED`) and forwards
-renderer services to the sinks. Topologies are source-stream node →
-transform node(s) → output node chains (tee nodes can be created but a
-tee branch in a session topology is rejected). Partial topologies are
-completed by the topo loader: a compressed source stream feeding a
-renderer directly gets a decoder MFT inserted — StarPlayer's generic
+`MESessionRateChanged`, `MESessionScrubSampleComplete`,
+`MESessionNotifyPresentationTime` and `MENewPresentation` (sequencer);
+`IMFGetService` on the session returns rate control
+(`MF_RATE_CONTROL_SERVICE`, `IMFRateControl`/`IMFRateSupport`: forward
+0.25×–4×, scrubbing at rate 0, reverse −0.25×..−4× by seek-back frame
+stepping — see below) and forwards renderer services to the sinks.
+Topologies are source-stream node → transform node(s) → output node
+chains, including tee nodes (below). `SetTopology` while playing
+**queues** the topology for transition at the end of the current one
+(stock MF semantics; `MFSESSION_SETTOPOLOGY_CLEAR_CURRENT` replaces
+immediately) — this is what sequencer segment queueing uses. Partial
+topologies are completed by the topo loader: a compressed source stream
+feeding a renderer directly gets a decoder MFT inserted — StarPlayer's generic
 decoder (`…C807`/`…C808`) from `StarPlayerShellExt.dll` beside the shim
 when present and accepting the type, otherwise an internal FFmpeg
 decoder MFT with the same negotiation (NV12/RGB32 video, PCM/Float
@@ -123,8 +128,75 @@ and the resolved sink is recorded on the full topology, so
 presentation clock is QPC-based with rate, pause/restart and
 `IMFClockStateSink` notifications; seek is `Start` with a `VT_I8`
 position (also while playing), resume is `Start` with `VT_EMPTY` after
-`Pause`. Sequencer/aggregate sources, scrubbing, and protected topologies
-are not supported.
+`Pause`. Aggregate sources and protected topologies are not supported.
+
+Tee nodes (`MF_TOPOLOGY_TEE_NODE`, one input → multiple outputs):
+a tee fans one stream out to several branches, each branch being
+transform node(s) → output node, e.g. decoder → tee → EVR + an archive
+media sink. Partial-topology completion inserts **one shared decoder
+before the tee** when any branch needs decoded samples (a renderer, or a
+sink rejecting the compressed type), so every branch then receives
+decoded samples — an archive branch encodes rather than stream-copies
+in that case; if every branch accepts the compressed type, no decoder
+is inserted and compressed samples fan out. Each branch receives its
+own `IMFSample` wrapper sharing the refcounted media buffers (no data
+copy). **Backpressure/drop policy:** delivery is synchronous in branch
+order, so the slowest branch backpressures the session pump and thus
+the source requests, and **no samples are dropped at the tee**; a
+branch whose sink returns an error is isolated (the sample is counted
+as dropped for that branch and the other branches still receive it),
+while the EVR's own late-frame drop still applies inside the renderer.
+Duplicate branches for the same source stream without a tee are
+rejected (`MF_E_INVALIDREQUEST`) — use a tee. `MFGetTopoNodeCurrentType`
+on a tee returns its input type. The shim exports no archive sink of
+its own; a tee branch can feed any `IMFMediaSink` (e.g. a sink-writer-
+backed sink, as `shim_test --tee-test` does for MKV).
+
+Sequencer source (`MFCreateSequencerSource`): the object implements
+`IMFSequencerSource` (`AppendTopology` / `UpdateTopology` /
+`DeleteTopology` / `UpdateTopologyFlags` / `GetPresentationContext`),
+`IMFMediaSource`, `IMFMediaSourceTopologyProvider`
+(`GetMediaSourceTopology`) and `IMFMediaSourcePresentationProvider`.
+Append one partial topology per segment (source nodes must carry
+`MF_TOPONODE_SOURCE` / `_PRESENTATION_DESCRIPTOR` /
+`_STREAM_DESCRIPTOR`, else `MF_E_ATTRIBUTENOTFOUND`), flag the last
+segment `SequencerTopologyFlags_Last`, queue the first segment topology
+on the session, then queue each next segment in response to
+`MENewPresentation` (its event data is the next segment's presentation
+descriptor; each segment keeps its own PD, also returned by
+`GetPresentationContext`). Queued segments are resolved (prerolled)
+while the current segment plays; at end-of-stream the session
+transitions on the **continuous presentation clock** — no clock reset,
+sample timestamps offset by the previous segments' durations, renderer
+sinks reused when their activates are reused — queueing
+`MESessionTopologyStatus` (ended/started-source),
+`MESessionNotifyPresentationTime` and `MESessionStarted` per segment,
+and `MESessionEnded` only after the last segment. Without the Last
+flag the session waits at a segment end for the application to queue
+more. Honest limits: gapless-*ish*, not sample-accurate — the next
+segment's decoders start at the transition (no decoder preroll), a
+segment whose duration is unknown offsets by elapsed clock time, and
+seeking across segment boundaries is not supported (seek is within the
+current segment).
+
+Scrubbing / rate control: `SetRate(TRUE, 0)` enters scrub mode (clock
+frozen); each `Start` with a `GUID_NULL` + `VT_I8` position then
+presents exactly one video frame — the first frame at/after the target,
+presented at the target time — and queues
+`MESessionScrubSampleComplete`. Scrub frames go to renderer leaves
+only (archive branches are not fed), audio is discarded while
+scrubbing, and a decoded-frame cache (≤150 frames / 128 MiB) serves
+scrub-back steps inside its window; outside it, a scrub step is a
+keyframe seek plus forward decode discarding frames before the target.
+Reverse rates (−0.25×..−4×) are **best-effort seek-back frame
+stepping** through that cache/keyframe seeks, not true reverse decode:
+the clock stays frozen and steps backward one frame per interval.
+`SetRate` back to a positive rate resumes forward playback from the
+scrub position. Thinning (`thin=TRUE`) at forward rates ≥1.5× presents
+every ⌈rate⌉-th video frame at renderer leaves (archive branches still
+receive every sample) and mutes audio at ≥2×; the decoder still decodes
+every compressed sample. `IMFRateSupport` reports slowest forward 0
+(thin) / 0.25×, fastest 4×, reverse −0.25×..−4×.
 
 Renderers (`src/MfShim/mf_evr.cpp`): `MFCreateVideoRendererActivate`,
 `MFCreateAudioRendererActivate`, `MFCreateVideoRenderer`,
@@ -151,8 +223,10 @@ with PCM autoconversion and software volume/mute; with no endpoint (or
 `STARPLAYER_SHIM_NULL_AUDIO=1`) it renders to a null device paced by the
 presentation clock. Both sinks implement the shim-private
 `IStarShimRendererStats` (`{9B4E2A11-7C3F-4D88-A612-3E91F0B4C811}`,
-presented/dropped counts, null-renderer flag) used by `shim_test
---session-test`. `mf.dll` therefore also links `d3d11`, `dxgi`, `user32`
+presented/dropped counts, null-renderer flag) and
+`IStarShimRendererStats2` (`…C812`, additionally the last presented
+sample's presentation time) used by the `shim_test` session/tee/
+sequencer/scrub tests. `mf.dll` therefore also links `d3d11`, `dxgi`, `user32`
 and `gdi32` (system DLLs present even on Windows N/WinPE images with a
 desktop; the headless/null modes need none of them at runtime beyond
 load-time imports).
@@ -231,8 +305,8 @@ has no `IMFMediaSink` implementation; the Star media sinks in
 ### Not exported (importing apps will fail to load — by design)
 
 Everything else, including: `MFCreatePMPMediaSession`, DXVA/D3D device
-managers (`MFCreateDXGIDeviceManager`), sequencer/aggregate sources
-(`MFCreateSequencerSource`, `MFCreateAggregateSource`),
+managers (`MFCreateDXGIDeviceManager`), aggregate sources
+(`MFCreateAggregateSource`),
 `MFCreateTranscodeProfile`/`MFCreateTranscodeSink`, ASF/WMV profile APIs,
 protected-media/DRM APIs, work-queue APIs (`MFPutWorkItem` and friends),
 `MFCreateTrackedSample`, `MFCreateMediaBufferWrapper`,
@@ -291,6 +365,9 @@ the shim import libraries (plus the shim-private renderer-stats IID):
 shim_test <media-file-or-url> [max-samples] [--decode] [--sink-test]
 shim_test <media-file-or-url> --session-test
 shim_test <media-file-or-url> --capture-test
+shim_test <media-file-or-url> --tee-test
+shim_test <media-file-or-url> --sequencer-test
+shim_test <media-file-or-url> --scrub-test
 ```
 
 Exit code 0 when at least one sample was read. `--session-test` builds a
@@ -298,3 +375,12 @@ partial topology (file source → EVR headless + SAR) through
 `MFCreateMediaSession`, requires `MESessionTopologySet`/`Started`/`Ended`
 and presented frames > 0, then prints capture enumeration;
 `--capture-test` prints `MFEnumDeviceSources` enumeration only.
+`--tee-test` builds file → tee → EVR headless + an MKV archive sink
+(sink-writer-backed, in the test), counts presented vs sink samples and
+re-opens the MKV; `--sequencer-test` plays the file twice back-to-back
+through `MFCreateSequencerSource` with `MENewPresentation` queueing and
+requires per-segment `MESessionStarted`/topology-status events and
+presented counts ≈ 2× one clip; `--scrub-test` checks rate support,
+scrub seek to the midpoint plus forward/back frame steps (timestamp
+jumps via `IStarShimRendererStats2`), reverse stepping, resume, seek
+while playing and thinned 4× playback to the end.

@@ -176,11 +176,18 @@ IFACEMETHODIMP_(ULONG) CStarWicFrameEncode::Release() {
 
 HRESULT CStarWicFrameEncode::ReadOptionsBag() {
     if (!m_optionsBag) return S_OK;
-    struct Opt { const wchar_t* name; int kind; }; // 0=float quality, 1=bool, 2=float compression
+    // 0=float quality, 1=bool, 2=float compression, 3=frame delay ms, 4=loop count
+    struct Opt { const wchar_t* name; int kind; };
     static const Opt kOpts[] = {
         {L"ImageQuality", 0},
         {L"Lossless", 1},
         {L"CompressionQuality", 2},
+        {L"FrameDelay", 3},
+        {L"Delay", 3},
+        {L"FrameDuration", 3},
+        {L"Duration", 3},
+        {L"LoopCount", 4},
+        {L"AnimationLoopCount", 4},
     };
     for (const auto& opt : kOpts) {
         PROPBAG2 bag = {};
@@ -197,6 +204,13 @@ HRESULT CStarWicFrameEncode::ReadOptionsBag() {
                 if (VariantToBool(value, &b)) {
                     m_options.lossless = b;
                     m_options.hasLossless = true;
+                }
+            } else if (opt.kind == 3 || opt.kind == 4) {
+                float f;
+                if (VariantToFloat(value, &f) && f >= 0.0f) {
+                    int v = (int)lrintf(f);
+                    if (opt.kind == 3) m_options.frameDelayMs = v;
+                    else m_options.loopCount = v;
                 }
             } else {
                 float f;
@@ -536,8 +550,9 @@ const FormatDesc kFormats[] = {
     {{"heic", GUID_ContainerFormatStarHeic, "heic", "heif", "libx265", true},
      nullptr, {"libx265", nullptr}, {"libx265", nullptr},
      AV_CODEC_ID_HEVC, false, false},
-    {{"jxl",  GUID_ContainerFormatStarJxl, "jxl", "image2pipe", "libjxl", false},
-     nullptr, {"libjxl", nullptr}, {nullptr}, AV_CODEC_ID_JPEGXL, true, true},
+    {{"jxl",  GUID_ContainerFormatStarJxl, "jxl", "image2pipe", "libjxl", true},
+     nullptr, {"libjxl", nullptr}, {"libjxl_anim", nullptr},
+     AV_CODEC_ID_JPEGXL, true, true},
     {{"qoi",  GUID_ContainerFormatStarQoi, "qoi", "image2pipe", "qoi",    false},
      nullptr, {"qoi", nullptr}, {nullptr}, AV_CODEC_ID_QOI, true, true},
     {{"tga",  GUID_ContainerFormatStarTga, "tga", "image2pipe", "tga",    false},
@@ -679,7 +694,8 @@ void SetOptDouble(AVCodecContext* ctx, const char* name, double value) {
 // Quality/lossless mapping per encoder. Unknown options are ignored by
 // av_opt_set, so one table can cover every candidate encoder of a format.
 void ApplyOptions(AVCodecContext* ctx, const FormatDesc& desc,
-                  const StarWicEncodeOptions& opt, bool multiFrame) {
+                  const StarWicEncodeOptions& opt, bool multiFrame,
+                  bool frameHasAlpha = false) {
     const std::string name = desc.info.name;
     const float quality = (opt.imageQuality >= 0.0f) ? opt.imageQuality
                           : (opt.compressionQuality >= 0.0f) ? opt.compressionQuality
@@ -726,6 +742,9 @@ void ApplyOptions(AVCodecContext* ctx, const FormatDesc& desc,
         if (lossless) {
             SetOptInt(ctx, "lossless", 1);
             SetOptDouble(ctx, "distance", 0.0);
+            // libjxl (0.7-era) aborts on RGBA + lossless + non-modular
+            // animated encodes; modular mode is the safe path.
+            if (frameHasAlpha) SetOptInt(ctx, "modular", 1);
         } else if (quality >= 0.0f) {
             SetOptDouble(ctx, "distance", (1.0f - quality) * 15.0f);
         }
@@ -1028,6 +1047,54 @@ IFACEMETHODIMP CStarWicEncoder::GetMetadataQueryWriter(
     return *ppIMetadataQueryWriter ? S_OK : E_OUTOFMEMORY;
 }
 
+namespace {
+// Animation delay/loop lookup: property-bag options first, then frame /
+// encoder metadata tags ("FrameDelay" etc. in milliseconds, "LoopCount").
+int TagInt(const StarMetadataBlobs& blobs, const char* const* names,
+           size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        auto it = blobs.tags.find(names[i]);
+        if (it != blobs.tags.end()) {
+            char* end = nullptr;
+            long v = strtol(it->second.c_str(), &end, 10);
+            if (end != it->second.c_str() && v >= 0) return (int)v;
+        }
+    }
+    return -1;
+}
+int FrameDelayMs(CStarWicFrameEncode* frame) {
+    if (frame->Options().frameDelayMs >= 0) return frame->Options().frameDelayMs;
+    static const char* const kNames[] = {"FrameDelay", "Delay",
+                                         "FrameDuration", "Duration"};
+    int v = TagInt(frame->MetadataBlobs(), kNames, 4);
+    return v >= 0 ? v : 100; // default 10 fps
+}
+
+// Wrap a JPEG XL codestream in an ISOBMFF container carrying a `jxll`
+// loop-count box (FFmpeg/libjxl_anim exposes no loop-count option; the
+// codestream default is loop forever). Layout: signature box, ftyp,
+// jxll, jxlc(codestream).
+std::vector<uint8_t> WrapJxlLoopCount(const std::vector<uint8_t>& codestream,
+                                      uint32_t loopCount) {
+    std::vector<uint8_t> out;
+    auto put32 = [&](uint32_t v) {
+        out.push_back((uint8_t)(v >> 24));
+        out.push_back((uint8_t)(v >> 16));
+        out.push_back((uint8_t)(v >> 8));
+        out.push_back((uint8_t)v);
+    };
+    auto putTag = [&](const char* t) { out.insert(out.end(), t, t + 4); };
+    static const uint8_t kSig[12] = {0x00, 0x00, 0x00, 0x0C, 'J', 'X',
+                                     'L',  ' ',  0x0D, 0x0A, 0x87, 0x0A};
+    out.insert(out.end(), kSig, kSig + 12);
+    put32(20); putTag("ftyp"); putTag("jxl "); put32(0); putTag("jxl ");
+    put32(12); putTag("jxll"); put32(loopCount);
+    put32((uint32_t)codestream.size() + 8); putTag("jxlc");
+    out.insert(out.end(), codestream.begin(), codestream.end());
+    return out;
+}
+} // namespace
+
 HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
     const FormatDesc* descPtr = FindDescByContainer(m_containerFormat);
     if (!descPtr) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
@@ -1076,8 +1143,16 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
     codecCtx->width = (int)width;
     codecCtx->height = (int)height;
     codecCtx->pix_fmt = ChoosePixelFormat(codec, desc, width, height, anyAlpha);
-    codecCtx->time_base = {1, 10};
-    codecCtx->framerate = {10, 1};
+    const bool isJxlAnim = multiFrame && strcmp(desc.info.name, "jxl") == 0;
+    if (isJxlAnim) {
+        // Millisecond time base so frame delays map 1:1 onto PTS deltas
+        // (libjxl_anim derives durations from PTS differences).
+        codecCtx->time_base = {1, 1000};
+        codecCtx->framerate = {1000, 100};
+    } else {
+        codecCtx->time_base = {1, 10};
+        codecCtx->framerate = {10, 1};
+    }
     codecCtx->gop_size = 1; // every frame a keyframe (stills / animation)
     codecCtx->max_b_frames = 0;
     codecCtx->thread_count = 1;
@@ -1087,7 +1162,7 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
     codecCtx->color_range = (strcmp(desc.info.name, "jpeg") == 0)
                                 ? AVCOL_RANGE_JPEG
                                 : AVCOL_RANGE_MPEG;
-    ApplyOptions(codecCtx, desc, options, multiFrame);
+    ApplyOptions(codecCtx, desc, options, multiFrame, anyAlpha);
 
     HRESULT result = E_FAIL;
     AVFormatContext* fmtCtx = nullptr;
@@ -1188,6 +1263,7 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
         }
     };
 
+    int64_t jxlPtsMs = 0;
     for (size_t i = 0; i < bgraFrames.size(); i++) {
         ret = av_frame_make_writable(frame);
         if (ret < 0) break;
@@ -1199,8 +1275,16 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
             sws_scale(sws, srcData, srcLinesize, 0, (int)height,
                       frame->data, frame->linesize);
         }
-        frame->pts = (int64_t)i;
-        frame->duration = 1;
+        if (isJxlAnim) {
+            int delayMs = FrameDelayMs(m_frames[i].Get());
+            if (delayMs <= 0) delayMs = 1;
+            frame->pts = jxlPtsMs;
+            frame->duration = delayMs;
+            jxlPtsMs += delayMs;
+        } else {
+            frame->pts = (int64_t)i;
+            frame->duration = 1;
+        }
         ret = avcodec_send_frame(codecCtx, frame);
         if (ret < 0) break;
         ret = drainPackets();
@@ -1229,6 +1313,18 @@ HRESULT CStarWicEncoder::EncodeToMemory(std::vector<uint8_t>* pOut) {
         return E_FAIL;
     }
     *pOut = std::move(memOut.data);
+    if (isJxlAnim) {
+        // Loop count: encoder metadata, then any frame's option/tag.
+        static const char* const kLoopNames[] = {"LoopCount",
+                                                 "AnimationLoopCount"};
+        int loopCount = TagInt(m_metadata, kLoopNames, 2);
+        for (auto& f : m_frames) {
+            if (loopCount >= 0) break;
+            if (f->Options().loopCount >= 0) loopCount = f->Options().loopCount;
+            else loopCount = TagInt(f->MetadataBlobs(), kLoopNames, 2);
+        }
+        if (loopCount > 0) *pOut = WrapJxlLoopCount(*pOut, (uint32_t)loopCount);
+    }
     result = S_OK;
     cleanup();
     return result;

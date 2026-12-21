@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v3.0.0 (20261220)
+;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v3.1.0 (20261221)
 ; ============================================================================
 ;  Compatible with Windows XP SP3, Vista, 7, 8, 10, 11 (x86 subsystem 5.01).
 ;  Build with Inno Setup 5 ISCC:
@@ -8,8 +8,8 @@
 
 #define MyAppName "StarPlayer (Windows XP)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "3.0.0"
-#define MyAppBuild "20261220"
+#define MyAppVersion "3.1.0"
+#define MyAppBuild "20261221"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer_XP.exe"

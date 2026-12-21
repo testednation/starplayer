@@ -27,6 +27,7 @@
 //                                                 libsvtav1, librav1e (multi)
 //   heic   GUID_ContainerFormatStarHeic           heif   / libx265   (multi)
 //   jxl    GUID_ContainerFormatStarJxl            image2 / libjxl
+//                                                 (libjxl_anim if multi)
 //   qoi    GUID_ContainerFormatStarQoi            image2 / qoi
 //   tga    GUID_ContainerFormatStarTga            image2 / tga
 //   exr    GUID_ContainerFormatStarExr            image2 / exr
@@ -87,11 +88,19 @@ bool StarWicEncoderFormatAvailableByName(const char* name);
 
 // Encoder options honoured from the CreateNewFrame property bag
 // (ImageQuality VT_R4 0..1, Lossless VT_BOOL, CompressionQuality VT_R4 0..1).
+// Animation (multi-frame formats, currently JXL via libjxl_anim): per-frame
+// FrameDelay / Delay / FrameDuration / Duration in milliseconds (numeric),
+// and LoopCount / AnimationLoopCount (0 = loop forever; read from any
+// frame). The same names are honoured as frame/encoder metadata tags.
+// Note: FFmpeg's libjxl_anim derives each frame's duration from the next
+// frame's PTS, so the final frame repeats the previous frame's delay.
 struct StarWicEncodeOptions {
     float imageQuality = -1.0f;       // <0 = unset (encoder default)
     float compressionQuality = -1.0f; // <0 = unset
     bool lossless = false;
     bool hasLossless = false;
+    int frameDelayMs = -1;            // <0 = unset (default 100 ms)
+    int loopCount = -1;               // <0 = unset
 };
 
 class CStarWicFrameEncode : public IWICBitmapFrameEncode {

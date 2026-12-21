@@ -12,6 +12,16 @@
 // internal FFmpeg decoder MFT in mf_session.cpp with the same type
 // negotiation).
 //
+// v3.1.0 slice A adds: tee nodes (one decoded stream fanned out to
+// several output branches, e.g. EVR + an archive media sink, with
+// partial-topology completion inserting one shared decoder before the
+// tee), the sequencer source (MFCreateSequencerSource: playlist segments
+// queued on the session, gapless-ish transitions on a continuous
+// presentation clock), and scrubbing (rate 0 + Start seeks presenting
+// single frames, thinning at high forward rates, and best-effort reverse
+// by seek-back frame stepping through a decoded-frame cache -- not true
+// reverse decode; see README-MF-SHIM.md for the exact policies).
+//
 // Renderers live in mf_evr.{h,cpp} (EVR video + SAR audio), capture in
 // mf_capture.{h,cpp}. Only mf.dll links these three extra translation
 // units; mfplat.dll / mfreadwrite.dll are unchanged. mf.dll additionally
@@ -20,6 +30,41 @@
 // and never claimed to be.
 // ============================================================================
 #include "mfshim_common.h"
+
+#ifdef __MINGW32__
+// mingw-w64's mfidl.h forward-declares IMFSequencerSource but never
+// defines it (or the topology/presentation provider interfaces), so the
+// shim declares them here with their real IIDs and vtable layouts
+// (MSVC's mfidl.h already defines all three; do not redefine there).
+// IID_IMFSequencerSource {197CD219-19CB-4DE1-A64C-ACF2EDCBE59E}
+struct IMFSequencerSource : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE AppendTopology(
+        IMFTopology* pTopology, DWORD dwFlags,
+        MFSequencerElementId* pdwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteTopology(
+        MFSequencerElementId dwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPresentationContext(
+        IMFPresentationDescriptor* pPD, MFSequencerElementId* pdwId,
+        IMFTopology** ppTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopology(
+        MFSequencerElementId dwId, IMFTopology* pTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopologyFlags(
+        MFSequencerElementId dwId, DWORD dwFlags) = 0;
+};
+// IID_IMFMediaSourceTopologyProvider {0E1D6009-C9F3-442D-8C51-A42D2D49452F}
+struct IMFMediaSourceTopologyProvider : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMediaSourceTopology(
+        IMFPresentationDescriptor* pPresentationDescriptor,
+        IMFTopology** ppTopology) = 0;
+};
+// IID_IMFMediaSourcePresentationProvider {0E1D600A-C9F3-442D-8C51-A42D2D49452F}
+struct IMFMediaSourcePresentationProvider : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetPresentationClock(
+        IMFPresentationClock* pPresentationClock) = 0;
+    virtual HRESULT STDMETHODCALLTYPE NotifyPresentationEnd(
+        IMFPresentationDescriptor* pPresentationDescriptor) = 0;
+};
+#endif // __MINGW32__
 
 namespace shim {
 
@@ -34,8 +79,21 @@ struct IStarShimRendererStats : IUnknown {
 };
 extern const IID IID_IStarShimRendererStats;
 
+// Stats v2: additionally the presentation time of the last presented
+// frame/sample (100 ns), so scrub/seek tests can verify timestamp jumps.
+// IID family xx=0x12. {9B4E2A11-7C3F-4D88-A612-3E91F0B4C812}
+struct IStarShimRendererStats2 : IStarShimRendererStats {
+    virtual LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() = 0;
+};
+extern const IID IID_IStarShimRendererStats2;
+
+extern const IID IID_IStarSequencerSource;
+extern const IID IID_IStarMediaSourceTopologyProvider;
+extern const IID IID_IStarMediaSourcePresentationProvider;
+
 // ---- Factories used by mf_shim.cpp exports --------------------------------
 HRESULT CreateMediaSession(IMFAttributes* configuration, IMFMediaSession** ppSession);
+HRESULT CreateSequencerSource(IUnknown* reserved, IMFSequencerSource** ppSequencer);
 HRESULT CreateTopology(IMFTopology** ppTopology);
 HRESULT CreateTopologyNode(MF_TOPOLOGY_TYPE nodeType, IMFTopologyNode** ppNode);
 HRESULT CreateTopoLoader(IMFTopoLoader** ppLoader);

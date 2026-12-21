@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer (32-bit x86)  –  v3.0.0 (Build 20261220)
+;  StarPlayer Inno Setup installer (32-bit x86)  –  v3.1.0 (Build 20261221)
 ; ============================================================================
 ;  Runs on both 32-bit (x86) and 64-bit Windows.
 ;  Bundles the 32-bit LAV FFmpeg runtime so no download prompt appears on
@@ -10,8 +10,8 @@
 
 #define MyAppName "StarPlayer (32-bit)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "3.0.0"
-#define MyAppBuild "20261220"
+#define MyAppVersion "3.1.0"
+#define MyAppBuild "20261221"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -63,7 +63,7 @@ Source: "..\build32_ninja\mfplat.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreve
 Source: "..\build32_ninja\mf.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\build32_ninja\mfreadwrite.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\src\MfShim\README-MF-SHIM.md"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
-Source: "..\docs\SMOKE-TEST-v3.0.0.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\SMOKE-TEST-v3.1.0.md"; DestDir: "{app}"; Flags: ignoreversion
 ; --- Bundled 32-bit FFmpeg runtime (LAVFilters x86 shared DLLs) ---
 Source: "..\deps\ffmpeg_x86\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg_x86\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion

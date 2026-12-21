@@ -130,7 +130,15 @@ void CStarWicFrameDecode::SetThumbnail(ComPtr<CStarWicFrameDecode> thumb) { m_th
 
 IFACEMETHODIMP CStarWicFrameDecode::GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader) {
     if (!ppIMetadataQueryReader) return E_INVALIDARG;
-    *ppIMetadataQueryReader = CreateStarWicMetadataReader(m_metadata, m_exif, m_xmp, m_icc);
+    std::vector<std::pair<std::wstring,std::wstring>> merged = m_metadata;
+    for (auto& kv : m_frameMetadata) {
+        bool replaced = false;
+        for (auto& e : merged) {
+            if (e.first == kv.first) { e.second = kv.second; replaced = true; break; }
+        }
+        if (!replaced) merged.push_back(kv);
+    }
+    *ppIMetadataQueryReader = CreateStarWicMetadataReader(merged, m_exif, m_xmp, m_icc);
     return *ppIMetadataQueryReader ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -470,8 +478,158 @@ static bool TryDecodeTiffMultipage(const std::vector<uint8_t>& d,
     return true;
 }
 
+// JPEG XL codestream (FF 0A) or ISOBMFF container signature.
+static bool IsJxlData(const std::vector<uint8_t>& d) {
+    if (d.size() >= 2 && d[0] == 0xFF && d[1] == 0x0A) return true;
+    return d.size() >= 12 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0x0C &&
+           memcmp(d.data() + 4, "JXL ", 4) == 0;
+}
+
+// Loop count from a JXL container `jxll` box; -1 when absent (codestream
+// files carry it in basic info, which FFmpeg does not expose).
+static int ParseJxllLoopCount(const std::vector<uint8_t>& d) {
+    if (d.size() < 12 || memcmp(d.data() + 4, "JXL ", 4) != 0) return -1;
+    auto be32 = [&](size_t o) -> uint32_t {
+        return (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) |
+               (uint32_t(d[o + 2]) << 8) | d[o + 3];
+    };
+    size_t pos = 12;
+    while (pos + 8 <= d.size()) {
+        uint64_t boxSize = be32(pos);
+        size_t header = 8;
+        if (boxSize == 1) {
+            if (pos + 16 > d.size()) break;
+            boxSize = (uint64_t(be32(pos + 8)) << 32) | be32(pos + 12);
+            header = 16;
+        } else if (boxSize == 0) {
+            boxSize = d.size() - pos;
+        }
+        if (boxSize < header) break;
+        if (memcmp(d.data() + pos + 4, "jxll", 4) == 0 &&
+            pos + header + 4 <= d.size())
+            return (int)be32(pos + header);
+        if (boxSize > d.size() - pos) break;
+        pos += (size_t)boxSize;
+    }
+    return -1;
+}
+
+static bool PushFrameBgra(std::vector<ComPtr<CStarWicFrameDecode>>& frames,
+                          AVFrame* f) {
+    if (!f || f->width <= 0 || f->height <= 0) return false;
+    SwsContext* sws = sws_getContext(
+        f->width, f->height, (AVPixelFormat)f->format,
+        f->width, f->height, AV_PIX_FMT_BGRA,
+        SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws) return false;
+    std::vector<uint8_t> bgra((size_t)f->width * (size_t)f->height * 4);
+    uint8_t* dstData[4] = { bgra.data(), nullptr, nullptr, nullptr };
+    int dstLinesize[4] = { f->width * 4, 0, 0, 0 };
+    sws_scale(sws, f->data, f->linesize, 0, f->height, dstData, dstLinesize);
+    sws_freeContext(sws);
+    ComPtr<CStarWicFrameDecode> wicFrame;
+    wicFrame.Attach(new (std::nothrow) CStarWicFrameDecode(
+        (UINT)f->width, (UINT)f->height, std::move(bgra)));
+    if (!wicFrame) return false;
+    frames.push_back(wicFrame);
+    return true;
+}
+
+// Direct libjxl_anim/libjxl codec decode of the whole buffer. The
+// jpegxl_anim demuxer cannot probe very small animated files (stream
+// size stays unknown); feeding the codestream straight to the decoder
+// still yields every frame, just without timestamps/delays.
+static bool TryDecodeJxlDirect(const std::vector<uint8_t>& data,
+                               std::vector<ComPtr<CStarWicFrameDecode>>& frames) {
+    const AVCodec* codec = avcodec_find_decoder_by_name("libjxl_anim");
+    if (!codec) codec = avcodec_find_decoder_by_name("libjxl");
+    if (!codec) return false;
+    AVCodecContext* decCtx = avcodec_alloc_context3(codec);
+    if (!decCtx) return false;
+    bool ok = false;
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    if (pkt && frame && avcodec_open2(decCtx, codec, nullptr) == 0 &&
+        av_new_packet(pkt, (int)data.size()) == 0) {
+        memcpy(pkt->data, data.data(), data.size());
+        const int MAX_FRAMES = 32;
+        if (avcodec_send_packet(decCtx, pkt) == 0) {
+            while ((int)frames.size() < MAX_FRAMES &&
+                   avcodec_receive_frame(decCtx, frame) == 0)
+                PushFrameBgra(frames, frame);
+        }
+        if ((int)frames.size() < MAX_FRAMES) {
+            avcodec_send_packet(decCtx, nullptr);
+            while ((int)frames.size() < MAX_FRAMES &&
+                   avcodec_receive_frame(decCtx, frame) == 0)
+                PushFrameBgra(frames, frame);
+        }
+        ok = !frames.empty();
+    }
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&decCtx);
+    return ok;
+}
+
+// Codestream payload of a JXL ISOBMFF container (jxlc box, or jxlp
+// partial boxes with a 4-byte index prefix). Empty for codestream input.
+static std::vector<uint8_t> ExtractJxlCodestream(const std::vector<uint8_t>& d) {
+    std::vector<uint8_t> out;
+    if (d.size() < 12 || memcmp(d.data() + 4, "JXL ", 4) != 0) return out;
+    auto be32 = [&](size_t o) -> uint32_t {
+        return (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) |
+               (uint32_t(d[o + 2]) << 8) | d[o + 3];
+    };
+    size_t pos = 12;
+    while (pos + 8 <= d.size()) {
+        uint64_t boxSize = be32(pos);
+        size_t header = 8;
+        if (boxSize == 1) {
+            if (pos + 16 > d.size()) break;
+            boxSize = (uint64_t(be32(pos + 8)) << 32) | be32(pos + 12);
+            header = 16;
+        } else if (boxSize == 0) {
+            boxSize = d.size() - pos;
+        }
+        if (boxSize < header || boxSize > d.size() - pos) break;
+        const uint8_t* type = d.data() + pos + 4;
+        size_t payload = pos + header;
+        size_t payloadLen = (size_t)boxSize - header;
+        if (memcmp(type, "jxlc", 4) == 0) {
+            out.insert(out.end(), d.begin() + payload,
+                       d.begin() + payload + payloadLen);
+        } else if (memcmp(type, "jxlp", 4) == 0 && payloadLen > 4) {
+            out.insert(out.end(), d.begin() + payload + 4,
+                       d.begin() + payload + payloadLen);
+        }
+        pos += (size_t)boxSize;
+    }
+    return out;
+}
+
 bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
     if (data.size() < 4) return false;
+
+    // JXL container: the jpegxl_anim demuxer returns the whole codestream
+    // as one packet, losing per-frame timing. Decode the extracted
+    // codestream instead (packet pts/durations intact), then re-attach
+    // the container's loop count.
+    if (IsJxlData(data)) {
+        std::vector<uint8_t> codestream = ExtractJxlCodestream(data);
+        if (!codestream.empty() && DecodeMemoryBuffer(codestream)) {
+            int loopCount = ParseJxllLoopCount(data);
+            if (loopCount >= 0) {
+                m_metadata.push_back(
+                    {L"LoopCount", std::to_wstring(loopCount)});
+                for (auto& fr : m_frames) {
+                    fr->SetMetadata(m_metadata, m_exif, m_xmp, m_icc);
+                }
+            }
+            return true;
+        }
+        m_frames.clear();
+    }
 
     WicMemIO memIo = { data.data(), data.size(), 0 };
     const int AVIO_BUF_SZ = 32768;
@@ -493,8 +651,11 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
     fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
 
     // Hint demuxer when magic bytes identify a specific image2pipe format
+    const bool isJxl = IsJxlData(data);
     const AVInputFormat* hintFmt = nullptr;
-    if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "WEBP", 4) == 0)
+    if (isJxl)
+        hintFmt = av_find_input_format("jpegxl_anim");
+    else if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "WEBP", 4) == 0)
         hintFmt = av_find_input_format("webp_pipe");
     else if (data.size() >= 4 && memcmp(data.data(), "qoif", 4) == 0)
         hintFmt = av_find_input_format("qoi_pipe");
@@ -552,7 +713,16 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
     }
 
     bool ok = false;
-    if (avformat_find_stream_info(fmtCtx, nullptr) >= 0) {
+    AVDictionary* probeOpts = nullptr;
+    if (isJxl) {
+        // jpegxl_anim defaults to ~0 analyze duration and then cannot
+        // determine the stream size of animated files.
+        av_dict_set(&probeOpts, "analyzeduration", "10000000", 0);
+        av_dict_set(&probeOpts, "probesize", "10000000", 0);
+    }
+    int probeRet = avformat_find_stream_info(fmtCtx, &probeOpts);
+    av_dict_free(&probeOpts);
+    if (probeRet >= 0) {
         // v2.7.0 metadata: container + stream tags, EXIF/XMP/ICC side data
         m_metadata.clear(); m_exif.clear(); m_xmp.clear(); m_icc.clear();
         auto collectTags = [&](AVDictionary* md) {
@@ -582,33 +752,31 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
                 AVCodecContext* decCtx = avcodec_alloc_context3(codec);
                 if (decCtx) {
                     avcodec_parameters_to_context(decCtx, fmtCtx->streams[vIdx]->codecpar);
+                    // libjxl_anim decoder only emits frame pts/duration
+                    // when pkt_timebase is set (demuxer sends one packet
+                    // for the whole animation).
+                    decCtx->pkt_timebase = fmtCtx->streams[vIdx]->time_base;
                     if (avcodec_open2(decCtx, codec, nullptr) == 0) {
                         AVPacket* pkt = av_packet_alloc();
                         AVFrame* frame = av_frame_alloc();
                         const int MAX_FRAMES = 32; // Cap animated sequences for memory safety
+                        // Animation timing (stream time_base units), in
+                        // decode order; AV_NOPTS_VALUE when unknown.
+                        std::vector<int64_t> framePts, frameDur;
+                        std::vector<int64_t> pktPts, pktDur;
+                        AVRational streamTb = fmtCtx->streams[vIdx]->time_base;
 
                         auto pushDecodedFrame = [&](AVFrame* f) {
-                            if (!f || f->width <= 0 || f->height <= 0) return;
-                            SwsContext* sws = sws_getContext(
-                                f->width, f->height, (AVPixelFormat)f->format,
-                                f->width, f->height, AV_PIX_FMT_BGRA,
-                                SWS_BILINEAR, nullptr, nullptr, nullptr);
-                            if (!sws) return;
-                            std::vector<uint8_t> bgra((size_t)f->width * (size_t)f->height * 4);
-                            uint8_t* dstData[4] = { bgra.data(), nullptr, nullptr, nullptr };
-                            int dstLinesize[4] = { f->width * 4, 0, 0, 0 };
-                            sws_scale(sws, f->data, f->linesize, 0, f->height, dstData, dstLinesize);
-                            sws_freeContext(sws);
-
-                            ComPtr<CStarWicFrameDecode> wicFrame;
-                            wicFrame.Attach(new (std::nothrow) CStarWicFrameDecode((UINT)f->width, (UINT)f->height, std::move(bgra)));
-                            if (wicFrame) {
-                                m_frames.push_back(wicFrame);
+                            if (PushFrameBgra(m_frames, f)) {
+                                framePts.push_back(f->pts);
+                                frameDur.push_back(f->duration);
                             }
                         };
 
                         while (av_read_frame(fmtCtx, pkt) >= 0 && (int)m_frames.size() < MAX_FRAMES) {
                             if (pkt->stream_index == vIdx) {
+                                pktPts.push_back(pkt->pts);
+                                pktDur.push_back(pkt->duration);
                                 if (avcodec_send_packet(decCtx, pkt) == 0) {
                                     while (avcodec_receive_frame(decCtx, frame) == 0 && (int)m_frames.size() < MAX_FRAMES) {
                                         pushDecodedFrame(frame);
@@ -627,7 +795,53 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
 
                         av_frame_free(&frame);
                         av_packet_free(&pkt);
+                        int loopCount = isJxl ? ParseJxllLoopCount(data) : -1;
+                        if (loopCount >= 0)
+                            m_metadata.push_back(
+                                {L"LoopCount", std::to_wstring(loopCount)});
                         for (auto& fr : m_frames) fr->SetMetadata(m_metadata, m_exif, m_xmp, m_icc);
+                        // Per-frame animation delays in milliseconds:
+                        // explicit duration, else PTS delta to the next
+                        // frame; the last frame repeats the previous delay.
+                        // Some decoders drop packet timing on frames;
+                        // fall back to packet pts/duration when the
+                        // counts line up one-to-one.
+                        bool frameTiming = false;
+                        for (int64_t p : framePts)
+                            if (p != AV_NOPTS_VALUE) frameTiming = true;
+                        if (!frameTiming && pktPts.size() == m_frames.size()) {
+                            framePts = pktPts;
+                            frameDur = pktDur;
+                        }
+                        if (m_frames.size() > 1 && streamTb.num > 0 &&
+                            streamTb.den > 0) {
+                            auto toMs = [&](int64_t v) -> int64_t {
+                                return av_rescale_q(v, streamTb, {1, 1000});
+                            };
+                            std::vector<int64_t> delays(m_frames.size(), -1);
+                            for (size_t i = 0; i < m_frames.size(); ++i) {
+                                if (i < frameDur.size() && frameDur[i] > 0)
+                                    delays[i] = toMs(frameDur[i]);
+                                else if (i + 1 < framePts.size() &&
+                                         framePts[i] != AV_NOPTS_VALUE &&
+                                         framePts[i + 1] != AV_NOPTS_VALUE &&
+                                         framePts[i + 1] > framePts[i])
+                                    delays[i] = toMs(framePts[i + 1] - framePts[i]);
+                            }
+                            for (size_t i = 1; i < delays.size(); ++i)
+                                if (delays[i] < 0) delays[i] = delays[i - 1];
+                            for (size_t i = 0; i < m_frames.size(); ++i) {
+                                if (delays[i] < 0) continue;
+                                std::wstring v = std::to_wstring(delays[i]);
+                                std::vector<std::pair<std::wstring,
+                                                      std::wstring>> fm = {
+                                    {L"FrameDelay", v}, {L"Delay", v}};
+                                if (loopCount >= 0)
+                                    fm.push_back({L"LoopCount",
+                                                  std::to_wstring(loopCount)});
+                                m_frames[i]->SetFrameMetadata(fm);
+                            }
+                        }
                         ok = !m_frames.empty();
                     }
                     avcodec_free_context(&decCtx);
@@ -640,6 +854,22 @@ bool CStarWicDecoder::DecodeMemoryBuffer(const std::vector<uint8_t>& data) {
     if (avioCtx) {
         av_freep(&avioCtx->buffer);
         avio_context_free(&avioCtx);
+    }
+    if (!ok && isJxl && m_frames.empty()) {
+        // Small animated JXL the demuxer could not probe: decode the
+        // codestream directly (frames yes, delays no).
+        if (TryDecodeJxlDirect(data, m_frames)) {
+            int loopCount = ParseJxllLoopCount(data);
+            if (loopCount >= 0) {
+                m_metadata.push_back({L"LoopCount", std::to_wstring(loopCount)});
+                for (auto& fr : m_frames)
+                    fr->SetFrameMetadata(
+                        {{L"LoopCount", std::to_wstring(loopCount)}});
+            }
+            for (auto& fr : m_frames)
+                fr->SetMetadata(m_metadata, m_exif, m_xmp, m_icc);
+            ok = true;
+        }
     }
     return ok;
 }

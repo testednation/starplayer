@@ -11,6 +11,7 @@ EXPORTS
     MFCreateSampleCopierMFT
     MFShutdownObject
     MFCreateMediaSession
+    MFCreateSequencerSource
     MFCreateTopology
     MFCreateTopologyNode
     MFCreateTopoLoader

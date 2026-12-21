@@ -89,6 +89,7 @@ set(COMMON_SOURCES
     src/WicEncoder.cpp
     src/WicMetadata.cpp
     src/WicSvgPdf.cpp
+    src/Jbig2Decode.cpp
     src/WicFont.cpp
     src/MftHardware.cpp
     src/MfSink.cpp
@@ -177,6 +178,7 @@ add_executable(StarPlayerCodecTest
     src/WicEncoder.cpp
     src/WicMetadata.cpp
     src/WicSvgPdf.cpp
+    src/Jbig2Decode.cpp
     src/WicFont.cpp
     src/MftHardware.cpp
     src/MfSink.cpp

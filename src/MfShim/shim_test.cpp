@@ -5,11 +5,18 @@
 // normal machine it exercises stock MF (same API surface either way).
 //
 // Usage: shim_test <media-file-or-url> [max-samples] [--decode] [--sink-test]
-//        [--session-test] [--capture-test]
+//        [--session-test] [--capture-test] [--tee-test] [--sequencer-test]
+//        [--scrub-test]
 //   --session-test: partial topology file -> EVR(headless)+SAR through
 //     MFCreateMediaSession; requires MESessionStarted/Ended and presented
 //     frames > 0 (shim-private renderer stats), then capture enumeration.
 //   --capture-test: MFEnumDeviceSources enumeration only.
+//   --tee-test: video -> tee -> EVR(headless) + MKV archive sink; counts
+//     presented vs sink samples and re-opens the MKV.
+//   --sequencer-test: two clips back-to-back via MFCreateSequencerSource
+//     (MENewPresentation queueing); presented ~= sum of both clips.
+//   --scrub-test: rate-0 scrub seeks (midpoint + fwd/back steps), reverse
+//     stepping, resume, seek while playing, thinned 4x to the end.
 //   default: compressed passthrough samples
 //   --decode: SetCurrentMediaType to NV12 (video) / PCM (audio) first
 //   --sink-test: additionally write MKV (stream-copy from the input file,
@@ -28,6 +35,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include <cstdlib>
 
 #ifdef __MINGW32__
@@ -40,6 +52,7 @@ template <typename T>
 struct ComPtr {
     T* p = nullptr;
     ComPtr() = default;
+    explicit ComPtr(T* ptr) : p(ptr) {}
     ComPtr(const ComPtr& o) : p(o.p) { if (p) p->AddRef(); }
     ComPtr& operator=(const ComPtr& o) {
         if (o.p) o.p->AddRef();
@@ -405,6 +418,954 @@ int RunCaptureTest() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// v3.1.0 slice A tests: tee nodes, sequencer source, scrubbing.
+// ---------------------------------------------------------------------------
+extern "C" HRESULT WINAPI MFCreateMediaEventQueue(
+    IMFMediaEventQueue** ppMediaEventQueue);
+struct IStarShimRendererStats2 : IStarShimRendererStats {
+    virtual LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() = 0;
+};
+static const IID IID_IStarShimRendererStats2_Test =
+    {0x9b4e2a11, 0x7c3f, 0x4d88, {0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x12}};
+static const IID IID_IMFVideoRenderer_Test =
+    {0xdfdfd197, 0xa9ca, 0x43d8, {0xb3, 0x41, 0x6a, 0xf3, 0x50, 0x37, 0x92, 0xcd}};
+
+#ifdef __MINGW32__
+// mingw mfidl.h does not define the sequencer interfaces (see
+// src/MfShim/mf_session.h); declare them with their real IIDs.
+struct IMFSequencerSource : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE AppendTopology(
+        IMFTopology* pTopology, DWORD dwFlags, DWORD* pdwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteTopology(DWORD dwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPresentationContext(
+        IMFPresentationDescriptor* pPD, DWORD* pdwId,
+        IMFTopology** ppTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopology(
+        DWORD dwId, IMFTopology* pTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopologyFlags(
+        DWORD dwId, DWORD dwFlags) = 0;
+};
+struct IMFMediaSourceTopologyProvider : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMediaSourceTopology(
+        IMFPresentationDescriptor* pPresentationDescriptor,
+        IMFTopology** ppTopology) = 0;
+};
+static const IID IID_IMFSequencerSource_Test =
+    {0x197cd219, 0x19cb, 0x4de1, {0xa6, 0x4c, 0xac, 0xf2, 0xed, 0xcb, 0xe5, 0x9e}};
+static const IID IID_IMFMediaSourceTopologyProvider_Test =
+    {0x0e1d6009, 0xc9f3, 0x442d, {0x8c, 0x51, 0xa4, 0x2d, 0x2d, 0x49, 0x45, 0x2f}};
+extern "C" HRESULT WINAPI MFCreateSequencerSource(
+    IUnknown* pReserved, IMFSequencerSource** ppSequencerSource);
+#else
+static const IID IID_IMFSequencerSource_Test = IID_IMFSequencerSource;
+static const IID IID_IMFMediaSourceTopologyProvider_Test =
+    IID_IMFMediaSourceTopologyProvider;
+#endif
+
+bool OpenMediaSource(const wchar_t* url, ComPtr<IMFMediaSource>& source,
+                     ComPtr<IMFPresentationDescriptor>& pd) {
+    ComPtr<IMFSourceResolver> resolver;
+    if (FAILED(MFCreateSourceResolver(resolver.ReleaseAndGetAddressOf())))
+        return false;
+    MF_OBJECT_TYPE objectType = MF_OBJECT_MEDIASOURCE;
+    ComPtr<IUnknown> object;
+    if (FAILED(resolver->CreateObjectFromURL(
+            url, MF_RESOLUTION_MEDIASOURCE, nullptr, &objectType,
+            object.ReleaseAndGetAddressOf())) || !object)
+        return false;
+    if (FAILED(object->QueryInterface(
+            IID_IMFMediaSource, (void**)source.ReleaseAndGetAddressOf())))
+        return false;
+    return SUCCEEDED(source->CreatePresentationDescriptor(
+        pd.ReleaseAndGetAddressOf()));
+}
+
+// Build a partial playback topology: video -> EVR (+ optional tee to an
+// archive sink), audio -> SAR. Renderer activates are supplied by the
+// caller so sequencer segments can reuse the same renderer sinks.
+HRESULT BuildAvTopology(IMFMediaSource* source,
+                        IMFPresentationDescriptor* pd,
+                        IMFActivate* evrActivate, IMFActivate* sarActivate,
+                        IUnknown* archiveSink, bool teeVideo,
+                        IMFTopology** ppTopology) {
+    ComPtr<IMFTopology> topology;
+    HRESULT hr = MFCreateTopology(topology.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) return hr;
+    DWORD streamCount = 0;
+    pd->GetStreamDescriptorCount(&streamCount);
+    int branches = 0;
+    for (DWORD i = 0; i < streamCount; i++) {
+        BOOL selected = FALSE;
+        ComPtr<IMFStreamDescriptor> sd;
+        if (FAILED(pd->GetStreamDescriptorByIndex(
+                i, &selected, sd.ReleaseAndGetAddressOf())) || !selected)
+            continue;
+        ComPtr<IMFMediaTypeHandler> handler;
+        ComPtr<IMFMediaType> nativeType;
+        if (FAILED(sd->GetMediaTypeHandler(handler.ReleaseAndGetAddressOf())) ||
+            FAILED(handler->GetMediaTypeByIndex(
+                0, nativeType.ReleaseAndGetAddressOf())))
+            continue;
+        GUID major = GUID_NULL;
+        nativeType->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        bool video = IsEqualGUID(major, MFMediaType_Video) != FALSE;
+        if (!video && !IsEqualGUID(major, MFMediaType_Audio)) continue;
+
+        ComPtr<IMFTopologyNode> sourceNode;
+        hr = MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE,
+                                  sourceNode.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) return hr;
+        sourceNode->SetUnknown(MF_TOPONODE_SOURCE, source);
+        sourceNode->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
+        sourceNode->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd.p);
+        hr = topology->AddNode(sourceNode.p);
+        if (FAILED(hr)) return hr;
+
+        auto addOutput = [&](IUnknown* object,
+                             ComPtr<IMFTopologyNode>& outputNode) -> HRESULT {
+            HRESULT h = MFCreateTopologyNode(
+                MF_TOPOLOGY_OUTPUT_NODE, outputNode.ReleaseAndGetAddressOf());
+            if (SUCCEEDED(h)) h = outputNode->SetObject(object);
+            if (SUCCEEDED(h)) h = topology->AddNode(outputNode.p);
+            return h;
+        };
+        if (video && teeVideo && archiveSink) {
+            ComPtr<IMFTopologyNode> teeNode, evrNode, archiveNode;
+            hr = MFCreateTopologyNode(MF_TOPOLOGY_TEE_NODE,
+                                      teeNode.ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) hr = topology->AddNode(teeNode.p);
+            if (SUCCEEDED(hr)) hr = addOutput(evrActivate, evrNode);
+            if (SUCCEEDED(hr)) hr = addOutput(archiveSink, archiveNode);
+            if (SUCCEEDED(hr)) hr = sourceNode->ConnectOutput(0, teeNode.p, 0);
+            if (SUCCEEDED(hr)) hr = teeNode->ConnectOutput(0, evrNode.p, 0);
+            if (SUCCEEDED(hr)) hr = teeNode->ConnectOutput(1, archiveNode.p, 0);
+            if (FAILED(hr)) return hr;
+        } else {
+            ComPtr<IMFTopologyNode> outputNode;
+            hr = addOutput(video ? (IUnknown*)evrActivate
+                                 : (IUnknown*)sarActivate, outputNode);
+            if (SUCCEEDED(hr))
+                hr = sourceNode->ConnectOutput(0, outputNode.p, 0);
+            if (FAILED(hr)) return hr;
+        }
+        branches++;
+    }
+    if (branches == 0) return MF_E_INVALIDREQUEST;
+    *ppTopology = topology.p;
+    topology.p->AddRef();
+    return S_OK;
+}
+
+struct RendererInfo {
+    ComPtr<IStarShimRendererStats2> stats;
+    bool video = false;
+};
+// Collect renderer stats from the session's full topology; also counts
+// node types when the count pointers are non-null.
+int CollectRenderers(IMFMediaSession* session, RendererInfo* out, int maxOut,
+                     int* teeNodes = nullptr, int* transformNodes = nullptr) {
+    ComPtr<IMFTopology> full;
+    if (FAILED(session->GetFullTopology(MFSESSION_GETFULLTOPOLOGY_CURRENT, 0,
+                                        full.ReleaseAndGetAddressOf())))
+        return 0;
+    WORD nodes = 0;
+    full->GetNodeCount(&nodes);
+    int count = 0, tees = 0, transforms = 0;
+    for (WORD i = 0; i < nodes; i++) {
+        ComPtr<IMFTopologyNode> node;
+        if (FAILED(full->GetNode(i, node.ReleaseAndGetAddressOf()))) continue;
+        MF_TOPOLOGY_TYPE nodeType = MF_TOPOLOGY_MAX;
+        node->GetNodeType(&nodeType);
+        if (nodeType == MF_TOPOLOGY_TEE_NODE) tees++;
+        if (nodeType == MF_TOPOLOGY_TRANSFORM_NODE) transforms++;
+        if (nodeType != MF_TOPOLOGY_OUTPUT_NODE || count >= maxOut) continue;
+        ComPtr<IUnknown> object;
+        if (FAILED(node->GetObject(object.ReleaseAndGetAddressOf())) || !object)
+            continue;
+        ComPtr<IStarShimRendererStats2> stats;
+        if (FAILED(object->QueryInterface(
+                IID_IStarShimRendererStats2_Test,
+                (void**)stats.ReleaseAndGetAddressOf())))
+            continue;
+        ComPtr<IUnknown> videoRenderer;
+        out[count].video = SUCCEEDED(object->QueryInterface(
+            IID_IMFVideoRenderer_Test,
+            (void**)videoRenderer.ReleaseAndGetAddressOf()));
+        out[count].stats = stats;
+        count++;
+    }
+    if (teeNodes) *teeNodes = tees;
+    if (transformNodes) *transformNodes = transforms;
+    return count;
+}
+
+// Drain session events for up to timeoutMs, invoking handler per event;
+// returns early when handler returns true.
+bool DrainSessionEvents(IMFMediaSession* session, DWORD timeoutMs,
+                        const std::function<bool(MediaEventType,
+                                                 IMFMediaEvent*)>& handler) {
+    DWORD deadline = GetTickCount() + timeoutMs;
+    while (GetTickCount() < deadline) {
+        ComPtr<IMFMediaEvent> event;
+        if (FAILED(session->GetEvent(MF_EVENT_FLAG_NO_WAIT,
+                                     event.ReleaseAndGetAddressOf()))) {
+            Sleep(10);
+            continue;
+        }
+        MediaEventType type = MEUnknown;
+        event->GetType(&type);
+        if (handler(type, event.p)) return true;
+    }
+    return false;
+}
+HRESULT StartSessionAt(IMFMediaSession* session, LONGLONG pos100ns) {
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_I8;
+    pv.hVal.QuadPart = pos100ns;
+    GUID format = GUID_NULL; // 100 ns units
+    return session->Start(&format, &pv);
+}
+
+// Archive media sink for --tee-test: an IMFMediaSink wrapping
+// IMFSinkWriter (NV12 -> H.264 MKV), counting written samples and
+// finalizing on the end-of-segment marker. This is the kind of foreign
+// sink a tee branch feeds; the shim itself exports no archive sink.
+class CArchiveSink;
+class CArchiveTypeHandler : public IMFMediaTypeHandler {
+    LONG m_ref = 1;
+    ComPtr<IMFMediaType> m_current;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualGUID(riid, IID_IUnknown) ||
+            IsEqualGUID(riid, IID_IMFMediaTypeHandler)) {
+            *ppv = static_cast<IMFMediaTypeHandler*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return (ULONG)InterlockedIncrement(&m_ref);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&m_ref);
+        if (n == 0) delete this;
+        return n;
+    }
+    static bool Acceptable(IMFMediaType* type) {
+        GUID major = GUID_NULL, subtype = GUID_NULL;
+        if (!type || FAILED(type->GetGUID(MF_MT_MAJOR_TYPE, &major)) ||
+            FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)))
+            return false;
+        return IsEqualGUID(major, MFMediaType_Video) &&
+               (IsEqualGUID(subtype, MFVideoFormat_NV12) ||
+                IsEqualGUID(subtype, MFVideoFormat_RGB32));
+    }
+    HRESULT STDMETHODCALLTYPE IsMediaTypeSupported(
+        IMFMediaType* type, IMFMediaType** ppType) override {
+        if (ppType) *ppType = nullptr;
+        return Acceptable(type) ? S_OK : MF_E_INVALIDMEDIATYPE;
+    }
+    HRESULT STDMETHODCALLTYPE GetMediaTypeCount(DWORD* count) override {
+        if (!count) return E_POINTER;
+        *count = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMediaTypeByIndex(DWORD index,
+                                                  IMFMediaType** ppType) override {
+        if (!ppType) return E_POINTER;
+        if (index != 0) return MF_E_NO_MORE_TYPES;
+        ComPtr<IMFMediaType> type = MakeVideoType(MFVideoFormat_NV12, 0, 0, 30, 1);
+        *ppType = type.p;
+        if (*ppType) (*ppType)->AddRef();
+        return *ppType ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE SetCurrentMediaType(IMFMediaType* type) override {
+        if (!Acceptable(type)) return MF_E_INVALIDMEDIATYPE;
+        ComPtr<IMFMediaType> clone;
+        HRESULT hr = MFCreateMediaType(clone.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) return hr;
+        type->CopyAllItems(clone.p);
+        m_current = clone;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentMediaType(IMFMediaType** ppType) override {
+        if (!ppType) return E_POINTER;
+        if (!m_current) return MF_E_NOT_INITIALIZED;
+        *ppType = m_current.p;
+        (*ppType)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMajorType(GUID* major) override {
+        if (!major) return E_POINTER;
+        *major = MFMediaType_Video;
+        return S_OK;
+    }
+    IMFMediaType* Current() { return m_current.p; }
+};
+
+class CArchiveStreamSink : public IMFStreamSink {
+    LONG m_ref = 1;
+    CArchiveSink* m_sink; // weak; sink owns this stream sink
+    ComPtr<IMFMediaEventQueue> m_queue;
+    ComPtr<CArchiveTypeHandler> m_handler;
+public:
+    explicit CArchiveStreamSink(CArchiveSink* sink) : m_sink(sink) {
+        MFCreateMediaEventQueue(m_queue.ReleaseAndGetAddressOf());
+        m_handler = ComPtr<CArchiveTypeHandler>(new CArchiveTypeHandler());
+    }
+    CArchiveTypeHandler* Handler() { return m_handler.p; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualGUID(riid, IID_IUnknown) ||
+            IsEqualGUID(riid, IID_IMFMediaEventGenerator) ||
+            IsEqualGUID(riid, IID_IMFStreamSink)) {
+            *ppv = static_cast<IMFStreamSink*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return (ULONG)InterlockedIncrement(&m_ref);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&m_ref);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetEvent(DWORD flags,
+                                       IMFMediaEvent** ppEvent) override {
+        return m_queue->GetEvent(flags, ppEvent);
+    }
+    HRESULT STDMETHODCALLTYPE BeginGetEvent(IMFAsyncCallback* callback,
+                                            IUnknown* state) override {
+        return m_queue->BeginGetEvent(callback, state);
+    }
+    HRESULT STDMETHODCALLTYPE EndGetEvent(IMFAsyncResult* result,
+                                          IMFMediaEvent** ppEvent) override {
+        return m_queue->EndGetEvent(result, ppEvent);
+    }
+    HRESULT STDMETHODCALLTYPE QueueEvent(MediaEventType type, REFGUID extended,
+                                         HRESULT status,
+                                         const PROPVARIANT* value) override {
+        return m_queue->QueueEventParamVar(type, extended, status, value);
+    }
+    HRESULT STDMETHODCALLTYPE GetMediaSink(IMFMediaSink** ppSink) override;
+    HRESULT STDMETHODCALLTYPE GetIdentifier(DWORD* id) override {
+        if (!id) return E_POINTER;
+        *id = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMediaTypeHandler(
+        IMFMediaTypeHandler** ppHandler) override {
+        if (!ppHandler) return E_POINTER;
+        *ppHandler = m_handler.p;
+        (*ppHandler)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ProcessSample(IMFSample* sample) override;
+    HRESULT STDMETHODCALLTYPE PlaceMarker(MFSTREAMSINK_MARKER_TYPE type,
+                                          const PROPVARIANT*,
+                                          const PROPVARIANT*) override;
+    HRESULT STDMETHODCALLTYPE Flush() override { return S_OK; }
+};
+
+class CArchiveSink : public IMFMediaSink {
+    LONG m_ref = 1;
+    std::wstring m_path;
+    ComPtr<CArchiveStreamSink> m_streamSink;
+    ComPtr<IMFSinkWriter> m_writer;
+    DWORD m_streamIndex = 0;
+    bool m_finalized = false;
+    std::mutex m_lock;
+public:
+    std::atomic<UINT64> written{0};
+    explicit CArchiveSink(std::wstring path) : m_path(std::move(path)) {
+        m_streamSink = ComPtr<CArchiveStreamSink>(new CArchiveStreamSink(this));
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualGUID(riid, IID_IUnknown) ||
+            IsEqualGUID(riid, IID_IMFMediaSink)) {
+            *ppv = static_cast<IMFMediaSink*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return (ULONG)InterlockedIncrement(&m_ref);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&m_ref);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT Write(IMFSample* sample) {
+        std::lock_guard<std::mutex> lock_(m_lock);
+        if (m_finalized) return MF_E_INVALIDREQUEST;
+        if (!m_writer) {
+            IMFMediaType* input = m_streamSink->Handler()->Current();
+            if (!input) return MF_E_NOT_INITIALIZED;
+            UINT64 frameSize = 0, frameRate = 0;
+            input->GetUINT64(MF_MT_FRAME_SIZE, &frameSize);
+            input->GetUINT64(MF_MT_FRAME_RATE, &frameRate);
+            UINT32 w = (UINT32)(frameSize >> 32), h = (UINT32)frameSize;
+            UINT32 fpsNum = (UINT32)(frameRate >> 32);
+            UINT32 fpsDen = (UINT32)frameRate;
+            if (!w) w = 640;
+            if (!h) h = 360;
+            if (!fpsNum || !fpsDen) { fpsNum = 30; fpsDen = 1; }
+            HRESULT hr = MFCreateSinkWriterFromURL(
+                m_path.c_str(), nullptr, nullptr,
+                m_writer.ReleaseAndGetAddressOf());
+            if (FAILED(hr)) return hr;
+            ComPtr<IMFMediaType> target =
+                MakeVideoType(FourccGuid('H', '2', '6', '4'), w, h, fpsNum, fpsDen);
+            target->SetUINT32(MF_MT_AVG_BITRATE, 2000000);
+            hr = m_writer->AddStream(target.p, &m_streamIndex);
+            if (SUCCEEDED(hr))
+                hr = m_writer->SetInputMediaType(m_streamIndex, input, nullptr);
+            if (SUCCEEDED(hr)) hr = m_writer->BeginWriting();
+            if (FAILED(hr)) return hr;
+        }
+        HRESULT hr = m_writer->WriteSample(m_streamIndex, sample);
+        if (SUCCEEDED(hr)) written++;
+        return hr;
+    }
+    HRESULT Finalize() {
+        std::lock_guard<std::mutex> lock_(m_lock);
+        if (m_finalized) return S_OK;
+        m_finalized = true;
+        if (m_writer) return m_writer->Finalize();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCharacteristics(DWORD* characteristics) override {
+        if (!characteristics) return E_POINTER;
+        *characteristics = MEDIASINK_FIXED_STREAMS;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE AddStreamSink(DWORD, IMFMediaType*,
+                                            IMFStreamSink** ppStreamSink) override {
+        return GetStreamSinkByIndex(0, ppStreamSink);
+    }
+    HRESULT STDMETHODCALLTYPE RemoveStreamSink(DWORD) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetStreamSinkCount(DWORD* count) override {
+        if (!count) return E_POINTER;
+        *count = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStreamSinkByIndex(
+        DWORD index, IMFStreamSink** ppStreamSink) override {
+        if (!ppStreamSink) return E_POINTER;
+        if (index != 0) return MF_E_INVALIDSTREAMNUMBER;
+        *ppStreamSink = m_streamSink.p;
+        (*ppStreamSink)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStreamSinkById(
+        DWORD id, IMFStreamSink** ppStreamSink) override {
+        return GetStreamSinkByIndex(id, ppStreamSink);
+    }
+    HRESULT STDMETHODCALLTYPE SetPresentationClock(IMFPresentationClock*) override {
+        return S_OK; // archive sink is not clock-paced
+    }
+    HRESULT STDMETHODCALLTYPE GetPresentationClock(
+        IMFPresentationClock** ppClock) override {
+        if (!ppClock) return E_POINTER;
+        *ppClock = nullptr;
+        return MF_E_NOT_INITIALIZED;
+    }
+    HRESULT STDMETHODCALLTYPE Shutdown() override { return Finalize(); }
+};
+HRESULT STDMETHODCALLTYPE CArchiveStreamSink::GetMediaSink(
+    IMFMediaSink** ppSink) {
+    if (!ppSink) return E_POINTER;
+    *ppSink = static_cast<IMFMediaSink*>(m_sink);
+    (*ppSink)->AddRef();
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE CArchiveStreamSink::ProcessSample(IMFSample* sample) {
+    if (!sample) return E_POINTER;
+    return m_sink->Write(sample);
+}
+HRESULT STDMETHODCALLTYPE CArchiveStreamSink::PlaceMarker(
+    MFSTREAMSINK_MARKER_TYPE type, const PROPVARIANT*, const PROPVARIANT*) {
+    if (type == MFSTREAMSINK_MARKER_ENDOFSEGMENT) return m_sink->Finalize();
+    return S_OK;
+}
+
+int RunTeeTest(const wchar_t* url) {
+    int fails = 0;
+    ComPtr<IMFMediaSource> source;
+    ComPtr<IMFPresentationDescriptor> pd;
+    if (!OpenMediaSource(url, source, pd)) {
+        printf("tee-test FAIL: open source\n");
+        return 1;
+    }
+    ComPtr<IMFActivate> evrActivate, sarActivate;
+    MFCreateVideoRendererActivate(nullptr, evrActivate.ReleaseAndGetAddressOf());
+    MFCreateAudioRendererActivate(sarActivate.ReleaseAndGetAddressOf());
+    std::wstring mkvPath = SinkTestPath(url, L"_tee.mkv");
+    DeleteFileW(mkvPath.c_str());
+    ComPtr<CArchiveSink> archive(new CArchiveSink(mkvPath));
+    ComPtr<IMFTopology> topology;
+    HRESULT hr = BuildAvTopology(source.p, pd.p, evrActivate.p, sarActivate.p,
+                                 static_cast<IMFMediaSink*>(archive.p), true,
+                                 topology.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("tee-test FAIL: build topology 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFMediaSession> session;
+    hr = MFCreateMediaSession(nullptr, session.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) hr = session->SetTopology(0, topology.p);
+    if (FAILED(hr)) {
+        printf("tee-test FAIL: SetTopology 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    RendererInfo renderers[8];
+    int teeNodes = 0, transformNodes = 0;
+    int rendererCount = CollectRenderers(session.p, renderers, 8, &teeNodes,
+                                         &transformNodes);
+    printf("tee-test full topology: %d tee, %d transform node(s), %d "
+           "renderer(s)\n", teeNodes, transformNodes, rendererCount);
+    if (teeNodes != 1) { printf("tee-test FAIL: tee node missing\n"); fails++; }
+    hr = StartSessionAt(session.p, 0);
+    if (FAILED(hr)) {
+        printf("tee-test FAIL: Start 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    bool sawEnded = DrainSessionEvents(
+        session.p, 90000, [](MediaEventType type, IMFMediaEvent*) {
+            printf("tee-test event: %d\n", (int)type);
+            return type == MESessionEnded;
+        });
+    if (!sawEnded) { printf("tee-test FAIL: no MESessionEnded\n"); fails++; }
+    // Let the EVR present its queued tail frames.
+    UINT64 videoPresented = 0, audioPresented = 0;
+    for (int wait = 0; wait < 40; wait++) {
+        UINT64 before = videoPresented;
+        videoPresented = audioPresented = 0;
+        for (int i = 0; i < rendererCount; i++) {
+            UINT64 presented = renderers[i].stats->GetPresentedCount();
+            if (renderers[i].video) videoPresented += presented;
+            else audioPresented += presented;
+        }
+        if (wait > 0 && videoPresented == before) break;
+        Sleep(250);
+    }
+    UINT64 sinkWritten = archive->written.load();
+    printf("tee-test presented: video=%llu audio=%llu archive-sink=%llu\n",
+           (unsigned long long)videoPresented,
+           (unsigned long long)audioPresented,
+           (unsigned long long)sinkWritten);
+    if (videoPresented < 100) {
+        printf("tee-test FAIL: video presented < 100\n"); fails++;
+    }
+    if (sinkWritten < videoPresented || sinkWritten < 100) {
+        printf("tee-test FAIL: archive sink samples < presented\n"); fails++;
+    }
+    session->Stop();
+    session->Close();
+    session->Shutdown();
+    source->Shutdown();
+    int reopened = VerifyWrittenFile(mkvPath.c_str(), "tee-mkv");
+    printf("tee-test mkv re-opened samples=%d\n", reopened);
+    if (reopened < 100) {
+        printf("tee-test FAIL: MKV re-open samples < 100\n"); fails++;
+    }
+    DeleteFileW(mkvPath.c_str());
+    printf("tee-test %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
+int RunSequencerTest(const wchar_t* url) {
+    int fails = 0;
+    ComPtr<IMFMediaSource> source1, source2;
+    ComPtr<IMFPresentationDescriptor> pd1, pd2;
+    if (!OpenMediaSource(url, source1, pd1) ||
+        !OpenMediaSource(url, source2, pd2)) {
+        printf("sequencer-test FAIL: open sources\n");
+        return 1;
+    }
+    // Same renderer activates for both segments: sinks are reused across
+    // the transition and presented counts accumulate.
+    ComPtr<IMFActivate> evrActivate, sarActivate;
+    MFCreateVideoRendererActivate(nullptr, evrActivate.ReleaseAndGetAddressOf());
+    MFCreateAudioRendererActivate(sarActivate.ReleaseAndGetAddressOf());
+    ComPtr<IMFTopology> topo1, topo2, topo2b;
+    HRESULT hr = BuildAvTopology(source1.p, pd1.p, evrActivate.p,
+                                 sarActivate.p, nullptr, false,
+                                 topo1.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = BuildAvTopology(source2.p, pd2.p, evrActivate.p, sarActivate.p,
+                             nullptr, false, topo2.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = BuildAvTopology(source2.p, pd2.p, evrActivate.p, sarActivate.p,
+                             nullptr, false, topo2b.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: build topologies 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFSequencerSource> sequencer;
+    hr = MFCreateSequencerSource(nullptr, sequencer.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !sequencer) {
+        printf("sequencer-test FAIL: MFCreateSequencerSource 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    DWORD id1 = 0, id2 = 0;
+    hr = sequencer->AppendTopology(topo1.p, 0, &id1);
+    if (SUCCEEDED(hr))
+        hr = sequencer->AppendTopology(topo2.p, SequencerTopologyFlags_Last,
+                                       &id2);
+    printf("sequencer-test segments: id1=%lu id2=%lu append hr=0x%08lX\n",
+           (unsigned long)id1, (unsigned long)id2, (unsigned long)hr);
+    if (FAILED(hr) || !id1 || !id2 || id1 == id2) fails++;
+    // Exercise UpdateTopology / GetPresentationContext / DeleteTopology.
+    hr = sequencer->UpdateTopology(id2, topo2b.p);
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: UpdateTopology 0x%08lX\n",
+               (unsigned long)hr);
+        fails++;
+    }
+    DWORD contextId = 0;
+    ComPtr<IMFTopology> contextTopo;
+    hr = sequencer->GetPresentationContext(
+        pd1.p, &contextId, contextTopo.ReleaseAndGetAddressOf());
+    printf("sequencer-test presentation context: id=%lu hr=0x%08lX\n",
+           (unsigned long)contextId, (unsigned long)hr);
+    if (FAILED(hr) || contextId != id1) fails++;
+    if (SUCCEEDED(sequencer->DeleteTopology(9999))) {
+        printf("sequencer-test FAIL: DeleteTopology(bogus) succeeded\n");
+        fails++;
+    }
+    ComPtr<IMFMediaSource> sequencerAsSource;
+    if (FAILED(sequencer->QueryInterface(
+            IID_IMFMediaSource,
+            (void**)sequencerAsSource.ReleaseAndGetAddressOf()))) {
+        printf("sequencer-test FAIL: sequencer is not IMFMediaSource\n");
+        fails++;
+    }
+    ComPtr<IMFMediaSourceTopologyProvider> provider;
+    hr = sequencer->QueryInterface(
+        IID_IMFMediaSourceTopologyProvider_Test,
+        (void**)provider.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: no topology provider 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFTopology> firstTopo;
+    hr = provider->GetMediaSourceTopology(
+        pd1.p, firstTopo.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: GetMediaSourceTopology 0x%08lX\n",
+               (unsigned long)hr);
+        return 1;
+    }
+    ComPtr<IMFMediaSession> session;
+    hr = MFCreateMediaSession(nullptr, session.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) hr = session->SetTopology(0, firstTopo.p);
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: SetTopology 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    RendererInfo renderers[8];
+    int rendererCount = CollectRenderers(session.p, renderers, 8);
+    hr = StartSessionAt(session.p, 0);
+    if (FAILED(hr)) {
+        printf("sequencer-test FAIL: Start 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    int startedCount = 0, newPresentationCount = 0;
+    int statusStarted = 0, statusEnded = 0;
+    bool sawEnded = DrainSessionEvents(
+        session.p, 120000,
+        [&](MediaEventType type, IMFMediaEvent* event) {
+            printf("sequencer-test event: %d\n", (int)type);
+            if (type == MESessionStarted) startedCount++;
+            if (type == MESessionTopologyStatus) {
+                PROPVARIANT pv; PropVariantInit(&pv);
+                if (SUCCEEDED(event->GetValue(&pv)) && pv.vt == VT_UI4) {
+                    printf("sequencer-test topology status: %lu\n",
+                           (unsigned long)pv.ulVal);
+                    if (pv.ulVal == 200) statusStarted++;
+                    if (pv.ulVal == 500) statusEnded++;
+                }
+                PropVariantClear(&pv);
+            }
+            if (type == MENewPresentation) {
+                newPresentationCount++;
+                PROPVARIANT pv; PropVariantInit(&pv);
+                if (SUCCEEDED(event->GetValue(&pv)) && pv.vt == VT_UNKNOWN &&
+                    pv.punkVal) {
+                    ComPtr<IMFPresentationDescriptor> nextPd;
+                    if (SUCCEEDED(pv.punkVal->QueryInterface(
+                            IID_IMFPresentationDescriptor,
+                            (void**)nextPd.ReleaseAndGetAddressOf()))) {
+                        ComPtr<IMFTopology> nextTopo;
+                        HRESULT h = provider->GetMediaSourceTopology(
+                            nextPd.p, nextTopo.ReleaseAndGetAddressOf());
+                        if (SUCCEEDED(h))
+                            h = session->SetTopology(0, nextTopo.p);
+                        printf("sequencer-test queued next segment "
+                               "hr=0x%08lX\n", (unsigned long)h);
+                        if (FAILED(h)) fails++;
+                    }
+                }
+                PropVariantClear(&pv);
+            }
+            if (type == MEError) fails++;
+            return type == MESessionEnded;
+        });
+    if (!sawEnded) {
+        printf("sequencer-test FAIL: no MESessionEnded\n"); fails++;
+    }
+    UINT64 videoPresented = 0, audioPresented = 0;
+    for (int wait = 0; wait < 40; wait++) {
+        UINT64 before = videoPresented;
+        videoPresented = audioPresented = 0;
+        for (int i = 0; i < rendererCount; i++) {
+            UINT64 presented = renderers[i].stats->GetPresentedCount();
+            if (renderers[i].video) videoPresented += presented;
+            else audioPresented += presented;
+        }
+        if (wait > 0 && videoPresented == before) break;
+        Sleep(250);
+    }
+    printf("sequencer-test started=%d newPresentation=%d statusStarted=%d "
+           "statusEnded=%d presented: video=%llu audio=%llu\n",
+           startedCount, newPresentationCount, statusStarted, statusEnded,
+           (unsigned long long)videoPresented,
+           (unsigned long long)audioPresented);
+    if (startedCount < 2) {
+        printf("sequencer-test FAIL: MESessionStarted < 2\n"); fails++;
+    }
+    if (newPresentationCount < 1) {
+        printf("sequencer-test FAIL: no MENewPresentation\n"); fails++;
+    }
+    if (statusStarted < 2 || statusEnded < 1) {
+        printf("sequencer-test FAIL: topology status per segment missing\n");
+        fails++;
+    }
+    // Two 5 s clips: roughly twice the single-clip presented counts
+    // (session-test: ~140 video / ~212 audio).
+    if (videoPresented < 220) {
+        printf("sequencer-test FAIL: video presented < 220 (two clips)\n");
+        fails++;
+    }
+    if (audioPresented < 340) {
+        printf("sequencer-test FAIL: audio presented < 340 (two clips)\n");
+        fails++;
+    }
+    session->Stop();
+    session->Close();
+    session->Shutdown();
+    if (sequencerAsSource) sequencerAsSource->Shutdown();
+    printf("sequencer-test %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
+int RunScrubTest(const wchar_t* url) {
+    int fails = 0;
+    ComPtr<IMFMediaSource> source;
+    ComPtr<IMFPresentationDescriptor> pd;
+    if (!OpenMediaSource(url, source, pd)) {
+        printf("scrub-test FAIL: open source\n");
+        return 1;
+    }
+    UINT64 duration = 0;
+    pd->GetUINT64(MF_PD_DURATION, &duration);
+    printf("scrub-test duration: %.3f s\n", (double)duration / 10000000.0);
+    ComPtr<IMFActivate> evrActivate, sarActivate;
+    MFCreateVideoRendererActivate(nullptr, evrActivate.ReleaseAndGetAddressOf());
+    MFCreateAudioRendererActivate(sarActivate.ReleaseAndGetAddressOf());
+    ComPtr<IMFTopology> topology;
+    HRESULT hr = BuildAvTopology(source.p, pd.p, evrActivate.p, sarActivate.p,
+                                 nullptr, false,
+                                 topology.ReleaseAndGetAddressOf());
+    ComPtr<IMFMediaSession> session;
+    if (SUCCEEDED(hr))
+        hr = MFCreateMediaSession(nullptr, session.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) hr = session->SetTopology(0, topology.p);
+    if (FAILED(hr)) {
+        printf("scrub-test FAIL: setup 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    RendererInfo renderers[8];
+    int rendererCount = CollectRenderers(session.p, renderers, 8);
+    IStarShimRendererStats2* videoStats = nullptr;
+    for (int i = 0; i < rendererCount; i++)
+        if (renderers[i].video) videoStats = renderers[i].stats.p;
+    if (!videoStats) {
+        printf("scrub-test FAIL: no video renderer stats\n");
+        return 1;
+    }
+    ComPtr<IMFRateControl> rateControl;
+    ComPtr<IMFRateSupport> rateSupport;
+    hr = MFGetService(session.p, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl,
+                      (void**)rateControl.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr))
+        hr = MFGetService(session.p, MF_RATE_CONTROL_SERVICE,
+                          IID_IMFRateSupport,
+                          (void**)rateSupport.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        printf("scrub-test FAIL: rate service 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    float nearest = 0, slowest = 0, fastest = 0;
+    HRESULT hrScrub = rateSupport->IsRateSupported(TRUE, 0.0f, &nearest);
+    HRESULT hrNoThin = rateSupport->IsRateSupported(FALSE, 0.0f, &nearest);
+    rateSupport->GetSlowestRate(MFRATE_FORWARD, TRUE, &slowest);
+    rateSupport->GetFastestRate(MFRATE_REVERSE, TRUE, &fastest);
+    printf("scrub-test rate support: scrub(thin,0)=0x%08lX noThin(0)=0x%08lX "
+           "slowestFwdThin=%.2f fastestReverse=%.2f\n",
+           (unsigned long)hrScrub, (unsigned long)hrNoThin, slowest, fastest);
+    if (FAILED(hrScrub) || SUCCEEDED(hrNoThin) || slowest != 0.0f ||
+        fastest != -4.0f)
+        fails++;
+
+    hr = StartSessionAt(session.p, 0);
+    if (FAILED(hr)) {
+        printf("scrub-test FAIL: Start 0x%08lX\n", (unsigned long)hr);
+        return 1;
+    }
+    // Play until some frames are presented.
+    DWORD deadline = GetTickCount() + 10000;
+    while (videoStats->GetPresentedCount() < 20 &&
+           GetTickCount() < deadline) {
+        DrainSessionEvents(session.p, 100,
+                           [](MediaEventType, IMFMediaEvent*) { return false; });
+    }
+    printf("scrub-test playing: presented=%llu last=%.3f s\n",
+           (unsigned long long)videoStats->GetPresentedCount(),
+           (double)videoStats->GetLastPresentedTime() / 10000000.0);
+    if (videoStats->GetPresentedCount() < 20) fails++;
+
+    auto scrubTo = [&](LONGLONG pos, const char* label) -> bool {
+        UINT64 before = videoStats->GetPresentedCount();
+        HRESULT h = StartSessionAt(session.p, pos);
+        if (FAILED(h)) {
+            printf("scrub-test FAIL: %s Start 0x%08lX\n", label,
+                   (unsigned long)h);
+            return false;
+        }
+        bool complete = DrainSessionEvents(
+            session.p, 15000, [](MediaEventType type, IMFMediaEvent*) {
+                return type == MESessionScrubSampleComplete;
+            });
+        Sleep(250); // let the EVR present the scrub frame
+        UINT64 after = videoStats->GetPresentedCount();
+        double last = (double)videoStats->GetLastPresentedTime() / 10000000.0;
+        printf("scrub-test %s: target=%.3f s last=%.3f s presented "
+               "%llu->%llu complete=%d\n", label, (double)pos / 10000000.0,
+               last, (unsigned long long)before,
+               (unsigned long long)after, complete ? 1 : 0);
+        return complete;
+    };
+
+    hr = rateControl->SetRate(TRUE, 0.0f);
+    if (FAILED(hr)) {
+        printf("scrub-test FAIL: SetRate(0) 0x%08lX\n", (unsigned long)hr);
+        fails++;
+    }
+    DrainSessionEvents(session.p, 200,
+                       [](MediaEventType, IMFMediaEvent*) { return false; });
+    LONGLONG midpoint = duration ? (LONGLONG)(duration / 2) : 25000000;
+    if (!scrubTo(midpoint, "seek-midpoint")) fails++;
+    double lastMid = (double)videoStats->GetLastPresentedTime() / 10000000.0;
+    double midSec = (double)midpoint / 10000000.0;
+    if (lastMid < midSec - 0.25 || lastMid > midSec + 0.25) {
+        printf("scrub-test FAIL: midpoint timestamp jump inaccurate\n");
+        fails++;
+    }
+    const LONGLONG frameDur = 10000000 / 30;
+    for (int i = 1; i <= 3; i++)
+        if (!scrubTo(midpoint + i * frameDur, "scrub-fwd-step")) fails++;
+    double lastFwd = (double)videoStats->GetLastPresentedTime() / 10000000.0;
+    for (int i = 2; i >= 0; i--)
+        if (!scrubTo(midpoint + i * frameDur, "scrub-back-step")) fails++;
+    double lastBack = (double)videoStats->GetLastPresentedTime() / 10000000.0;
+    printf("scrub-test steps: fwd last=%.3f back last=%.3f\n", lastFwd,
+           lastBack);
+    if (!(lastBack < lastFwd - 0.05)) {
+        printf("scrub-test FAIL: scrub-back did not move timestamp back\n");
+        fails++;
+    }
+    // Reverse stepping (seek-back + frame cache).
+    double beforeReverse = lastBack;
+    hr = rateControl->SetRate(TRUE, -2.0f);
+    if (FAILED(hr)) {
+        printf("scrub-test FAIL: SetRate(-2) 0x%08lX\n", (unsigned long)hr);
+        fails++;
+    }
+    DrainSessionEvents(session.p, 2000,
+                       [](MediaEventType, IMFMediaEvent*) { return false; });
+    double afterReverse =
+        (double)videoStats->GetLastPresentedTime() / 10000000.0;
+    printf("scrub-test reverse: last %.3f -> %.3f s presented=%llu\n",
+           beforeReverse, afterReverse,
+           (unsigned long long)videoStats->GetPresentedCount());
+    if (!(afterReverse < beforeReverse - 0.2)) {
+        printf("scrub-test FAIL: reverse did not move timestamp back\n");
+        fails++;
+    }
+    // Resume forward, then seek while playing, then thinned fast-forward.
+    UINT64 beforeResume = videoStats->GetPresentedCount();
+    hr = rateControl->SetRate(FALSE, 1.0f);
+    if (FAILED(hr)) fails++;
+    deadline = GetTickCount() + 5000;
+    while (videoStats->GetPresentedCount() < beforeResume + 10 &&
+           GetTickCount() < deadline)
+        DrainSessionEvents(session.p, 100,
+                           [](MediaEventType, IMFMediaEvent*) { return false; });
+    printf("scrub-test resumed: presented %llu -> %llu last=%.3f s\n",
+           (unsigned long long)beforeResume,
+           (unsigned long long)videoStats->GetPresentedCount(),
+           (double)videoStats->GetLastPresentedTime() / 10000000.0);
+    if (videoStats->GetPresentedCount() < beforeResume + 10) fails++;
+
+    LONGLONG seekPos = duration ? (LONGLONG)(duration * 84 / 100) : 42000000;
+    hr = StartSessionAt(session.p, seekPos);
+    if (FAILED(hr)) fails++;
+    deadline = GetTickCount() + 5000;
+    while ((double)videoStats->GetLastPresentedTime() / 10000000.0 <
+               (double)seekPos / 10000000.0 - 0.2 &&
+           GetTickCount() < deadline)
+        DrainSessionEvents(session.p, 100,
+                           [](MediaEventType, IMFMediaEvent*) { return false; });
+    printf("scrub-test seek-while-playing: target=%.3f last=%.3f s\n",
+           (double)seekPos / 10000000.0,
+           (double)videoStats->GetLastPresentedTime() / 10000000.0);
+    if ((double)videoStats->GetLastPresentedTime() / 10000000.0 <
+        (double)seekPos / 10000000.0 - 0.25)
+        fails++;
+
+    hr = rateControl->SetRate(TRUE, 4.0f);
+    if (FAILED(hr)) fails++;
+    bool sawEnded = DrainSessionEvents(
+        session.p, 30000, [](MediaEventType type, IMFMediaEvent*) {
+            return type == MESessionEnded;
+        });
+    printf("scrub-test thin-4x ended=%d presented=%llu dropped=%llu\n",
+           sawEnded ? 1 : 0,
+           (unsigned long long)videoStats->GetPresentedCount(),
+           (unsigned long long)videoStats->GetDroppedCount());
+    if (!sawEnded) fails++;
+    session->Stop();
+    session->Close();
+    session->Shutdown();
+    source->Shutdown();
+    printf("scrub-test %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
 int RunSessionTest(const wchar_t* url) {
     int fails = 0;
     ComPtr<IMFSourceResolver> resolver;
@@ -641,11 +1602,17 @@ int wmain(int argc, wchar_t** argv) {
     bool sinkTest = false;
     bool sessionTest = false;
     bool captureTest = false;
+    bool teeTest = false;
+    bool sequencerTest = false;
+    bool scrubTest = false;
     for (int i = 2; i < argc; i++) {
         if (wcscmp(argv[i], L"--decode") == 0) decode = true;
         else if (wcscmp(argv[i], L"--sink-test") == 0) sinkTest = true;
         else if (wcscmp(argv[i], L"--session-test") == 0) sessionTest = true;
         else if (wcscmp(argv[i], L"--capture-test") == 0) captureTest = true;
+        else if (wcscmp(argv[i], L"--tee-test") == 0) teeTest = true;
+        else if (wcscmp(argv[i], L"--sequencer-test") == 0) sequencerTest = true;
+        else if (wcscmp(argv[i], L"--scrub-test") == 0) scrubTest = true;
         else maxSamples = _wtoi(argv[i]);
     }
     if (maxSamples <= 0) maxSamples = 20;
@@ -656,6 +1623,14 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
+    if (teeTest || sequencerTest || scrubTest) {
+        int sliceFails = 0;
+        if (teeTest) sliceFails += RunTeeTest(url);
+        if (sequencerTest) sliceFails += RunSequencerTest(url);
+        if (scrubTest) sliceFails += RunScrubTest(url);
+        MFShutdown();
+        return sliceFails == 0 ? 0 : 1;
+    }
     if (captureTest && !sessionTest) {
         int captureFails = RunCaptureTest();
         MFShutdown();

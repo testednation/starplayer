@@ -361,6 +361,120 @@ static bool TiffMultipageTest() {
     return ok;
 }
 
+static bool JxlAnimationTest() {
+    if (!StarWicEncoderFormatAvailableByName("jxl")) {
+        Report("wic-jxl-animation-roundtrip", false, true);
+        return true;
+    }
+    // Large enough that the jpegxl_anim demuxer can probe it (tiny
+    // animations fall back to direct codec decode without delays).
+    const UINT W = 256, H = 192;
+    const int delays[3] = {200, 500, 1000};
+    const uint8_t base[3][3] = {{200, 30, 30}, {30, 200, 30}, {30, 30, 200}};
+    IStream* stream = SHCreateMemStream(nullptr, 0);
+    bool ok = false;
+    {
+        CStarWicEncoder enc; GUID c = GUID_NULL;
+        StarWicContainerFormatForName("jxl", &c);
+        ok = SUCCEEDED(enc.Initialize(stream, WICBitmapEncoderNoCache)) &&
+             SUCCEEDED(enc.SetContainerFormat(c));
+        for (int i = 0; ok && i < 3; i++) {
+            IWICBitmapFrameEncode* fr = nullptr; IPropertyBag2* pr = nullptr;
+            ok = SUCCEEDED(enc.CreateNewFrame(&fr, &pr)) && fr && pr;
+            if (!ok) break;
+            auto setProp = [&](const wchar_t* name, VARIANT& v) {
+                PROPBAG2 bag = {};
+                bag.dwType = PROPBAG2_TYPE_DATA;
+                bag.vt = v.vt;
+                bag.pstrName = const_cast<LPOLESTR>(name);
+                pr->Write(1, &bag, &v);
+            };
+            VARIANT v; VariantInit(&v);
+            v.vt = VT_I4; v.lVal = delays[i]; setProp(L"FrameDelay", v);
+            v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE; setProp(L"Lossless", v);
+            if (i == 0) { v.vt = VT_I4; v.lVal = 3; setProp(L"LoopCount", v); }
+            fr->Initialize(pr); fr->SetSize(W, H);
+            WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+            fr->SetPixelFormat(&pf);
+            std::vector<uint8_t> bgra(W * H * 4);
+            uint32_t lcg = 0x1234567u + (uint32_t)i * 0x9E3779B9u;
+            for (UINT y = 0; y < H; y++) for (UINT x = 0; x < W; x++) {
+                uint8_t* p = &bgra[(y * W + x) * 4];
+                lcg = lcg * 1664525u + 1013904223u;
+                int noise = (int)((lcg >> 24) & 0x3F) - 32;
+                auto clamp = [](int v) {
+                    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+                };
+                p[0] = clamp(base[i][2] / 2 + (int)x / 4 + noise); // B
+                p[1] = clamp(base[i][1] / 2 + (int)y / 4 + noise); // G
+                p[2] = clamp(base[i][0] + noise);                  // R
+                p[3] = 255;
+            }
+            ok = SUCCEEDED(fr->WritePixels(H, W * 4, (UINT)bgra.size(),
+                                           bgra.data())) &&
+                 SUCCEEDED(fr->Commit());
+            fr->Release(); pr->Release();
+        }
+        ok = ok && SUCCEEDED(enc.Commit());
+    }
+    if (ok) {
+        STATSTG st = {}; stream->Stat(&st, STATFLAG_NONAME);
+        printf("  jxl-anim encoded=%lld\n", (long long)st.cbSize.QuadPart);
+        LARGE_INTEGER zero = {}; stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        CStarWicDecoder dec; UINT count = 0;
+        ok = SUCCEEDED(dec.Initialize(stream, WICDecodeMetadataCacheOnDemand)) &&
+             SUCCEEDED(dec.GetFrameCount(&count)) && count == 3;
+        printf("  jxl-anim frames=%u\n", count);
+        // FFmpeg libjxl_anim: last frame repeats the previous delay.
+        const int expectDelay[3] = {200, 500, 500};
+        for (int i = 0; ok && i < 3; i++) {
+            IWICBitmapFrameDecode* df = nullptr;
+            UINT dw = 0, dh = 0;
+            ok = SUCCEEDED(dec.GetFrame(i, &df)) && df &&
+                 SUCCEEDED(df->GetSize(&dw, &dh)) && dw == W && dh == H;
+            if (ok) {
+                std::vector<uint8_t> px(W * H * 4);
+                ok = SUCCEEDED(df->CopyPixels(nullptr, W * 4,
+                                              (UINT)px.size(), px.data()));
+                const uint8_t* center = &px[((size_t)(H / 2) * W + W / 2) * 4];
+                printf("  jxl-anim frame%d center BGRA=%d,%d,%d,%d\n", i,
+                       center[0], center[1], center[2], center[3]);
+                // Dominant channel must match the frame's base color
+                // (BGRA order: frame0 red, frame1 green, frame2 blue).
+                int dom = 2 - i;
+                ok = center[dom] > center[(dom + 1) % 3] + 40 &&
+                     center[dom] > center[(dom + 2) % 3] + 40;
+            }
+            IWICMetadataQueryReader* reader = nullptr;
+            if (ok && SUCCEEDED(df->GetMetadataQueryReader(&reader)) && reader) {
+                PROPVARIANT v; PropVariantInit(&v);
+                bool hasDelay =
+                    SUCCEEDED(reader->GetMetadataByName(L"FrameDelay", &v)) &&
+                    v.vt == VT_LPWSTR && v.pwszVal &&
+                    wcstol(v.pwszVal, nullptr, 10) == expectDelay[i];
+                printf("  jxl-anim frame%d delay=%ls expect=%d\n", i,
+                       (v.vt == VT_LPWSTR && v.pwszVal) ? v.pwszVal : L"-",
+                       expectDelay[i]);
+                PropVariantClear(&v);
+                PropVariantInit(&v);
+                bool hasLoop =
+                    SUCCEEDED(reader->GetMetadataByName(L"LoopCount", &v)) &&
+                    v.vt == VT_LPWSTR && v.pwszVal &&
+                    wcstol(v.pwszVal, nullptr, 10) == 3;
+                printf("  jxl-anim frame%d loop=%ls\n", i,
+                       (v.vt == VT_LPWSTR && v.pwszVal) ? v.pwszVal : L"-");
+                PropVariantClear(&v);
+                ok = hasDelay && hasLoop;
+                reader->Release();
+            } else ok = false;
+            if (df) df->Release();
+        }
+    }
+    stream->Release();
+    Report("wic-jxl-animation-roundtrip", ok);
+    return ok;
+}
+
 static bool PerCodecMftTest() {
     int count = 0; const StarMftFamily* fams = StarMftFamilies(count);
     int avail = 0;
@@ -405,6 +519,7 @@ int main() {
     SvgPdfTest();
     MetadataRoundTripTest();
     TiffMultipageTest();
+    JxlAnimationTest();
     PerCodecMftTest();
     { std::wstring r; bool ok = StarHardwareSelfTest(r); printf("%ls\n", r.c_str()); Report("hw-mft-async-sinks", ok); }
     { std::wstring r; bool ok = StarSvgPdf29SelfTest(r); printf("%ls\n", r.c_str()); Report("svg-pdf-font-filters", ok); }
