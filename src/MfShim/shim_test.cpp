@@ -47,6 +47,49 @@
 static const GUID GUID_NULL = { 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0} };
 #endif
 
+// COM interfaces implemented OUTSIDE this translation unit (in the shim
+// DLLs) must have external linkage -- do NOT move these into the anonymous
+// namespace below. With internal linkage GCC is entitled to assume every
+// derivation is visible in this TU ("derivations known"); since the only
+// visible derivations leave these methods pure, -O2/-O3 devirtualization
+// replaces calls such as GetPresentedCount()/AppendTopology() with a
+// direct call to __cxa_pure_virtual (a weak undefined symbol here, so the
+// call jumps to address 0 and crashes). That was the -O3 session-test
+// crash that pinned releases to -O1. External linkage makes the compiler
+// keep the ordinary vtable call, as COM requires.
+// StarPlayer shim-private renderer stats (src/MfShim/mf_session.h):
+// {9B4E2A11-7C3F-4D88-A612-3E91F0B4C811} / ...C812 for v2.
+struct IStarShimRendererStats : IUnknown {
+    virtual UINT64 STDMETHODCALLTYPE GetPresentedCount() = 0;
+    virtual UINT64 STDMETHODCALLTYPE GetDroppedCount() = 0;
+    virtual BOOL STDMETHODCALLTYPE IsNullRenderer() = 0;
+};
+struct IStarShimRendererStats2 : IStarShimRendererStats {
+    virtual LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() = 0;
+};
+#ifdef __MINGW32__
+// mingw mfidl.h does not define the sequencer interfaces (see
+// src/MfShim/mf_session.h); declare them with their real IIDs. (MSVC's
+// mfidl.h defines both, with external linkage, so nothing is needed there.)
+struct IMFSequencerSource : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE AppendTopology(
+        IMFTopology* pTopology, DWORD dwFlags, DWORD* pdwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteTopology(DWORD dwId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPresentationContext(
+        IMFPresentationDescriptor* pPD, DWORD* pdwId,
+        IMFTopology** ppTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopology(
+        DWORD dwId, IMFTopology* pTopology) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateTopologyFlags(
+        DWORD dwId, DWORD dwFlags) = 0;
+};
+struct IMFMediaSourceTopologyProvider : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMediaSourceTopology(
+        IMFPresentationDescriptor* pPresentationDescriptor,
+        IMFTopology** ppTopology) = 0;
+};
+#endif
+
 namespace {
 template <typename T>
 struct ComPtr {
@@ -347,13 +390,8 @@ int RunSinkTest(const wchar_t* inputUrl) {
 // --session-test: partial topology (file source -> EVR headless + SAR null)
 // through MFCreateMediaSession; --capture-test prints device enumeration.
 // ---------------------------------------------------------------------------
-// StarPlayer shim-private renderer stats (src/MfShim/mf_session.h):
-// {9B4E2A11-7C3F-4D88-A612-3E91F0B4C811}
-struct IStarShimRendererStats : IUnknown {
-    virtual UINT64 STDMETHODCALLTYPE GetPresentedCount() = 0;
-    virtual UINT64 STDMETHODCALLTYPE GetDroppedCount() = 0;
-    virtual BOOL STDMETHODCALLTYPE IsNullRenderer() = 0;
-};
+// IStarShimRendererStats is defined at external linkage near the top of
+// this file (see the comment there); only its IID lives here.
 static const IID IID_IStarShimRendererStats_Test =
     {0x9b4e2a11, 0x7c3f, 0x4d88, {0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x11}};
 
@@ -423,34 +461,15 @@ int RunCaptureTest() {
 // ---------------------------------------------------------------------------
 extern "C" HRESULT WINAPI MFCreateMediaEventQueue(
     IMFMediaEventQueue** ppMediaEventQueue);
-struct IStarShimRendererStats2 : IStarShimRendererStats {
-    virtual LONGLONG STDMETHODCALLTYPE GetLastPresentedTime() = 0;
-};
+// IStarShimRendererStats2 likewise (external linkage, top of file).
 static const IID IID_IStarShimRendererStats2_Test =
     {0x9b4e2a11, 0x7c3f, 0x4d88, {0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x12}};
 static const IID IID_IMFVideoRenderer_Test =
     {0xdfdfd197, 0xa9ca, 0x43d8, {0xb3, 0x41, 0x6a, 0xf3, 0x50, 0x37, 0x92, 0xcd}};
 
 #ifdef __MINGW32__
-// mingw mfidl.h does not define the sequencer interfaces (see
-// src/MfShim/mf_session.h); declare them with their real IIDs.
-struct IMFSequencerSource : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE AppendTopology(
-        IMFTopology* pTopology, DWORD dwFlags, DWORD* pdwId) = 0;
-    virtual HRESULT STDMETHODCALLTYPE DeleteTopology(DWORD dwId) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetPresentationContext(
-        IMFPresentationDescriptor* pPD, DWORD* pdwId,
-        IMFTopology** ppTopology) = 0;
-    virtual HRESULT STDMETHODCALLTYPE UpdateTopology(
-        DWORD dwId, IMFTopology* pTopology) = 0;
-    virtual HRESULT STDMETHODCALLTYPE UpdateTopologyFlags(
-        DWORD dwId, DWORD dwFlags) = 0;
-};
-struct IMFMediaSourceTopologyProvider : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE GetMediaSourceTopology(
-        IMFPresentationDescriptor* pPresentationDescriptor,
-        IMFTopology** ppTopology) = 0;
-};
+// IMFSequencerSource / IMFMediaSourceTopologyProvider are defined at
+// external linkage near the top of this file; only their IIDs live here.
 static const IID IID_IMFSequencerSource_Test =
     {0x197cd219, 0x19cb, 0x4de1, {0xa6, 0x4c, 0xac, 0xf2, 0xed, 0xcb, 0xe5, 0x9e}};
 static const IID IID_IMFMediaSourceTopologyProvider_Test =

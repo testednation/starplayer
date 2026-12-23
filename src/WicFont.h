@@ -9,6 +9,22 @@
 //   * SFNT containers: TTF (glyf simple + composite), OTF (CFF Type2
 //     charstrings, incl. CID-keyed FDArray/FDSelect), TTC collections,
 //     and bare CFF (PDF /FontFile3 /Type1C) programs.
+//   * WOFF (zlib tables, own inflate) and WOFF2 containers, incl. the
+//     transformed glyf/loca (triplet points, composite/bbox/instruction
+//     streams, overlap-simple bitmap) and transformed hmtx tables.
+//     WOFF2's Brotli stream is decoded through a dynamically loaded
+//     Brotli decoder (see woff2BrotliAvailable below): the bundled
+//     FFmpeg DLLs do not export Brotli symbols, so on Windows a
+//     brotlidec.dll / libbrotlidec.dll beside the executable (or
+//     STARPLAYER_BROTLI_DLL) is required; on Linux libbrotlidec.so.1
+//     is dlopen()ed. Without it WOFF2 loads fail cleanly.
+//   * CFF2 (variable fonts at the default instance: blend/vsindex with
+//     zero deltas, FDArray/FDSelect incl. format 4, no charset).
+//   * Color glyphs: COLR v0 layers + CPAL palettes (colorLayers()),
+//     and sbix / CBDT+CBLC embedded-PNG bitmap glyphs (bitmapGlyph()).
+//     COLR v1 paint graphs and SVG-in-OpenType are not supported;
+//     outline() flattens COLR v0 layers into one silhouette so plain
+//     outline callers still draw the glyph.
 //   * cmap formats 0/4/6/12, hmtx/hhea/maxp/head, name table, post format 2
 //     glyph names, kern table (format 0).
 //   * OpenType layout (basic): GPOS 'kern' PairPos (format 1 + class-based
@@ -46,6 +62,30 @@ struct OutlineSink {
     virtual void closePath() = 0;
 };
 
+// RGBA color (CPAL palette entry / bitmap pixel), straight alpha.
+struct Rgba {
+    uint8_t r = 0, g = 0, b = 0, a = 255;
+};
+// One COLR v0 layer: draw outline(gid) filled with `color`.
+// paletteIndex 0xFFFF means "use the current text/foreground color"
+// (useForeground is then true and `color` is opaque black).
+struct ColorLayer {
+    uint32_t gid = 0;
+    int paletteIndex = 0xFFFF;
+    Rgba color;
+    bool useForeground = true;
+};
+// Decoded sbix/CBDT bitmap glyph, RGBA8 row-major top-to-bottom.
+// left/top are the bitmap's top-left corner in design units (y-up,
+// origin at the glyph origin on the baseline); width/height in pixels
+// at `ppem`. Scale pixels to design units by unitsPerEm()/ppem.
+struct BitmapGlyph {
+    int width = 0, height = 0;
+    int ppem = 0;
+    double left = 0, top = 0;  // design units
+    std::vector<uint8_t> rgba;  // width*height*4
+};
+
 class Font {
 public:
     Font();
@@ -70,6 +110,14 @@ public:
     int descent() const { return descent_; }  // negative
     int numGlyphs() const { return numGlyphs_; }
     bool isCff() const { return isCff_; }
+    bool isCff2() const { return isCff2_; }
+    // Container the font was loaded from: "sfnt", "ttc", "woff",
+    // "woff2", or "cff" (bare CFF program).
+    const std::string& container() const { return container_; }
+    bool hasColorLayers() const;   // COLR v0 base-glyph records present
+    bool hasBitmapGlyphs() const;  // sbix or CBDT strikes present
+    int paletteCount() const;      // CPAL palettes (0 = no CPAL)
+    int paletteEntryCount() const; // colors per CPAL palette
 
     // Unicode codepoint -> glyph id (0 = .notdef / unmapped).
     uint32_t glyphId(uint32_t codepoint) const;
@@ -85,14 +133,33 @@ public:
     double kern(uint32_t gidLeft, uint32_t gidRight) const;
 
     // Emit the glyph outline. Returns false for empty/unknown glyphs
-    // (space, .notdef without outline, out of range).
+    // (space, .notdef without outline, out of range). For a COLR v0
+    // color glyph this emits every layer outline concatenated (one
+    // silhouette); use colorLayers() for the colored rendering.
     bool outline(uint32_t gid, OutlineSink& sink) const;
+
+    // COLR v0 layers for `gid` in paint order (back to front), colors
+    // resolved from CPAL palette `palette` (clamped to range). Returns
+    // false when the glyph has no COLR v0 record (draw outline() /
+    // bitmapGlyph() instead). Coordinator wiring: for each layer, build
+    // the path from outline(layer.gid) at the glyph position and fill
+    // with layer.useForeground ? textColor : layer.color.
+    bool colorLayers(uint32_t gid, std::vector<ColorLayer>& out,
+                     int palette = 0) const;
+    // Single CPAL color; false when palette/index is out of range.
+    bool paletteColor(int palette, int index, Rgba& out) const;
+    // sbix/CBDT bitmap for `gid`, choosing the strike closest to
+    // targetPpem (largest strike when targetPpem <= 0). Only embedded
+    // PNG strikes are decoded. Returns false when none exists.
+    bool bitmapGlyph(uint32_t gid, int targetPpem, BitmapGlyph& out) const;
 
     struct Impl;
 private:
     std::unique_ptr<Impl> impl_;
     bool valid_ = false;
     bool isCff_ = false;
+    bool isCff2_ = false;
+    std::string container_ = "sfnt";
     bool bold_ = false;
     bool italic_ = false;
     int unitsPerEm_ = 1000;
@@ -152,5 +219,11 @@ std::shared_ptr<Font> findAnyFont();
 void registerFontData(const std::string& family, const uint8_t* data, size_t size);
 // Paths searched for system fonts (for diagnostics / self-test reports).
 std::vector<std::string> fontSearchDirs();
+// True when a Brotli decoder could be dynamically loaded, i.e. WOFF2
+// fonts can be opened. Windows: brotlidec.dll / libbrotlidec.dll next
+// to the executable or on the DLL search path, avformat-63.dll exports
+// (future-proofing; current bundled FFmpeg exports none), or the path
+// in STARPLAYER_BROTLI_DLL. Linux: libbrotlidec.so.1 via dlopen.
+bool woff2BrotliAvailable();
 
 }  // namespace starfont

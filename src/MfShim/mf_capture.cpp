@@ -17,6 +17,21 @@
 #endif
 
 namespace shim {
+
+// DirectShow ICreateDevEnum, implemented by the OS (quartz.dll), not by
+// this TU. It must have external linkage: inside the anonymous namespace
+// below, GCC assumes all derivations are visible here and, the method
+// being pure in the only visible type, -O2/-O3 devirtualization replaces
+// CreateClassEnumerator() with a direct __cxa_pure_virtual call (weak
+// undefined, i.e. a jump to address 0) -- the same root cause as the
+// -O3 session-test crash in shim_test.cpp. Keep it in shim::, outside
+// the anonymous namespace, so the ordinary vtable call is emitted.
+struct ICreateDevEnumShim : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateClassEnumerator(
+        REFCLSID clsidDeviceClass, IEnumMoniker** ppEnumMoniker,
+        DWORD dwFlags) = 0;
+};
+
 namespace {
 
 // DirectShow device enumeration GUIDs (strmif.h values).
@@ -40,12 +55,6 @@ const PROPERTYKEY kPkeyDeviceFriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 const IID kIidAudioCaptureClient =
     {0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}};
-
-struct ICreateDevEnumShim : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE CreateClassEnumerator(
-        REFCLSID clsidDeviceClass, IEnumMoniker** ppEnumMoniker,
-        DWORD dwFlags) = 0;
-};
 
 struct DeviceInfo {
     bool video = true;

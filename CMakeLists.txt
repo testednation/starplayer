@@ -232,6 +232,24 @@ foreach(shim StarMfPlatShim StarMfShim StarMfReadWriteShim)
         set_target_properties(${shim} PROPERTIES PREFIX "")
     endif()
 endforeach()
+if(MINGW)
+    # Hardening (v3.2.0): force the real __cxa_pure_virtual into the shim
+    # DLLs and their test. Without this it is a weak undefined symbol
+    # (address 0), so any stray pure-virtual call -- e.g. the GCC
+    # devirtualization of internal-linkage COM interfaces that crashed
+    # -O2/-O3 builds before v3.2.0 -- jumps to 0 instead of aborting
+    # with a diagnosable message. x86 mingw decorates it with a leading
+    # underscore. The interface-linkage fix is the actual cure; this only
+    # turns a future regression into an abort instead of a null jump.
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(STAR_PURE_VIRTUAL_SYM "__cxa_pure_virtual")
+    else()
+        set(STAR_PURE_VIRTUAL_SYM "___cxa_pure_virtual")
+    endif()
+    foreach(shim StarMfPlatShim StarMfShim StarMfReadWriteShim)
+        target_link_options(${shim} PRIVATE "-Wl,-u,${STAR_PURE_VIRTUAL_SYM}")
+    endforeach()
+endif()
 set_target_properties(StarMfPlatShim PROPERTIES OUTPUT_NAME "mfplat")
 set_target_properties(StarMfShim PROPERTIES OUTPUT_NAME "mf")
 set_target_properties(StarMfReadWriteShim PROPERTIES OUTPUT_NAME "mfreadwrite")
@@ -240,5 +258,5 @@ set_target_properties(StarMfReadWriteShim PROPERTIES OUTPUT_NAME "mfreadwrite")
 add_executable(StarMfShimTest src/MfShim/shim_test.cpp)
 target_link_libraries(StarMfShimTest PRIVATE StarMfPlatShim StarMfShim StarMfReadWriteShim ole32 uuid)
 if(MINGW)
-    target_link_options(StarMfShimTest PRIVATE -municode)
+    target_link_options(StarMfShimTest PRIVATE -municode "-Wl,-u,${STAR_PURE_VIRTUAL_SYM}")
 endif()

@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v3.1.0 (20261221)
+;  StarPlayer Windows XP SP3 Installer (Inno Setup 5)  -  v3.2.0 (20261222)
 ; ============================================================================
 ;  Compatible with Windows XP SP3, Vista, 7, 8, 10, 11 (x86 subsystem 5.01).
 ;  Build with Inno Setup 5 ISCC:
@@ -8,8 +8,8 @@
 
 #define MyAppName "StarPlayer (Windows XP)"
 #define MyAppShortName "StarPlayer"
-#define MyAppVersion "3.1.0"
-#define MyAppBuild "20261221"
+#define MyAppVersion "3.2.0"
+#define MyAppBuild "20261222"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer_XP.exe"
@@ -49,6 +49,9 @@ Source: "..\deps\ffmpeg_x86\bin\swresample-lav-7.dll"; DestDir: "{app}"; Flags: 
 Source: "..\deps\ffmpeg_x86\bin\swscale-lav-10.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg_x86\bin\avfilter-lav-12.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+; --- Brotli decoder for WOFF2 fonts (dynamically loaded by WicFont; MIT) ---
+Source: "..\deps\brotli_x86\bin\brotlidec.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\brotli_x86\LICENSE"; DestDir: "{app}"; DestName: "LICENSE-brotli.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"

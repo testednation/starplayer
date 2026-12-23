@@ -6,28 +6,35 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.1.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261221-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v3.2.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261222-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
-> **What's New in v3.1.0 (Build 20261221) — Tee Nodes + Sequencer + Scrubbing, JXL Animation, JBIG2 PDF:**
+> **What's New in v3.2.0 (Build 20261222) — JBIG2 Huffman/MMR/EXTTEMPLATE, WOFF/WOFF2/CFF2/Color Fonts, -O2 UB Fix:**
+> - **JBIG2 completed**: Huffman-coded symbol dictionaries and text regions (standard tables B.1-B.15 + custom Huffman table segments, run-coded symbol IDs, Huffman refinement/aggregation), MMR-coded generic/pattern/halftone data, and EXTTEMPLATE (12-AT template 0) generic regions, on top of the v3.1.0 arithmetic paths. 10 fixtures (9 pixel-validated against Poppler, EXTTEMPLATE hand-verified); codec test 35 pass / 0 fail / 1 skip under Wine.
+> - **Web + color fonts in SVG/PDF/EPS text**: WOFF (own inflate) and WOFF2 (transformed glyf/loca/hmtx; Brotli via the bundled `brotlidec.dll` beside the exe, built from google/brotli v1.1.0, MIT — see `deps/brotli/README.md`), CFF2 variable fonts at the default instance, COLR v0 + CPAL layered color glyphs, and sbix/CBDT embedded-PNG bitmap glyphs, all wired into the SVG/PDF/EPS rasterizer. Without `brotlidec.dll`, WOFF2 fonts fail to load cleanly and everything else is unaffected.
+> - **Root-cause fix for the -O2/-O3 crash (releases no longer pinned to -O1)**: COM interfaces implemented outside their translation unit (`IStarShimRendererStats`/`2`, `IMFSequencerSource`, `IMFMediaSourceTopologyProvider` in `shim_test.cpp`; `ICreateDevEnumShim` in `mf_capture.cpp`; `IStarSequencerInternal` in `mf_session.cpp`) were declared in anonymous namespaces. With internal linkage GCC may assume every derivation is visible in the TU; the only visible derivations leave the methods pure, so -O2/-O3 devirtualization replaced vtable calls with a direct call to `__cxa_pure_virtual` — a weak undefined symbol, i.e. a jump to address 0. The interfaces now have external linkage, the shim DLLs/test force-link the real `__cxa_pure_virtual` as hardening, and the whole app ships at **-O2** (shim session/tee/sequencer/scrub/sink tests pass 3/3 at -O2 and -O3 under Wine x64; -O3 whole-app is not shipped).
+> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.2.0.md` in repo, installers and portable (replaces the v3.1.0 checklist).
+> - **Honest gaps**: JBIG2 Huffman refinement with `BMSIZE=0` not handled/verified, random-access standalone JBIG2 files unsupported; CFF2 renders the default instance only (no variation coordinates), COLR v1 paint graphs and SVG-in-OpenType unsupported, sbix/CBDT only embedded-PNG strikes; sequencer/reverse/JXL gaps from v3.1.0 unchanged; real-Windows D3D11/WASAPI/capture, Movies & TV/Photos/Paint/Explorer and x86 runtime still unverified (Wine/headless only); XP installer version-bumped + brotlidec bundled, not rebuilt/tested on XP.
+>
+> **Previously in v3.1.0 (Build 20261221) — Tee Nodes + Sequencer + Scrubbing, JXL Animation, JBIG2 PDF:**
 > - **Tee nodes in the MF shim**: `MF_TOPOLOGY_TEE_NODE` fans one stream to multiple branches (e.g. decoder -> EVR presenter + MKV archive sink) with one shared decoder inserted before the tee when a branch needs raw frames; each branch gets its own sample wrapper over shared refcounted buffers. Synchronous fan-out: slowest branch backpressures, no tee drops, a failing branch is isolated. Verified headless: 150 video presented + 150 archived, MKV re-opened with 150 samples.
 > - **Sequencer source**: `MFCreateSequencerSource` / `IMFSequencerSource` (Append/Update/Delete topology, presentation context), queued `SetTopology` while playing, per-segment presentation descriptors, `MENewPresentation` + per-segment topology-status/started events, continuous-clock transitions. Verified: two clips back-to-back, 300 video + 434 audio presented (exactly 2x one clip).
 > - **Scrubbing + rate**: seek via `Start(GUID_NULL, VT_I8)`, rate-0 scrub mode presenting exactly one frame (`MESessionScrubSampleComplete`) with a decoded-frame cache for scrub-back, thinning at >=1.5x (archive branches unthinned, audio muted >=2x), reverse -0.25..-4x as seek-back frame stepping (not true reverse decode), full `IMFRateSupport`.
 > - **JPEG XL animation in WIC**: multi-frame JXL encode (per-frame delays, loop count) and animated JXL decode with per-frame delay/loop metadata, via FFmpeg `libjxl_anim`. Round-trip verified (3 frames, delays preserved except the last frame repeats the previous delay — an FFmpeg/libjxl_anim limitation, documented).
-> - **JBIG2 PDF images**: native arithmetic-coded JBIG2 decoder (generic/symbol-dictionary/text/pattern/halftone/refinement regions, `JBIG2Globals`) — scanned/OCR PDFs now render instead of skipping images; fixtures pixel-validated against Poppler. Huffman/MMR-coded JBIG2 still skipped with a warning.
-> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.1.0.md` in repo, installers and portable.
-> - **Honest gaps**: sequencer transitions are gapless-ish (next segment's decoders start at transition, no decoder preroll; no cross-segment seek); reverse is frame stepping with a frozen clock; JXL loop count only via `jxll` container box, tiny animations may decode without delays; JBIG2 Huffman/MMR/EXTTEMPLATE unsupported; real-Windows D3D11/WASAPI/capture, Movies & TV/Photos/Paint/Explorer and x86 runtime still unverified (Wine/headless only); XP installer version-bumped only.
+> - **JBIG2 PDF images**: native arithmetic-coded JBIG2 decoder (generic/symbol-dictionary/text/pattern/halftone/refinement regions, `JBIG2Globals`) — scanned/OCR PDFs now render instead of skipping images; fixtures pixel-validated against Poppler. Huffman/MMR-coded JBIG2 still skipped with a warning (fixed in v3.2.0).
+> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.2.0.md` in repo, installers and portable.
+> - **Honest gaps**: sequencer transitions are gapless-ish (next segment's decoders start at transition, no decoder preroll; no cross-segment seek); reverse is frame stepping with a frozen clock; JXL loop count only via `jxll` container box, tiny animations may decode without delays; JBIG2 Huffman/MMR/EXTTEMPLATE unsupported (fixed in v3.2.0); real-Windows D3D11/WASAPI/capture, Movies & TV/Photos/Paint/Explorer and x86 runtime still unverified (Wine/headless only); XP installer version-bumped only.
 >
 > **Previously in v3.0.0 (Build 20261220) — MF Session/Topology + EVR Presenter + Capture in Shim, Codec Manager GUI:**
 > - **Media session + topology in the app-local MF shim** (`mf.dll` 9 -> 19 exports): `MFCreateMediaSession` (SetTopology/Start/Pause/Stop/Close/Shutdown, topology/started/paused/stopped/ended events), `MFCreateTopology`/nodes, partial-topology completion (file source -> EVR + audio renderer inserts Star/FFmpeg decoder MFTs), presentation clock + rate control (0.25-4x forward), `MFCreateVideoRendererActivate`/`MFCreateAudioRendererActivate`, `MFGetService`. For Windows N/LTSC/Server/WinPE apps that drive MF sessions — copy `mf-shim/` beside the app, never System32. No DRM/protected path.
 > - **EVR presenter + audio renderer**: D3D11 swapchain present to HWND (letterbox, resize repaint, GDI fallback), clock scheduler with late-frame drop, `IMFVideoDisplayControl`; WASAPI shared PCM renderer with volume/mute and clock-paced null device. Headless/null modes for testing.
 > - **Capture sources**: `MFEnumDeviceSources`/`MFCreateDeviceSource` — DirectShow cameras (FFmpeg dshow), screen capture (DXGI duplication, GDI fallback), WASAPI microphone/loopback, as live `IMFMediaSource`s.
 > - **Codec Manager GUI rebuilt**: 27 per-family MFT checkboxes with search/filter, hardware MFT toggle, Stock / Star Preferred / Star Only radio with backup/restore, WIC decoder/encoder and MF handler toggles, media-sink status, shim install status, live Test video/audio + Test pictures buttons with results pane, plain-language labels, Segoe UI. Same HKCU config as CLI (`--mft-disable=`, `--hw-mft=`, `--replace-mode=`).
-> - **Smoke-test checklist**: `docs/SMOKE-TEST-v3.1.0.md` (~10 min real-Windows checks) in repo, installers and portable; Codec Manager screenshot in `docs/screenshots/`.
+> - **Smoke-test checklist**: `docs/SMOKE-TEST-v3.2.0.md` (~10 min real-Windows checks) in repo, installers and portable; Codec Manager screenshot in `docs/screenshots/`.
 > - **Honest gaps**: real-Windows D3D11 present, WASAPI render/capture, DXGI duplication and DirectShow cameras are code-complete but only headless/null paths exercised under Wine (session test: TopologySet/Started/Ended, 105 video + 217 audio frames presented headless, capture enumeration 1 screen source / 0 audio under Wine); tee nodes, sequencer sources, scrubbing, custom EVR mixer/presenter and DRM unsupported; byte-stream/scheme handler ticks apply together; real-Windows Movies & TV/Photos/Paint/Explorer and x86 runtime unverified; XP installer version-bumped only.
 >
 > **Previously in v2.9.0 (Build 20261220) — Hardware MFTs + Media Sinks, Real Fonts + Encrypted PDF + SVG Filters:**
@@ -535,14 +542,14 @@ C:\StarPlayer\
 StarPlayer is released under the **MIT License**. FFmpeg libraries are subject to LGPL v2.1+ / GPL v2+.
 
 <!-- latest-release:start -->
-## Latest release: StarPlayer v3.1.0 — Tee Nodes + Sequencer + Scrubbing, JXL Animation, JBIG2 PDF
+## Latest release: StarPlayer v2.6.1 (Build 20261213) — 'starplayer' & Reversible 'wmplayer' (WMP Replacement) Aliases
 
-Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v3.1.0)
+Released 2026-12-14. [Release notes](https://gitlab.com/ibay770/starplayer/-/releases/v2.6.1)
 
 Downloads:
-- [SHA256SUMS.txt](https://gitlab.com/-/project/89931065/uploads/dec1b1382eb0683b26f22d961c6795a1/SHA256SUMS.txt)
-- [StarPlayer_v3.1.0_Portable.zip](https://gitlab.com/-/project/89931065/uploads/188912d5c66e6e2396236f53eebaa2c6/StarPlayer_v3.1.0_Portable.zip)
-- [StarPlayer_v3.1.0_x86_Setup.exe](https://gitlab.com/-/project/89931065/uploads/e04e764d2f64804198d88da788c220c9/StarPlayer_v3.1.0_x86_Setup.exe)
-- [StarPlayer_v3.1.0_Setup.exe](https://gitlab.com/-/project/89931065/uploads/7ff1bfa3a5d2c2d79aef1dbba2e41d52/StarPlayer_v3.1.0_Setup.exe)
+- [StarPlayer v2.6.1 Standalone Portable ZIP (x64 + x86 + WinXP)](https://gitlab.com/-/project/89931065/uploads/8be85d1bff0c859d952110a45d7c81d1/StarPlayer_v2.6.1_Standalone_Portable.zip)
+- [StarPlayer v2.6.1 Windows XP SP3 Installer (WinXP_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/bb7d4a10452ee5fbc21bb351f0c738a5/StarPlayer_v2.6.1_WinXP_Setup.exe)
+- [StarPlayer v2.6.1 Windows 32-bit x86 Installer (x86_Setup.exe)](https://gitlab.com/-/project/89931065/uploads/a3693d6585d140b03e4f098aa9b4e3d7/StarPlayer_v2.6.1_x86_Setup.exe)
+- [StarPlayer v2.6.1 Windows x64 Installer (Setup.exe)](https://gitlab.com/-/project/89931065/uploads/0d2ecf03c08a9d57549a91630c2e40c9/StarPlayer_v2.6.1_Setup.exe)
 
 <!-- latest-release:end -->

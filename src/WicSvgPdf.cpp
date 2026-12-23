@@ -2276,37 +2276,149 @@ struct PathSink : starfont::OutlineSink {
     }
     void closePath() override { pb.closePath(); }
 };
-// Build the filled outline path for shaped glyphs. `mat` maps em space
+// One paint-ordered piece of shaped text: a foreground outline run
+// (painted with the caller's fill paint, incl. gradients/patterns), a
+// COLR v0 layer (solid CPAL color), or an sbix/CBDT bitmap glyph.
+struct ShapedDrawItem {
+    enum Kind { Foreground, ColorLayer, Bitmap } kind = Foreground;
+    Path path;                     // Foreground / ColorLayer (device px)
+    Color color;                   // ColorLayer solid color
+    starfont::BitmapGlyph bitmap;  // Bitmap RGBA pixels
+    Mat bitmapMat;                 // Bitmap: unit square -> device px
+};
+// Build paint-ordered draw items for shaped glyphs. `mat` maps em space
 // (x right in ems from the text origin, y up in ems, baseline y=0) into the
 // user space that `ctm` maps to device px. Advances/offsets are in design
 // units; letterSpacingEm is added after every glyph. When advanceOverride
 // is non-empty it supplies per-glyph advances in ems (PDF widths win over
 // font advances). Returns total advance in ems.
-double buildShapedPath(const starfont::Font& font,
-                       const std::vector<starfont::ShapedGlyph>& glyphs,
-                       const Mat& ctm, const Mat& mat, double letterSpacingEm,
-                       const std::vector<double>& advanceOverrideEm, Path& outPath) {
-    PathBuilder pb;
-    pb.ctm = matMul(ctm, mat);
+//
+// Per glyph, in order: COLR v0 layers (foreground layers join the
+// foreground run), else an sbix/CBDT bitmap, else the plain outline.
+// Consecutive foreground outlines coalesce into one item so translucent
+// fills composite exactly as the old single-path fill did. When non-null,
+// *outlinePath receives every outline (COLR layers flattened) for
+// stroking, and *clipPath additionally includes bitmap-glyph rectangles
+// for PDF text-clip render modes.
+double buildShapedDrawItems(const starfont::Font& font,
+                            const std::vector<starfont::ShapedGlyph>& glyphs,
+                            const Mat& ctm, const Mat& mat,
+                            double letterSpacingEm,
+                            const std::vector<double>& advanceOverrideEm,
+                            std::vector<ShapedDrawItem>& items,
+                            Path* outlinePath = nullptr,
+                            Path* clipPath = nullptr) {
+    items.clear();
+    Mat devMat = matMul(ctm, mat);  // em space -> device px
     double upem = font.unitsPerEm() > 0 ? font.unitsPerEm() : 1000;
+    // Bitmap strike selection: device px per em (ctm includes the canvas
+    // supersample factor, so this may pick a larger strike than strictly
+    // needed; that only costs decode time, capped here).
+    int targetPpem = (int)std::lround(devMat.scaleFactor());
+    targetPpem = std::max(8, std::min(1024, targetPpem));
+    PathBuilder outlinePb, clipPb;
+    outlinePb.ctm = devMat;
+    clipPb.ctm = devMat;
+    auto appendPath = [](Path& dst, const Path& src) {
+        dst.subs.insert(dst.subs.end(), src.subs.begin(), src.subs.end());
+    };
+    auto addOutline = [&](uint32_t gid, double penEm, double xOffEm,
+                          double yOffEm, bool foreground,
+                          const Color& layerColor) {
+        PathBuilder pb;
+        pb.ctm = devMat;
+        PathSink sink(pb);
+        // design units -> em space at pen position
+        sink.mat = matMul(matTranslate(penEm + xOffEm, yOffEm),
+                          matScale(1.0 / upem, 1.0 / upem));
+        if (!font.outline(gid, sink) || pb.path.empty()) return;
+        appendPath(outlinePb.path, pb.path);
+        appendPath(clipPb.path, pb.path);
+        if (foreground && !items.empty() &&
+            items.back().kind == ShapedDrawItem::Foreground) {
+            appendPath(items.back().path, pb.path);
+            return;
+        }
+        ShapedDrawItem item;
+        item.kind = foreground ? ShapedDrawItem::Foreground
+                               : ShapedDrawItem::ColorLayer;
+        item.path = std::move(pb.path);
+        item.color = layerColor;
+        items.push_back(std::move(item));
+    };
     double penEm = 0;
     for (size_t i = 0; i < glyphs.size(); ++i) {
         const auto& g = glyphs[i];
         if (g.gid != 0) {
-            PathSink sink(pb);
-            // design units -> em space at pen position
-            sink.mat = matMul(matTranslate(penEm + g.xOffset / upem, g.yOffset / upem),
-                              matScale(1.0 / upem, 1.0 / upem));
-            font.outline(g.gid, sink);
+            double xOffEm = g.xOffset / upem, yOffEm = g.yOffset / upem;
+            std::vector<starfont::ColorLayer> layers;
+            starfont::BitmapGlyph bm;
+            if (font.hasColorLayers() && font.colorLayers(g.gid, layers) &&
+                !layers.empty()) {
+                for (const starfont::ColorLayer& layer : layers) {
+                    Color c{layer.color.r / 255.0, layer.color.g / 255.0,
+                            layer.color.b / 255.0, layer.color.a / 255.0};
+                    addOutline(layer.gid, penEm, xOffEm, yOffEm,
+                               layer.useForeground, c);
+                }
+            } else if (font.hasBitmapGlyphs() &&
+                       font.bitmapGlyph(g.gid, targetPpem, bm) &&
+                       bm.width > 0 && bm.height > 0 && bm.ppem > 0 &&
+                       bm.rgba.size() >= (size_t)bm.width * bm.height * 4) {
+                // Bitmap top-left in em space; px -> em is 1/ppem (the
+                // design-unit scale upem/ppem cancels the /upem). The
+                // unit square's y runs top-to-bottom, em y runs up, so
+                // the height scale is negative.
+                double leftEm = penEm + xOffEm + bm.left / upem;
+                double topEm = yOffEm + bm.top / upem;
+                double wEm = (double)bm.width / bm.ppem;
+                double hEm = (double)bm.height / bm.ppem;
+                ShapedDrawItem item;
+                item.kind = ShapedDrawItem::Bitmap;
+                item.bitmapMat = matMul(
+                    devMat, matMul(matTranslate(leftEm, topEm),
+                                   matScale(wEm, -hEm)));
+                item.bitmap = std::move(bm);
+                items.push_back(std::move(item));
+                clipPb.rect({leftEm, topEm - hEm}, wEm, hEm);
+            } else {
+                addOutline(g.gid, penEm, xOffEm, yOffEm, true, Color());
+            }
         }
         double advEm = i < advanceOverrideEm.size() ? advanceOverrideEm[i]
                                                     : g.xAdvance / upem;
         penEm += advEm + letterSpacingEm;
     }
-    outPath = pb.path;
+    if (outlinePath) *outlinePath = outlinePb.path;
+    if (clipPath) *clipPath = clipPb.path;
     return penEm;
 }
-
+// Paint draw items in order. Foreground runs go through fillForeground
+// (the caller's solid/gradient/pattern fill); COLR layers use their CPAL
+// color and bitmap glyphs blit their RGBA, both scaled by alphaScale
+// (fill opacity / ExtGState alpha).
+void drawShapedItems(Canvas& cv, const std::vector<ShapedDrawItem>& items,
+                     double alphaScale,
+                     const std::function<void(const Path&)>& fillForeground) {
+    for (const ShapedDrawItem& item : items) {
+        switch (item.kind) {
+            case ShapedDrawItem::Foreground:
+                if (fillForeground) fillForeground(item.path);
+                break;
+            case ShapedDrawItem::ColorLayer: {
+                Paint paint;
+                paint.kind = PaintSpec::Solid;
+                paint.color = item.color;
+                cv.fillPath(item.path, paint, false, alphaScale);
+                break;
+            }
+            case ShapedDrawItem::Bitmap:
+                cv.drawImage(item.bitmap.rgba.data(), item.bitmap.width,
+                             item.bitmap.height, item.bitmapMat, alphaScale);
+                break;
+        }
+    }
+}
 // ---------------------------------------------------------------- XML (SVG)
 struct XmlNode {
     std::string name;  // local name, namespace prefix stripped
@@ -3352,7 +3464,9 @@ Path SvgRenderer::buildShapePath(const XmlNode& node, const Mat& ctm, const SvgS
 
 void SvgRenderer::renderText(const XmlNode& node, const Mat& ctm, const SvgStyle& st,
                              double alpha, const std::vector<const XmlNode*>& ancestors) {
-    if (st.visibilityHidden || st.fill.kind == PaintSpec::None) return;
+    // fill:none still paints COLR/bitmap color glyphs (and text stroke);
+    // only foreground outlines use the fill paint.
+    if (st.visibilityHidden) return;
     // Collect runs: (text, x, y, style) honoring tspan positioning.
     struct Run { std::string text; double x, y; SvgStyle style; bool hasPos; };
     std::vector<Run> runs;
@@ -3410,22 +3524,26 @@ void SvgRenderer::renderText(const XmlNode& node, const Mat& ctm, const SvgStyle
             else if (run.style.textAnchor == 2) startX -= widthUser;
             Mat emMat = matMul(matTranslate(startX, run.y),
                                matScale(run.style.fontSize, -run.style.fontSize));
-            Path path;
-            buildShapedPath(*font, glyphs, ctm, emMat,
-                            run.style.fontSize > 0
-                                ? run.style.letterSpacing / run.style.fontSize
-                                : 0,
-                            {}, path);
+            Path path;  // flattened outlines, for stroking
+            std::vector<ShapedDrawItem> items;
+            buildShapedDrawItems(*font, glyphs, ctm, emMat,
+                                 run.style.fontSize > 0
+                                     ? run.style.letterSpacing /
+                                           run.style.fontSize
+                                     : 0,
+                                 {}, items, &path);
             double bx = startX, by = run.y - run.style.fontSize;
-            if (run.style.fill.kind == PaintSpec::Pattern) {
-                Paint paint = patternPaint(run.style.fill, ctm, bx, by, widthUser,
-                                           run.style.fontSize, run.style, ancestors);
-                cv.fillPath(path, paint, false, alpha * run.style.fillOpacity);
-            } else {
-                Paint paint = resolvePaint(run.style.fill, ctm, bx, by, widthUser,
-                                           run.style.fontSize);
-                cv.fillPath(path, paint, false, alpha * run.style.fillOpacity);
-            }
+            Paint paint = run.style.fill.kind == PaintSpec::Pattern
+                              ? patternPaint(run.style.fill, ctm, bx, by,
+                                             widthUser, run.style.fontSize,
+                                             run.style, ancestors)
+                              : resolvePaint(run.style.fill, ctm, bx, by,
+                                             widthUser, run.style.fontSize);
+            drawShapedItems(cv, items, alpha * run.style.fillOpacity,
+                            [&](const Path& fg) {
+                                cv.fillPath(fg, paint, false,
+                                            alpha * run.style.fillOpacity);
+                            });
             if (run.style.stroke.kind != PaintSpec::None &&
                 run.style.strokeWidth > 0) {
                 Paint sp = run.style.stroke.kind == PaintSpec::Pattern
@@ -7795,21 +7913,28 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                         glyphs.push_back(g);
                         overrides.push_back(item.advanceEm);
                     }
-                    Path path;
-                    buildShapedPath(*font.realFont, glyphs, Mat(), textSpace,
-                                    0, overrides, path);
-                    // buildShapedPath applied ctm=identity, mat=textSpace,
-                    // so path is already in device px.
+                    Path path, clipPath;
+                    std::vector<ShapedDrawItem> drawItems;
+                    buildShapedDrawItems(*font.realFont, glyphs, Mat(),
+                                         textSpace, 0, overrides, drawItems,
+                                         &path, &clipPath);
+                    // ctm=identity, mat=textSpace: paths are device px.
+                    // COLR layers / bitmap glyphs paint in their own
+                    // colors; foreground outlines use the PDF fill.
                     int mode = gs.renderMode;
                     if (mode != 1 && mode != 7) {
                         PaintSpec spec;
                         spec.kind = PaintSpec::Solid;
                         spec.color = gs.fill;
                         Paint paint = resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
-                        if (gs.fillPatternName.empty())
-                            cv.fillPath(path, paint, false, gs.fillAlpha);
-                        else
-                            fillWithPattern(path, true);
+                        drawShapedItems(cv, drawItems, gs.fillAlpha,
+                                        [&](const Path& fg) {
+                                            if (gs.fillPatternName.empty())
+                                                cv.fillPath(fg, paint, false,
+                                                            gs.fillAlpha);
+                                            else
+                                                fillWithPattern(fg, true);
+                                        });
                     }
                     if (mode == 1 || mode == 2 || mode == 5 || mode == 6) {
                         PaintSpec spec;
@@ -7826,7 +7951,7 @@ void PdfRenderer::runContent(const std::vector<uint8_t>& content,
                         else
                             strokeWithPattern(path, w);
                     }
-                    if (mode >= 4) cv.intersectClip(path, false);
+                    if (mode >= 4) cv.intersectClip(clipPath, false);
                 } else {
                     // Stroke-font fallback.
                     double penEm = 0;
@@ -8430,6 +8555,7 @@ struct EpsRenderer {
         std::vector<double> dash;
         double dashPhase = 0;
         double fontSize = 12;
+        std::string fontName;  // findfont/selectfont key, e.g. Helvetica-Bold
         std::vector<uint8_t> clip;
     };
     GState gs;
@@ -8456,6 +8582,48 @@ struct EpsRenderer {
     Paint solidPaint() {
         PaintSpec spec; spec.kind = PaintSpec::Solid; spec.color = gs.color;
         return resolvePaint(spec, gs.ctm, 0, 0, 1, 1);
+    }
+    // Real font for the current findfont/selectfont name (system
+    // substitute, incl. COLR/bitmap color fonts); nullptr -> stroke font.
+    std::shared_ptr<starfont::Font> realFont() {
+        std::string name = gs.fontName;
+        bool bold = name.find("Bold") != std::string::npos ||
+                    name.find("Black") != std::string::npos;
+        bool italic = name.find("Italic") != std::string::npos ||
+                      name.find("Oblique") != std::string::npos;
+        return starfont::findSystemFont(name.empty() ? "sans-serif" : name,
+                                        bold, italic);
+    }
+    // PS string bytes -> UTF-8: valid UTF-8 (modern EPS, emoji) passes
+    // through; anything else is WinAnsi, as before.
+    static std::string psTextToUtf8(const std::string& text) {
+        bool multibyte = false, valid = true;
+        for (size_t i = 0; i < text.size() && valid;) {
+            unsigned char c = (unsigned char)text[i];
+            if (c < 0x80) { ++i; continue; }
+            int extra = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2
+                        : (c & 0xF8) == 0xF0 ? 3 : -1;
+            if (extra < 0 || i + extra >= text.size()) { valid = false; break; }
+            for (int k = 1; k <= extra; ++k)
+                if (((unsigned char)text[i + k] & 0xC0) != 0x80) valid = false;
+            multibyte = true;
+            i += extra + 1;
+        }
+        if (valid && multibyte) return text;
+        std::string utf8;
+        for (unsigned char ch : text) {
+            uint32_t uni = winAnsiToUnicode(ch);
+            if (uni < 0x80) utf8 += (char)uni;
+            else if (uni < 0x800) {
+                utf8 += (char)(0xC0 | (uni >> 6));
+                utf8 += (char)(0x80 | (uni & 0x3F));
+            } else {
+                utf8 += (char)(0xE0 | (uni >> 12));
+                utf8 += (char)(0x80 | ((uni >> 6) & 0x3F));
+                utf8 += (char)(0x80 | (uni & 0x3F));
+            }
+        }
+        return utf8;
     }
     void doFill(bool evenOdd) {
         cv.fillPath(pb.path, solidPaint(), evenOdd, 1);
@@ -8686,7 +8854,12 @@ void EpsRenderer::execWord(const std::string& w) {
             if (key.type == PsValue::Name) dict[key.str] = val;
         }
     } else if (w == "findfont") {
-        if (!stack.empty()) stack.pop_back();
+        if (!stack.empty()) {
+            if (stack.back().type == PsValue::Name ||
+                stack.back().type == PsValue::Str)
+                gs.fontName = stack.back().str;
+            stack.pop_back();
+        }
         PsValue v; v.type = PsValue::Name; v.str = "font";
         stack.push_back(v);
     } else if (w == "scalefont") {
@@ -8702,36 +8875,71 @@ void EpsRenderer::execWord(const std::string& w) {
         if (!stack.empty()) stack.pop_back();
     } else if (w == "selectfont") {
         if (popNum(a)) gs.fontSize = a;
-        if (!stack.empty()) stack.pop_back();
+        if (!stack.empty()) {
+            if (stack.back().type == PsValue::Name ||
+                stack.back().type == PsValue::Str)
+                gs.fontName = stack.back().str;
+            stack.pop_back();
+        }
     } else if (w == "show" || w == "ashow" || w == "widthshow" || w == "awidthshow") {
+        // Operands: [cx cy char] [ax ay] string show-family.
         std::string text;
-        if (w == "ashow") { double x, y; pop2(x, y); }
-        if (w == "widthshow") { double x, y, ch; popNum(y); popNum(x); popNum(ch); }
         if (!stack.empty() && stack.back().type == PsValue::Str) {
             text = stack.back().str;
             stack.pop_back();
         }
-        if (!text.empty() && hasCurrent) {
-            std::string utf8;
-            for (unsigned char ch : text) {
-                uint32_t uni = winAnsiToUnicode(ch);
-                if (uni < 0x80) utf8 += (char)uni;
-                else if (uni < 0x800) {
-                    utf8 += (char)(0xC0 | (uni >> 6));
-                    utf8 += (char)(0x80 | (uni & 0x3F));
-                } else {
-                    utf8 += (char)(0xE0 | (uni >> 12));
-                    utf8 += (char)(0x80 | ((uni >> 6) & 0x3F));
-                    utf8 += (char)(0x80 | (uni & 0x3F));
+        double ax = 0, ay = 0, cx = 0, cy = 0, widthChar = -1;
+        if (w == "ashow" || w == "awidthshow") pop2(ax, ay);
+        if (w == "widthshow" || w == "awidthshow") {
+            popNum(widthChar);
+            pop2(cx, cy);
+        }
+        if (!text.empty() && hasCurrent && gs.fontSize > 0) {
+            std::string utf8 = psTextToUtf8(text);
+            std::shared_ptr<starfont::Font> font = realFont();
+            if (font) {
+                auto glyphs = starfont::shapeUtf8(*font, utf8);
+                double upem = font->unitsPerEm() > 0 ? font->unitsPerEm()
+                                                     : 1000;
+                // Per-glyph advance overrides carry the ashow/widthshow
+                // x adjustments; y adjustments accumulate into yOffset.
+                std::vector<double> overrides;
+                double yShift = 0;
+                for (auto& g : glyphs) {
+                    double extra = ax;
+                    if ((int)g.codepoint == (int)widthChar) extra += cx;
+                    overrides.push_back(g.xAdvance / upem +
+                                        extra / gs.fontSize);
+                    g.yOffset += yShift / gs.fontSize * upem;
+                    yShift += ay + ((int)g.codepoint == (int)widthChar
+                                        ? cy
+                                        : 0);
                 }
+                // PS user space is y-up (gs.ctm flips to device), so em
+                // space scales positively, unlike SVG.
+                Mat emMat = matMul(matTranslate(current.x, current.y),
+                                   matScale(gs.fontSize, gs.fontSize));
+                std::vector<ShapedDrawItem> items;
+                double advEm = buildShapedDrawItems(
+                    *font, glyphs, gs.ctm, emMat, 0, overrides, items);
+                Paint paint = solidPaint();
+                drawShapedItems(cv, items, 1.0, [&](const Path& fg) {
+                    cv.fillPath(fg, paint, false, 1.0);
+                });
+                current.x += advEm * gs.fontSize;
+                current.y += yShift;
+            } else {
+                double unit = gs.fontSize / 7.0;
+                Mat mat = matMul(gs.ctm,
+                                 matMul(matTranslate(current.x, current.y),
+                                        matScale(unit, unit)));
+                double advUnits = drawText(
+                    cv, utf8, mat, solidPaint(),
+                    0.55 * unit * gs.ctm.scaleFactor(), 1);
+                current.x += advUnits * unit + ax * (double)text.size();
+                current.y += ay * (double)text.size();
+                warn("EPS text rendered with built-in stroke font (best-effort)");
             }
-            double unit = gs.fontSize / 7.0;
-            Mat mat = matMul(gs.ctm, matMul(matTranslate(current.x, current.y),
-                                            matScale(unit, unit)));
-            double advUnits = drawText(cv, utf8, mat, solidPaint(),
-                                       0.55 * unit * gs.ctm.scaleFactor(), 1);
-            current.x += advUnits * unit;
-            warn("EPS text rendered with built-in stroke font (best-effort)");
         }
     } else if (w == "stringwidth") {
         std::string text;
@@ -8739,9 +8947,15 @@ void EpsRenderer::execWord(const std::string& w) {
             text = stack.back().str;
             stack.pop_back();
         }
-        double unit = gs.fontSize / 7.0;
         PsValue wx; wx.type = PsValue::Num;
-        wx.num = textWidthUnits(text) * unit;
+        std::shared_ptr<starfont::Font> font = realFont();
+        if (font && gs.fontSize > 0) {
+            auto glyphs = starfont::shapeUtf8(*font, psTextToUtf8(text));
+            double upem = font->unitsPerEm() > 0 ? font->unitsPerEm() : 1000;
+            wx.num = starfont::shapedWidth(glyphs) / upem * gs.fontSize;
+        } else {
+            wx.num = textWidthUnits(text) * (gs.fontSize / 7.0);
+        }
         PsValue wy; wy.type = PsValue::Num; wy.num = 0;
         stack.push_back(wx);
         stack.push_back(wy);
@@ -10238,6 +10452,270 @@ bool starSvgPdf29SelfTestInternal(std::wstring& report) {
             ctx.skip("font GSUB liga fi",
                      "system font has no fi ligature");
     }
+    // --- COLR/CPAL + sbix color font, synthesized in-test ---
+    // Glyphs: 1='A' COLR base (red left half, blue right half, foreground
+    // bottom strip), 2/3/4 = layer rects, 5='B' sbix magenta PNG strike.
+    // upem=1000, every advance 1000, glyph box 1000x700.
+    {
+        auto put16 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back((uint8_t)(x >> 8));
+            v.push_back((uint8_t)x);
+        };
+        auto put32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+            put16(v, x >> 16);
+            put16(v, x);
+        };
+        auto rectGlyph = [&](int x0, int y0, int x1, int y1) {
+            std::vector<uint8_t> g;
+            put16(g, 1);  // one contour
+            put16(g, (uint32_t)(int16_t)x0);
+            put16(g, (uint32_t)(int16_t)y0);
+            put16(g, (uint32_t)(int16_t)x1);
+            put16(g, (uint32_t)(int16_t)y1);
+            put16(g, 3);  // endPtsOfContours
+            put16(g, 0);  // instruction length
+            for (int i = 0; i < 4; ++i) g.push_back(1);  // on-curve, int16 deltas
+            const int xs[4] = {x0, x1, x1, x0};
+            const int ys[4] = {y0, y0, y1, y1};
+            int px = 0, py = 0;
+            for (int x : xs) { put16(g, (uint32_t)(int16_t)(x - px)); px = x; }
+            for (int y : ys) { put16(g, (uint32_t)(int16_t)(y - py)); py = y; }
+            if (g.size() % 2) g.push_back(0);
+            return g;
+        };
+        std::vector<std::vector<uint8_t>> glyphs(6);
+        glyphs[2] = rectGlyph(0, 0, 500, 700);
+        glyphs[3] = rectGlyph(500, 0, 1000, 700);
+        glyphs[4] = rectGlyph(0, 0, 1000, 200);
+        std::vector<uint8_t> glyf, loca;
+        for (const auto& g : glyphs) {
+            put32(loca, (uint32_t)glyf.size());
+            glyf.insert(glyf.end(), g.begin(), g.end());
+        }
+        put32(loca, (uint32_t)glyf.size());
+        std::vector<uint8_t> head(54, 0), hhea(36, 0), maxp(32, 0), hmtx;
+        head[18] = 1000 >> 8; head[19] = 1000 & 0xFF;  // unitsPerEm
+        head[51] = 1;                                   // indexToLocFormat=long
+        hhea[4] = 800 >> 8; hhea[5] = 800 & 0xFF;
+        hhea[6] = 0xFF; hhea[7] = 0x38;                 // descent -200
+        hhea[35] = 6;                                   // numHMetrics
+        maxp[1] = 1;                                    // version 1.0
+        maxp[5] = 6;                                    // numGlyphs
+        for (int i = 0; i < 6; ++i) { put16(hmtx, 1000); put16(hmtx, 0); }
+        // cmap format 4: 'A'->1, 'B'->5, terminator segment.
+        std::vector<uint8_t> cmap;
+        put16(cmap, 0); put16(cmap, 1);                 // version, numTables
+        put16(cmap, 3); put16(cmap, 1); put32(cmap, 12);
+        std::vector<uint8_t> sub;
+        put16(sub, 4); put16(sub, 40); put16(sub, 0);   // format, length, lang
+        put16(sub, 6); put16(sub, 4); put16(sub, 1); put16(sub, 0);
+        put16(sub, 0x41); put16(sub, 0x42); put16(sub, 0xFFFF);  // endCodes
+        put16(sub, 0);                                           // reservedPad
+        put16(sub, 0x41); put16(sub, 0x42); put16(sub, 0xFFFF);  // startCodes
+        put16(sub, (uint32_t)(int16_t)(1 - 0x41));               // idDeltas
+        put16(sub, (uint32_t)(int16_t)(5 - 0x42));
+        put16(sub, 1);
+        put16(sub, 0); put16(sub, 0); put16(sub, 0);             // idRangeOffsets
+        cmap.insert(cmap.end(), sub.begin(), sub.end());
+        // name: family/full "StarTestColor" (platform 3,1, lang 0x409)
+        std::vector<uint8_t> name;
+        const char* family = "StarTestColor";
+        int familyLen = (int)std::strlen(family) * 2;
+        put16(name, 0); put16(name, 2); put16(name, 6 + 24);
+        for (int id : {1, 4}) {
+            put16(name, 3); put16(name, 1); put16(name, 0x409);
+            put16(name, (uint32_t)id); put16(name, (uint32_t)familyLen);
+            put16(name, 0);
+        }
+        for (const char* p = family; *p; ++p) put16(name, (uint8_t)*p);
+        // COLR v0 + CPAL (red, blue; third layer = foreground)
+        std::vector<uint8_t> colr, cpal;
+        put16(colr, 0); put16(colr, 1); put32(colr, 14); put32(colr, 20);
+        put16(colr, 3);
+        put16(colr, 1); put16(colr, 0); put16(colr, 3);          // base 'A'
+        put16(colr, 2); put16(colr, 0);                          // red
+        put16(colr, 3); put16(colr, 1);                          // blue
+        put16(colr, 4); put16(colr, 0xFFFF);                     // foreground
+        put16(cpal, 0); put16(cpal, 2); put16(cpal, 1); put16(cpal, 2);
+        put32(cpal, 14); put16(cpal, 0);
+        cpal.insert(cpal.end(), {0, 0, 255, 255});               // BGRA red
+        cpal.insert(cpal.end(), {255, 0, 0, 255});               // BGRA blue
+        // sbix: one strike, ppem=10, glyph 5 = 10x7 magenta PNG.
+        std::vector<uint8_t> magenta;
+        for (int i = 0; i < 10 * 7; ++i)
+            magenta.insert(magenta.end(), {255, 0, 255, 255});
+        std::vector<uint8_t> png = testPngEncode(10, 7, magenta);
+        std::vector<uint8_t> sbix;
+        put16(sbix, 1); put16(sbix, 0); put32(sbix, 1); put32(sbix, 12);
+        put16(sbix, 10); put16(sbix, 72);                        // ppem, ppi
+        uint32_t glyphDataAt = 4 + 7 * 4;                        // rel. to strike
+        for (int i = 0; i < 6; ++i) put32(sbix, glyphDataAt);
+        put32(sbix, glyphDataAt + 8 + (uint32_t)png.size());
+        put16(sbix, 0); put16(sbix, 0);                          // origin x/y
+        sbix.insert(sbix.end(), {'p', 'n', 'g', ' '});
+        sbix.insert(sbix.end(), png.begin(), png.end());
+        // Assemble SFNT.
+        struct TableDef { const char* tag; const std::vector<uint8_t>* data; };
+        std::vector<TableDef> tables = {
+            {"COLR", &colr}, {"CPAL", &cpal}, {"cmap", &cmap},
+            {"glyf", &glyf}, {"head", &head}, {"hhea", &hhea},
+            {"hmtx", &hmtx}, {"loca", &loca}, {"maxp", &maxp},
+            {"name", &name}, {"sbix", &sbix}};
+        std::vector<uint8_t> ttf;
+        put32(ttf, 0x00010000);
+        put16(ttf, (uint32_t)tables.size());
+        put16(ttf, 0); put16(ttf, 0); put16(ttf, 0);
+        size_t dirAt = ttf.size();
+        ttf.resize(dirAt + tables.size() * 16, 0);
+        for (size_t i = 0; i < tables.size(); ++i) {
+            while (ttf.size() % 4) ttf.push_back(0);
+            size_t off = ttf.size();
+            ttf.insert(ttf.end(), tables[i].data->begin(),
+                       tables[i].data->end());
+            size_t rec = dirAt + i * 16;
+            std::memcpy(&ttf[rec], tables[i].tag, 4);
+            for (int k = 0; k < 4; ++k) {
+                ttf[rec + 8 + k] = (uint8_t)(off >> (24 - 8 * k));
+                ttf[rec + 12 + k] =
+                    (uint8_t)(tables[i].data->size() >> (24 - 8 * k));
+            }
+        }
+        starfont::Font colorFont;
+        bool loaded = colorFont.loadFromMemory(ttf.data(), ttf.size());
+        std::vector<starfont::ColorLayer> layers;
+        bool layersOk = loaded && colorFont.hasColorLayers() &&
+                        colorFont.colorLayers(colorFont.glyphId('A'), layers) &&
+                        layers.size() == 3 && layers[0].color.r == 255 &&
+                        layers[1].color.b == 255 && layers[2].useForeground;
+        starfont::BitmapGlyph bm;
+        bool bitmapOk = loaded && colorFont.hasBitmapGlyphs() &&
+                        colorFont.bitmapGlyph(colorFont.glyphId('B'), 40, bm) &&
+                        bm.width == 10 && bm.height == 7 && bm.ppem == 10 &&
+                        bm.rgba.size() >= 4 && bm.rgba[0] == 255 &&
+                        bm.rgba[1] == 0 && bm.rgba[2] == 255;
+        ctx.check(layersOk && bitmapOk, "font COLR/CPAL + sbix decode",
+                  "loaded=" + std::to_string(loaded) +
+                      " layers=" + std::to_string(layers.size()) +
+                      " bitmap=" + std::to_string(bm.width) + "x" +
+                      std::to_string(bm.height));
+        // WOFF wrap (stored tables) of the same font.
+        {
+            std::vector<uint8_t> woff;
+            put32(woff, 0x774F4646);  // 'wOFF'
+            put32(woff, 0x00010000);  // flavor
+            put32(woff, 0);           // length, patched below
+            put16(woff, (uint32_t)tables.size());
+            put16(woff, 0);           // reserved
+            put32(woff, (uint32_t)ttf.size());  // totalSfntSize
+            put16(woff, 1); put16(woff, 0);     // major/minor version
+            put32(woff, 0); put32(woff, 0); put32(woff, 0);  // meta
+            put32(woff, 0); put32(woff, 0);                  // priv
+            size_t wdirAt = woff.size();
+            woff.resize(wdirAt + tables.size() * 20, 0);
+            for (size_t i = 0; i < tables.size(); ++i) {
+                while (woff.size() % 4) woff.push_back(0);
+                size_t off = woff.size();
+                woff.insert(woff.end(), tables[i].data->begin(),
+                            tables[i].data->end());
+                size_t rec = wdirAt + i * 20;
+                std::memcpy(&woff[rec], tables[i].tag, 4);
+                uint32_t vals[4] = {(uint32_t)off,
+                                    (uint32_t)tables[i].data->size(),
+                                    (uint32_t)tables[i].data->size(), 0};
+                for (int f = 0; f < 4; ++f)
+                    for (int k = 0; k < 4; ++k)
+                        woff[rec + 4 + f * 4 + k] =
+                            (uint8_t)(vals[f] >> (24 - 8 * k));
+            }
+            for (int k = 0; k < 4; ++k)
+                woff[8 + k] = (uint8_t)(woff.size() >> (24 - 8 * k));
+            starfont::Font woffFont;
+            std::vector<starfont::ColorLayer> woffLayers;
+            bool woffOk = woffFont.loadFromMemory(woff.data(), woff.size()) &&
+                          woffFont.container() == "woff" &&
+                          woffFont.colorLayers(woffFont.glyphId('A'),
+                                               woffLayers) &&
+                          woffLayers.size() == 3;
+            ctx.check(woffOk, "font WOFF container (stored tables)",
+                      "container=" + woffFont.container());
+        }
+        if (starfont::woff2BrotliAvailable())
+            ctx.check(true, "font WOFF2 brotli decoder available",
+                      "brotlidec loaded");
+        else
+            ctx.skip("font WOFF2 brotli decoder available",
+                     "no brotlidec.dll beside exe / STARPLAYER_BROTLI_DLL");
+        // Render through SVG, PDF (embedded FontFile2) and EPS. 'A' at
+        // x=5 (40px em: red 5-25, blue 25-45, green foreground strip at
+        // the bottom), 'B' bitmap at x=55 (magenta 55-95).
+        starfont::registerFontData("StarTestColor", ttf.data(), ttf.size());
+        auto colorPixelsOk = [&](const StarRasterImage& img, int baseY) {
+            // baseY = image row of the baseline; glyph top is 28px above.
+            TestPixel red = testPixelAt(img, 15, baseY - 20);
+            TestPixel blue = testPixelAt(img, 35, baseY - 20);
+            TestPixel fg = testPixelAt(img, 15, baseY - 4);
+            TestPixel mag = testPixelAt(img, 75, baseY - 14);
+            return red.r > 200 && red.g < 80 && red.b < 80 && blue.b > 200 &&
+                   blue.r < 80 && fg.g > 150 && fg.r < 80 && fg.b < 80 &&
+                   mag.r > 200 && mag.b > 200 && mag.g < 80;
+        };
+        auto colorDetail = [&](const StarRasterImage& img, int baseY) {
+            return "red=" + testPixelStr(testPixelAt(img, 15, baseY - 20)) +
+                   " blue=" + testPixelStr(testPixelAt(img, 35, baseY - 20)) +
+                   " fg=" + testPixelStr(testPixelAt(img, 15, baseY - 4)) +
+                   " bitmap=" + testPixelStr(testPixelAt(img, 75, baseY - 14)) +
+                   " " + img.error;
+        };
+        {
+            StarRasterImage img;
+            bool ok = testRenderSvg(
+                testSvgWrap(
+                    "<text x='5' y='90' font-family='StarTestColor' "
+                    "font-size='40' fill='#00ff00'>A</text>"
+                    "<text x='55' y='90' font-family='StarTestColor' "
+                    "font-size='40' fill='#00ff00'>B</text>"),
+                img);
+            ctx.check(ok && colorPixelsOk(img, 90),
+                      "svg COLR + sbix color text", colorDetail(img, 90));
+        }
+        {
+            // testPagePdf: 1 catalog, 2 pages, 3 page, 4 content,
+            // extras from 5: font, descriptor, font file.
+            std::string pdf = testPagePdf(
+                "BT /F1 40 Tf 0 1 0 rg 5 10 Td (A) Tj ET "
+                "BT /F1 40 Tf 0 1 0 rg 55 10 Td (B) Tj ET",
+                "<< /Font << /F1 5 0 R >> >>",
+                {"<< /Type /Font /Subtype /TrueType "
+                 "/BaseFont /StarTestColor /Encoding /WinAnsiEncoding "
+                 "/FirstChar 65 /LastChar 66 /Widths [1000 1000] "
+                 "/FontDescriptor 6 0 R >>",
+                 "<< /Type /FontDescriptor /FontName /StarTestColor "
+                 "/Flags 4 /FontBBox [0 0 1000 700] /Ascent 800 "
+                 "/Descent -200 /CapHeight 700 /StemV 80 "
+                 "/FontFile2 7 0 R >>",
+                 TestPdf::streamObj(
+                     "/Length1 " + std::to_string(ttf.size()), ttf)});
+            StarRasterImage img;
+            bool ok = testRenderPdf(pdf, img);
+            ctx.check(ok && colorPixelsOk(img, 90),
+                      "pdf COLR + sbix color text (embedded font)",
+                      colorDetail(img, 90));
+        }
+        {
+            std::string eps =
+                "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n"
+                "/StarTestColor findfont 40 scalefont setfont\n"
+                "0 1 0 setrgbcolor\n"
+                "5 10 moveto (A) show\n"
+                "55 10 moveto (B) show\n"
+                "showpage\n%%EOF\n";
+            StarRasterImage img;
+            bool ok = StarRenderEps((const uint8_t*)eps.data(), eps.size(),
+                                    100, 100, img);
+            ctx.check(ok && colorPixelsOk(img, 90),
+                      "eps COLR + sbix color text", colorDetail(img, 90));
+        }
+    }
     // --- bare CFF (Type1C) generated in-test ---
     {
         // Minimal CFF: .notdef + 'A' triangle, charset SID 34 = "A".
@@ -10301,7 +10779,7 @@ bool starSvgPdf29SelfTestInternal(std::wstring& report) {
         g_pdfPassword = savedPassword;
         g_pdfPasswordSet = savedPasswordSet;
     }
-    ctx.line("SUMMARY", "starplayer 3.1.0 self-test",
+    ctx.line("SUMMARY", "starplayer 3.2.0 self-test",
              "pass=" + std::to_string(ctx.passed) +
                  " fail=" + std::to_string(ctx.failed) +
                  " skip=" + std::to_string(ctx.skipped));

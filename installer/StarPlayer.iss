@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v3.1.0 (Build 20261221)
+;  StarPlayer Inno Setup installer  –  v3.2.0 (Build 20261222)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,8 +16,8 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "3.1.0"
-#define MyAppBuild "20261221"
+#define MyAppVersion "3.2.0"
+#define MyAppBuild "20261222"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -72,7 +72,7 @@ Source: "..\build64_ninja\mfplat.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreve
 Source: "..\build64_ninja\mf.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\build64_ninja\mfreadwrite.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\src\MfShim\README-MF-SHIM.md"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
-Source: "..\docs\SMOKE-TEST-v3.1.0.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\SMOKE-TEST-v3.2.0.md"; DestDir: "{app}"; Flags: ignoreversion
 ; --- Bundled FFmpeg runtime (engine delay-load + tools) ---
 Source: "..\deps\ffmpeg\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -82,6 +82,9 @@ Source: "..\deps\ffmpeg\bin\swscale-10.dll"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\deps\ffmpeg\bin\avdevice-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\bin\avfilter-12.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+; --- Brotli decoder for WOFF2 fonts (dynamically loaded by WicFont; MIT) ---
+Source: "..\deps\brotli\bin\brotlidec.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\deps\brotli\LICENSE"; DestDir: "{app}"; DestName: "LICENSE-brotli.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"

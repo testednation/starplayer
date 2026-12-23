@@ -1,4 +1,4 @@
-# StarPlayer v3.1.0 — 10-minute smoke test (real Windows)
+# StarPlayer v3.2.0 — 10-minute smoke test (real Windows)
 
 For a real Windows 10/11 PC. Wine results do not count for the
 Movies & TV / Photos / Paint / Explorer steps — those are exactly what
@@ -6,8 +6,9 @@ this checklist exists to prove. Work top to bottom; each step says what
 "good" looks like. Stop and report at the first failure (see
 "What to report back" at the end) instead of pushing on.
 
-You need: the v3.1.0 installer (x64; use x86 only on 32-bit Windows),
-one MKV file, one HEVC file, one AV1 file, one SVG, one PDF (a scanned/OCR PDF if you have one), one animated JPEG XL (.jxl) if available, one JPEG
+You need: the v3.2.0 installer (x64; use x86 only on 32-bit Windows),
+one MKV file, one HEVC file, one AV1 file, one SVG, one PDF (a scanned/OCR PDF if you have one), one animated JPEG XL (.jxl) if available,
+one SVG or PDF using an embedded WOFF2 or color (COLR/sbix) font if available, one JPEG
 photo with EXIF (any phone photo), and ~10 minutes. Admin rights are
 needed for codec registration (UAC prompts are expected).
 
@@ -103,17 +104,27 @@ a failure. A camera that Windows Camera sees but StarPlayer does not
 list is a failure — report both names exactly as shown.
 
 
-## 8b. v3.1.0 spot checks (1 min)
+## 8b. v3.2.0 spot checks (1 min)
 
 - [ ] Open the scanned/OCR PDF in Photos/Explorer thumbnail: pages
-      render with text (JBIG2 images no longer skipped). A blank page
-      where Acrobat shows text = failure; note the PDF producer.
+      render with text (JBIG2 images, incl. Huffman/MMR-coded, no
+      longer skipped). A blank page where Acrobat shows text =
+      failure; note the PDF producer.
+- [ ] Check the install folder contains `brotlidec.dll` and
+      `LICENSE-brotli.txt` beside `StarPlayer.exe` (WOFF2 fonts need
+      it; a missing-DLL prompt at launch = failure).
+- [ ] If you have an SVG/PDF with an embedded WOFF2 or color font,
+      open it in Photos: text renders in the real font, color glyphs
+      in color. Fallback/stroke-font text or monochrome color glyphs
+      = note it (not a hard failure if the file is exotic).
 - [ ] Open the animated .jxl in Photos: it animates / shows frames.
       Still-only = note it (frame delays may vary).
 - [ ] In StarPlayer, seek to the middle of a long file, scrub
       forward/back, and play at 2x/4x: picture follows, no hang.
 
-Good: PDF text visible, JXL animates or is noted, scrub/rate smooth.
+Good: PDF text visible, brotlidec.dll present with no launch prompt,
+WOFF2/color-font text renders or is noted, JXL animates or is noted,
+scrub/rate smooth.
 
 ## 9. Uninstall / restore stock (1 min)
 

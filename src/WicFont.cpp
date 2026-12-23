@@ -25,6 +25,9 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <dlfcn.h>  // dlopen libbrotlidec for WOFF2 (glibc >= 2.34: in libc)
+#endif
 #endif
 
 namespace starfont {
@@ -74,7 +77,1026 @@ std::string familyKey(const std::string& s) {
     return out;
 }
 
+// ------------------------------------------------------- DEFLATE inflate
+// Own inflate (WicSvgPdf.cpp has one too, but in its anonymous namespace;
+// WOFF tables and PNG bitmap glyphs need it here). RFC 1951 raw + RFC
+// 1950 zlib wrapper.
+struct BitReader {
+    const uint8_t* d = nullptr;
+    size_t n = 0, pos = 0;
+    uint32_t bitbuf = 0;
+    int bitcnt = 0;
+    bool fill() {
+        while (bitcnt <= 24) {
+            if (pos >= n) return bitcnt > 0;
+            bitbuf |= (uint32_t)d[pos++] << bitcnt;
+            bitcnt += 8;
+        }
+        return true;
+    }
+    int bits(int count) {
+        if (count == 0) return 0;
+        if (!fill() && bitcnt < count) return -1;
+        int v = (int)(bitbuf & ((1u << count) - 1));
+        bitbuf >>= count;
+        bitcnt -= count;
+        return v;
+    }
+    void alignByte() {
+        int drop = bitcnt & 7;
+        bitbuf >>= drop;
+        bitcnt -= drop;
+    }
+};
+struct Huffman {
+    uint16_t counts[16] = {};
+    std::vector<uint16_t> symbols;
+    bool build(const uint8_t* lengths, int n) {
+        std::memset(counts, 0, sizeof(counts));
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] > 15) return false;
+            counts[lengths[i]]++;
+        }
+        if (counts[0] == n) return false;  // no codes
+        int left = 1;
+        for (int len = 1; len < 16; ++len) {
+            left <<= 1;
+            left -= counts[len];
+            if (left < 0) return false;  // over-subscribed
+        }
+        uint16_t offs[16] = {};
+        for (int len = 1; len < 15; ++len) offs[len + 1] = offs[len] + counts[len];
+        symbols.assign(n, 0);
+        int total = 0;
+        for (int i = 0; i < n; ++i)
+            if (lengths[i]) { symbols[offs[lengths[i]]++] = (uint16_t)i; ++total; }
+        symbols.resize(total);
+        return true;
+    }
+    int decode(BitReader& br) const {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; ++len) {
+            int bit = br.bits(1);
+            if (bit < 0) return -1;
+            code |= bit;
+            int count = counts[len];
+            if (code - first < count) return symbols[index + (code - first)];
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        return -1;
+    }
+};
+bool inflateRaw(const uint8_t* d, size_t n, std::vector<uint8_t>& out,
+                size_t maxOut = 256u << 20) {
+    static const int kLenBase[] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
+                                   35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const int kLenExtra[] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,
+                                    3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static const int kDistBase[] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,
+                                    193,257,385,513,769,1025,1537,2049,3073,
+                                    4097,6145,8193,12289,16385,24577};
+    static const int kDistExtra[] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,
+                                     7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    BitReader br{d, n};
+    for (;;) {
+        int bfinal = br.bits(1);
+        int btype = br.bits(2);
+        if (bfinal < 0 || btype < 0 || btype == 3) return false;
+        if (btype == 0) {
+            br.alignByte();
+            // Stored block: LEN/NLEN at byte boundary of the raw stream.
+            size_t bytePos = br.pos - (size_t)(br.bitcnt / 8);
+            if (bytePos + 4 > n) return false;
+            int len = d[bytePos] | (d[bytePos + 1] << 8);
+            int nlen = d[bytePos + 2] | (d[bytePos + 3] << 8);
+            if (len != (nlen ^ 0xFFFF) || bytePos + 4 + (size_t)len > n)
+                return false;
+            if (out.size() + (size_t)len > maxOut) return false;
+            out.insert(out.end(), d + bytePos + 4, d + bytePos + 4 + len);
+            br.pos = bytePos + 4 + (size_t)len;
+            br.bitbuf = 0;
+            br.bitcnt = 0;
+        } else {
+            Huffman lit, dist;
+            if (btype == 1) {
+                uint8_t litLen[288], distLen[32];
+                for (int i = 0; i < 288; ++i)
+                    litLen[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+                for (int i = 0; i < 32; ++i) distLen[i] = 5;
+                if (!lit.build(litLen, 288) || !dist.build(distLen, 32))
+                    return false;
+            } else {
+                int hlit = br.bits(5), hdist = br.bits(5), hclen = br.bits(4);
+                if (hlit < 0 || hdist < 0 || hclen < 0) return false;
+                hlit += 257; hdist += 1; hclen += 4;
+                static const int kOrder[] = {16,17,18,0,8,7,9,6,10,5,11,4,
+                                             12,3,13,2,14,1,15};
+                uint8_t codeLen[19] = {};
+                for (int i = 0; i < hclen; ++i) {
+                    int v = br.bits(3);
+                    if (v < 0) return false;
+                    codeLen[kOrder[i]] = (uint8_t)v;
+                }
+                Huffman codeHuff;
+                if (!codeHuff.build(codeLen, 19)) return false;
+                uint8_t lengths[288 + 32] = {};
+                int total = hlit + hdist;
+                if (total > 288 + 32) return false;
+                for (int i = 0; i < total;) {
+                    int sym = codeHuff.decode(br);
+                    if (sym < 0) return false;
+                    if (sym < 16) {
+                        lengths[i++] = (uint8_t)sym;
+                    } else if (sym == 16) {
+                        if (i == 0) return false;
+                        int rep = br.bits(2);
+                        if (rep < 0) return false;
+                        rep += 3;
+                        if (i + rep > total) return false;
+                        while (rep--) { lengths[i] = lengths[i - 1]; ++i; }
+                    } else {
+                        int rep = br.bits(sym == 17 ? 3 : 7);
+                        if (rep < 0) return false;
+                        rep += sym == 17 ? 3 : 11;
+                        if (i + rep > total) return false;
+                        while (rep--) lengths[i++] = 0;
+                    }
+                }
+                if (!lit.build(lengths, hlit)) return false;
+                // A single distance code of length 0/1 is legal-ish; pad.
+                if (!dist.build(lengths + hlit, hdist)) {
+                    uint8_t one[32] = {};
+                    if (hdist == 1 && lengths[hlit] == 0) {
+                        one[0] = 1;
+                        if (!dist.build(one, 1)) return false;
+                    } else return false;
+                }
+            }
+            for (;;) {
+                int sym = lit.decode(br);
+                if (sym < 0) return false;
+                if (sym < 256) {
+                    if (out.size() + 1 > maxOut) return false;
+                    out.push_back((uint8_t)sym);
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    int idx = sym - 257;
+                    if (idx >= 29) return false;
+                    int len = kLenBase[idx];
+                    if (kLenExtra[idx]) {
+                        int e = br.bits(kLenExtra[idx]);
+                        if (e < 0) return false;
+                        len += e;
+                    }
+                    int dsym = dist.decode(br);
+                    if (dsym < 0 || dsym >= 30) return false;
+                    int distv = kDistBase[dsym];
+                    if (kDistExtra[dsym]) {
+                        int e = br.bits(kDistExtra[dsym]);
+                        if (e < 0) return false;
+                        distv += e;
+                    }
+                    if ((size_t)distv > out.size() ||
+                        out.size() + (size_t)len > maxOut)
+                        return false;
+                    size_t from = out.size() - (size_t)distv;
+                    for (int i = 0; i < len; ++i) out.push_back(out[from + i]);
+                }
+            }
+        }
+        if (bfinal) break;
+    }
+    return true;
+}
+bool inflateZlib(const uint8_t* d, size_t n, std::vector<uint8_t>& out,
+                 size_t expected = 0) {
+    if (n < 2) return false;
+    // zlib header: CM=8, FCHECK valid; preset dictionary not supported.
+    if ((d[0] & 0x0F) != 8 || ((d[0] << 8) | d[1]) % 31 != 0 || (d[1] & 0x20))
+        return inflateRaw(d, n, out);  // tolerate raw streams
+    if (expected) out.reserve(expected);
+    return inflateRaw(d + 2, n - 2, out);
+}
+
+// ------------------------------------------------------- Brotli (dynamic)
+// The bundled FFmpeg DLLs link Brotli statically into avformat but do
+// not export BrotliDecoder* symbols (probed Dec 2026), and no zlib/
+// brotli library is linked by CMake. So WOFF2 decoding dynamically
+// loads a Brotli decoder when one is available; see header notes.
+using BrotliDecompressFn = int (*)(size_t, const uint8_t*, size_t*, uint8_t*);
+BrotliDecompressFn brotliDecompressFn() {
+    static BrotliDecompressFn fn = []() -> BrotliDecompressFn {
+        const char* env = std::getenv("STARPLAYER_BROTLI_DLL");
+#if defined(_WIN32)
+        auto tryLoad = [](const char* name, bool load) -> BrotliDecompressFn {
+            if (!name || !*name) return nullptr;
+            HMODULE h = load ? LoadLibraryA(name) : GetModuleHandleA(name);
+            if (!h) return nullptr;
+            return (BrotliDecompressFn)(void*)GetProcAddress(
+                h, "BrotliDecoderDecompress");
+        };
+        if (auto f = tryLoad(env, true)) return f;
+        if (auto f = tryLoad("brotlidec.dll", true)) return f;
+        if (auto f = tryLoad("libbrotlidec.dll", true)) return f;
+        // Already-loaded FFmpeg (in case a future build exports Brotli);
+        // do not LoadLibrary avformat just for this.
+        if (auto f = tryLoad("avformat-63.dll", false)) return f;
+        if (auto f = tryLoad("avformat-lav-63.dll", false)) return f;
+        return nullptr;
+#elif defined(__linux__)
+        auto tryLoad = [](const char* name) -> BrotliDecompressFn {
+            if (!name || !*name) return nullptr;
+            void* h = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!h) return nullptr;
+            return (BrotliDecompressFn)dlsym(h, "BrotliDecoderDecompress");
+        };
+        if (auto f = tryLoad(env)) return f;
+        if (auto f = tryLoad("libbrotlidec.so.1")) return f;
+        if (auto f = tryLoad("libbrotlidec.so")) return f;
+        return nullptr;
+#else
+        (void)env;
+        return nullptr;
+#endif
+    }();
+    return fn;
+}
+bool brotliDecompress(const uint8_t* d, size_t n, std::vector<uint8_t>& out,
+                      size_t expected) {
+    BrotliDecompressFn fn = brotliDecompressFn();
+    if (!fn || expected == 0 || expected > (256u << 20)) return false;
+    out.assign(expected, 0);
+    size_t outSize = expected;
+    if (fn(n, d, &outSize, out.data()) != 1 || outSize != expected) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------- SFNT assembly
+struct SfntTable {
+    uint32_t tag = 0;
+    std::vector<uint8_t> data;
+};
+void appendU16(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)(x >> 8));
+    v.push_back((uint8_t)x);
+}
+void appendI16(std::vector<uint8_t>& v, int x) { appendU16(v, (uint32_t)(uint16_t)x); }
+void appendU32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)(x >> 24));
+    v.push_back((uint8_t)(x >> 16));
+    v.push_back((uint8_t)(x >> 8));
+    v.push_back((uint8_t)x);
+}
+void setU16(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    if (off + 2 <= v.size()) {
+        v[off] = (uint8_t)(x >> 8);
+        v[off + 1] = (uint8_t)x;
+    }
+}
+void setU32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    if (off + 4 <= v.size()) {
+        v[off] = (uint8_t)(x >> 24);
+        v[off + 1] = (uint8_t)(x >> 16);
+        v[off + 2] = (uint8_t)(x >> 8);
+        v[off + 3] = (uint8_t)x;
+    }
+}
+uint32_t sfntChecksum(const uint8_t* d, size_t n) {
+    uint32_t sum = 0;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        sum += ((uint32_t)d[i] << 24) | ((uint32_t)d[i + 1] << 16) |
+               ((uint32_t)d[i + 2] << 8) | d[i + 3];
+    if (i < n) {
+        uint32_t last = 0;
+        for (size_t k = 0; i + k < n; ++k) last |= (uint32_t)d[i + k] << (24 - 8 * k);
+        sum += last;
+    }
+    return sum;
+}
+// Assemble an SFNT from decoded tables (sorted by tag, 4-byte aligned).
+bool buildSfnt(uint32_t flavor, std::vector<SfntTable> tables,
+               std::vector<uint8_t>& out) {
+    std::sort(tables.begin(), tables.end(),
+              [](const SfntTable& a, const SfntTable& b) { return a.tag < b.tag; });
+    int numTables = (int)tables.size();
+    int entrySelector = 0;
+    while ((1 << (entrySelector + 1)) <= numTables) ++entrySelector;
+    int searchRange = (1 << entrySelector) * 16;
+    out.clear();
+    appendU32(out, flavor);
+    appendU16(out, (uint32_t)numTables);
+    appendU16(out, (uint32_t)searchRange);
+    appendU16(out, (uint32_t)entrySelector);
+    appendU16(out, (uint32_t)(numTables * 16 - searchRange));
+    size_t dirOff = out.size();
+    out.resize(dirOff + 16 * (size_t)numTables, 0);
+    for (int i = 0; i < numTables; ++i) {
+        while (out.size() & 3) out.push_back(0);
+        size_t off = out.size();
+        const SfntTable& t = tables[i];
+        uint32_t checksum;
+        if (t.tag == makeTag("head") && t.data.size() >= 12) {
+            std::vector<uint8_t> copy = t.data;
+            setU32(copy, 8, 0);  // checkSumAdjustment excluded
+            checksum = sfntChecksum(copy.data(), copy.size());
+        } else {
+            checksum = sfntChecksum(t.data.data(), t.data.size());
+        }
+        setU32(out, dirOff + 16 * (size_t)i, t.tag);
+        setU32(out, dirOff + 16 * (size_t)i + 4, checksum);
+        setU32(out, dirOff + 16 * (size_t)i + 8, (uint32_t)off);
+        setU32(out, dirOff + 16 * (size_t)i + 12, (uint32_t)t.data.size());
+        out.insert(out.end(), t.data.begin(), t.data.end());
+    }
+    return numTables > 0;
+}
+SfntTable* findTable(std::vector<SfntTable>& tables, const char* tag) {
+    uint32_t want = makeTag(tag);
+    for (auto& t : tables)
+        if (t.tag == want) return &t;
+    return nullptr;
+}
+uint16_t tableU16(const SfntTable* t, size_t off) {
+    if (!t || off + 2 > t->data.size()) return 0;
+    return (uint16_t)((t->data[off] << 8) | t->data[off + 1]);
+}
+int16_t tableI16(const SfntTable* t, size_t off) { return (int16_t)tableU16(t, off); }
+
+// ------------------------------------------------------- WOFF
+bool decodeWoff(const uint8_t* d, size_t n, std::vector<uint8_t>& sfnt) {
+    Reader r{d, n};
+    if (n < 44 || r.u32(0) != makeTag("wOFF")) return false;
+    uint32_t flavor = r.u32(4);
+    int numTables = r.u16(12);
+    if (numTables <= 0 || numTables > 512) return false;
+    std::vector<SfntTable> tables;
+    for (int i = 0; i < numTables; ++i) {
+        size_t rec = 44 + 20 * (size_t)i;
+        if (!r.ok(rec, 20)) return false;
+        SfntTable t;
+        t.tag = r.tag(rec);
+        size_t off = r.u32(rec + 4), compLen = r.u32(rec + 8);
+        size_t origLen = r.u32(rec + 12);
+        if (!r.ok(off, compLen) || origLen > (256u << 20)) return false;
+        if (compLen == origLen) {
+            t.data.assign(d + off, d + off + compLen);
+        } else if (compLen < origLen) {
+            if (!inflateZlib(d + off, compLen, t.data, origLen) ||
+                t.data.size() != origLen)
+                return false;
+        } else {
+            return false;
+        }
+        tables.push_back(std::move(t));
+    }
+    return buildSfnt(flavor, std::move(tables), sfnt);
+}
+
+// ------------------------------------------------------- WOFF2
+const char* const kWoff2KnownTags[63] = {
+    "cmap","head","hhea","hmtx","maxp","name","OS/2","post","cvt ","fpgm",
+    "glyf","loca","prep","CFF ","VORG","EBDT","EBLC","gasp","hdmx","kern",
+    "LTSH","PCLT","VDMX","vhea","vmtx","BASE","GDEF","GPOS","GSUB","EBSC",
+    "JSTF","MATH","CBDT","CBLC","COLR","CPAL","SVG ","sbix","acnt","avar",
+    "bdat","bloc","bsln","cvar","fdsc","feat","fmtx","fvar","gvar","hsty",
+    "just","lcar","mort","morx","opbd","prop","trak","Zapf","Silf","Glat",
+    "Gloc","Feat","Sill"};
+bool readBase128(const uint8_t* d, size_t n, size_t& pos, uint32_t& value) {
+    value = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (pos >= n) return false;
+        uint8_t b = d[pos++];
+        if (i == 0 && b == 0x80) return false;  // leading zero
+        if (value > (0xFFFFFFFFu >> 7)) return false;
+        value = (value << 7) | (b & 0x7F);
+        if (!(b & 0x80)) return true;
+    }
+    return false;  // longer than 5 bytes
+}
+struct StreamCursor {
+    const uint8_t* d = nullptr;
+    size_t n = 0, pos = 0;
+    bool u8(uint8_t& v) {
+        if (pos >= n) return false;
+        v = d[pos++];
+        return true;
+    }
+    bool bytes(size_t count, const uint8_t*& p) {
+        if (count > n - pos) return false;
+        p = d + pos;
+        pos += count;
+        return true;
+    }
+    // 255UInt16 encoding.
+    bool u255(uint32_t& v) {
+        uint8_t code;
+        if (!u8(code)) return false;
+        if (code == 253) {
+            uint8_t hi, lo;
+            if (!u8(hi) || !u8(lo)) return false;
+            v = ((uint32_t)hi << 8) | lo;
+        } else if (code == 254) {
+            uint8_t b;
+            if (!u8(b)) return false;
+            v = (uint32_t)b + 506;
+        } else if (code == 255) {
+            uint8_t b;
+            if (!u8(b)) return false;
+            v = (uint32_t)b + 253;
+        } else {
+            v = code;
+        }
+        return true;
+    }
+    bool done() const { return pos >= n; }
+};
+struct Woff2Point { int x, y; bool on; };
+// Re-encode one simple glyph in classic glyf form.
+void appendSimpleGlyph(std::vector<uint8_t>& glyf, const int bbox[4],
+                       const std::vector<int>& endPts,
+                       const std::vector<Woff2Point>& points,
+                       const uint8_t* instructions, size_t instructionLen,
+                       bool overlapSimple) {
+    appendI16(glyf, (int)endPts.size());
+    for (int i = 0; i < 4; ++i) appendI16(glyf, bbox[i]);
+    for (int e : endPts) appendU16(glyf, (uint32_t)e);
+    appendU16(glyf, (uint32_t)instructionLen);
+    glyf.insert(glyf.end(), instructions, instructions + instructionLen);
+    std::vector<uint8_t> flags, xBytes, yBytes;
+    int prevX = 0, prevY = 0;
+    for (size_t i = 0; i < points.size(); ++i) {
+        int dx = points[i].x - prevX, dy = points[i].y - prevY;
+        prevX = points[i].x;
+        prevY = points[i].y;
+        uint8_t flag = points[i].on ? 0x01 : 0;
+        if (i == 0 && overlapSimple) flag |= 0x40;
+        if (dx == 0) flag |= 0x10;
+        else if (dx >= -255 && dx <= 255) {
+            flag |= 0x02;
+            if (dx > 0) flag |= 0x10;
+            xBytes.push_back((uint8_t)std::abs(dx));
+        } else {
+            xBytes.push_back((uint8_t)((uint16_t)dx >> 8));
+            xBytes.push_back((uint8_t)dx);
+        }
+        if (dy == 0) flag |= 0x20;
+        else if (dy >= -255 && dy <= 255) {
+            flag |= 0x04;
+            if (dy > 0) flag |= 0x20;
+            yBytes.push_back((uint8_t)std::abs(dy));
+        } else {
+            yBytes.push_back((uint8_t)((uint16_t)dy >> 8));
+            yBytes.push_back((uint8_t)dy);
+        }
+        flags.push_back(flag);
+    }
+    for (size_t i = 0; i < flags.size();) {
+        size_t run = 1;
+        while (i + run < flags.size() && flags[i + run] == flags[i] && run < 256)
+            ++run;
+        if (run > 1) {
+            glyf.push_back((uint8_t)(flags[i] | 0x08));
+            glyf.push_back((uint8_t)(run - 1));
+            i += run;
+        } else {
+            glyf.push_back(flags[i++]);
+        }
+    }
+    glyf.insert(glyf.end(), xBytes.begin(), xBytes.end());
+    glyf.insert(glyf.end(), yBytes.begin(), yBytes.end());
+}
+// Reconstruct transformed glyf (+ loca) per WOFF2 spec section 5.1.
+// Fills glyphXMins (for transformed hmtx) and locaFormat.
+bool reconstructWoff2Glyf(const std::vector<uint8_t>& data,
+                          std::vector<uint8_t>& glyf,
+                          std::vector<uint8_t>& loca, int& locaFormat,
+                          std::vector<int>& glyphXMins) {
+    Reader r{data.data(), data.size()};
+    if (data.size() < 36 || r.u16(0) != 0) return false;
+    int optionFlags = r.u16(2);
+    int numGlyphs = r.u16(4);
+    locaFormat = r.u16(6);
+    if (locaFormat > 1 || numGlyphs <= 0) return false;
+    size_t streamOff[7], streamSize[7];
+    size_t pos = 36;
+    for (int i = 0; i < 7; ++i) {
+        streamSize[i] = r.u32(8 + 4 * (size_t)i);
+        streamOff[i] = pos;
+        pos += streamSize[i];
+        if (pos > data.size()) return false;
+    }
+    const uint8_t* overlapBitmap = nullptr;
+    if (optionFlags & 1) {
+        size_t bitmapSize = ((size_t)numGlyphs + 7) >> 3;
+        if (pos + bitmapSize > data.size()) return false;
+        overlapBitmap = data.data() + pos;
+        pos += bitmapSize;
+    }
+    if (pos != data.size()) return false;
+    auto stream = [&](int i) {
+        return StreamCursor{data.data() + streamOff[i], streamSize[i], 0};
+    };
+    StreamCursor nPoints = stream(1), flags = stream(2), glyphStream = stream(3);
+    StreamCursor composite = stream(4), bboxStream = stream(5);
+    StreamCursor instructions = stream(6);
+    // bbox bitmap (padded to 4-byte boundary) heads the bbox stream.
+    size_t bboxBitmapSize = (((size_t)numGlyphs + 31) >> 5) << 2;
+    const uint8_t* bboxBitmap = nullptr;
+    if (!bboxStream.bytes(bboxBitmapSize, bboxBitmap)) return false;
+    if (streamSize[0] != 2 * (size_t)numGlyphs) return false;
+    Reader nContour{data.data() + streamOff[0], streamSize[0]};
+    glyf.clear();
+    glyphXMins.assign(numGlyphs, 0);
+    std::vector<uint32_t> offsets;
+    offsets.reserve((size_t)numGlyphs + 1);
+    for (int gid = 0; gid < numGlyphs; ++gid) {
+        offsets.push_back((uint32_t)glyf.size());
+        int nContours = nContour.i16(2 * (size_t)gid);
+        if (nContours == 0) continue;  // empty glyph: no bbox, no streams
+        bool haveBBox = (bboxBitmap[gid >> 3] & (0x80 >> (gid & 7))) != 0;
+        int bbox[4] = {0, 0, 0, 0};
+        auto readBBox = [&]() -> bool {
+            const uint8_t* p;
+            if (!bboxStream.bytes(8, p)) return false;
+            Reader br{p, 8};
+            for (int i = 0; i < 4; ++i) bbox[i] = br.i16(2 * (size_t)i);
+            return true;
+        };
+        if (nContours < 0) {  // composite: component records copied verbatim
+            if (!haveBBox || !readBBox()) return false;
+            size_t glyphStart = glyf.size();
+            appendI16(glyf, -1);
+            for (int i = 0; i < 4; ++i) appendI16(glyf, bbox[i]);
+            bool more = true, haveInstructions = false;
+            while (more) {
+                const uint8_t* rec;
+                if (!composite.bytes(4, rec)) return false;
+                uint16_t compFlags = (uint16_t)((rec[0] << 8) | rec[1]);
+                glyf.insert(glyf.end(), rec, rec + 4);
+                size_t argBytes = (compFlags & 0x0001) ? 4 : 2;
+                if (compFlags & 0x0008) argBytes += 2;        // WE_HAVE_A_SCALE
+                else if (compFlags & 0x0040) argBytes += 4;   // X_AND_Y_SCALE
+                else if (compFlags & 0x0080) argBytes += 8;   // 2_BY_2
+                const uint8_t* args;
+                if (!composite.bytes(argBytes, args)) return false;
+                glyf.insert(glyf.end(), args, args + argBytes);
+                more = (compFlags & 0x0020) != 0;
+                if (compFlags & 0x0100) haveInstructions = true;
+            }
+            if (haveInstructions) {
+                uint32_t instrLen;
+                const uint8_t* instr;
+                if (!glyphStream.u255(instrLen) ||
+                    !instructions.bytes(instrLen, instr))
+                    return false;
+                appendU16(glyf, instrLen);
+                glyf.insert(glyf.end(), instr, instr + instrLen);
+            }
+            (void)glyphStart;
+        } else {  // simple glyph: triplet-encoded points
+            std::vector<int> endPts;
+            int endPoint = -1;
+            for (int i = 0; i < nContours; ++i) {
+                uint32_t pts;
+                if (!nPoints.u255(pts) || pts == 0) return false;
+                endPoint += (int)pts;
+                endPts.push_back(endPoint);
+            }
+            int totalPts = endPoint + 1;
+            std::vector<Woff2Point> points;
+            points.reserve(totalPts);
+            int x = 0, y = 0;
+            auto withSign = [](int flag, int base) {
+                return (flag & 1) ? base : -base;
+            };
+            for (int i = 0; i < totalPts; ++i) {
+                uint8_t rawFlag;
+                if (!flags.u8(rawFlag)) return false;
+                bool onCurve = !(rawFlag & 0x80);
+                int flag = rawFlag & 0x7F;
+                int nBytes = flag < 84 ? 1 : flag < 120 ? 2 : flag < 124 ? 3 : 4;
+                const uint8_t* t;
+                if (!glyphStream.bytes((size_t)nBytes, t)) return false;
+                int dx, dy;
+                if (flag < 10) {
+                    dx = 0;
+                    dy = withSign(flag, ((flag & 14) << 7) + t[0]);
+                } else if (flag < 20) {
+                    dx = withSign(flag, (((flag - 10) & 14) << 7) + t[0]);
+                    dy = 0;
+                } else if (flag < 84) {
+                    int b0 = flag - 20;
+                    dx = withSign(flag, 1 + (b0 & 0x30) + (t[0] >> 4));
+                    dy = withSign(flag >> 1, 1 + ((b0 & 0x0C) << 2) + (t[0] & 0x0F));
+                } else if (flag < 120) {
+                    int b0 = flag - 84;
+                    dx = withSign(flag, 1 + ((b0 / 12) << 8) + t[0]);
+                    dy = withSign(flag >> 1,
+                                  1 + (((b0 % 12) >> 2) << 8) + t[1]);
+                } else if (flag < 124) {
+                    dx = withSign(flag, (t[0] << 4) + (t[1] >> 4));
+                    dy = withSign(flag >> 1, ((t[1] & 0x0F) << 8) + t[2]);
+                } else {
+                    dx = withSign(flag, (t[0] << 8) + t[1]);
+                    dy = withSign(flag >> 1, (t[2] << 8) + t[3]);
+                }
+                x += dx;
+                y += dy;
+                points.push_back({x, y, onCurve});
+            }
+            uint32_t instrLen;
+            const uint8_t* instr;
+            if (!glyphStream.u255(instrLen) ||
+                !instructions.bytes(instrLen, instr))
+                return false;
+            if (haveBBox) {
+                if (!readBBox()) return false;
+            } else {
+                bbox[0] = bbox[2] = points[0].x;
+                bbox[1] = bbox[3] = points[0].y;
+                for (auto& p : points) {
+                    bbox[0] = std::min(bbox[0], p.x);
+                    bbox[1] = std::min(bbox[1], p.y);
+                    bbox[2] = std::max(bbox[2], p.x);
+                    bbox[3] = std::max(bbox[3], p.y);
+                }
+            }
+            bool overlap = overlapBitmap &&
+                           (overlapBitmap[gid >> 3] & (0x80 >> (gid & 7)));
+            appendSimpleGlyph(glyf, bbox, endPts, points, instr, instrLen,
+                              overlap);
+        }
+        glyphXMins[gid] = bbox[0];
+        while (glyf.size() & 3) glyf.push_back(0);  // 4-byte glyph padding
+    }
+    offsets.push_back((uint32_t)glyf.size());
+    if (locaFormat == 0 && glyf.size() >= 0x20000) locaFormat = 1;
+    loca.clear();
+    for (uint32_t off : offsets) {
+        if (locaFormat == 0) appendU16(loca, off / 2);
+        else appendU32(loca, off);
+    }
+    return true;
+}
+// Glyph xMins from an untransformed glyf/loca pair (transformed hmtx).
+std::vector<int> glyfXMins(const std::vector<SfntTable>& tables, int numGlyphs) {
+    std::vector<int> xMins(std::max(numGlyphs, 0), 0);
+    const SfntTable* glyf = nullptr;
+    const SfntTable* loca = nullptr;
+    const SfntTable* head = nullptr;
+    for (auto& t : tables) {
+        if (t.tag == makeTag("glyf")) glyf = &t;
+        else if (t.tag == makeTag("loca")) loca = &t;
+        else if (t.tag == makeTag("head")) head = &t;
+    }
+    if (!glyf || !loca || !head) return xMins;
+    int format = tableI16(head, 50);
+    auto locaAt = [&](int i) -> uint32_t {
+        if (format == 0) return (uint32_t)tableU16(loca, 2 * (size_t)i) * 2;
+        size_t off = 4 * (size_t)i;
+        if (off + 4 > loca->data.size()) return 0;
+        Reader r{loca->data.data(), loca->data.size()};
+        return r.u32(off);
+    };
+    for (int gid = 0; gid < numGlyphs; ++gid) {
+        uint32_t start = locaAt(gid), end = locaAt(gid + 1);
+        if (end > start && start + 4 <= glyf->data.size())
+            xMins[gid] = tableI16(glyf, start + 2);
+    }
+    return xMins;
+}
+// Reconstruct transformed hmtx (WOFF2 spec section 5.2).
+bool reconstructWoff2Hmtx(const std::vector<uint8_t>& data, int numGlyphs,
+                          int numHMetrics, const std::vector<int>& xMins,
+                          std::vector<uint8_t>& hmtx) {
+    if (data.empty() || numGlyphs <= 0) return false;
+    numHMetrics = std::min(numHMetrics, numGlyphs);
+    if (numHMetrics <= 0) return false;
+    uint8_t flagsByte = data[0];
+    if (flagsByte & 0xFC) return false;
+    bool hasLsbArray = !(flagsByte & 1);            // proportional lsbs present
+    bool hasLeftSideBearings = !(flagsByte & 2);    // monospace lsbs present
+    if (hasLsbArray && hasLeftSideBearings) return false;
+    Reader r{data.data(), data.size()};
+    size_t pos = 1;
+    auto readI16s = [&](int count, std::vector<int>& out) {
+        out.clear();
+        for (int i = 0; i < count; ++i) {
+            if (pos + 2 > data.size()) return false;
+            out.push_back(r.i16(pos));
+            pos += 2;
+        }
+        return true;
+    };
+    std::vector<int> advances, lsbs, sideBearings;
+    if (!readI16s(numHMetrics, advances)) return false;
+    if (hasLsbArray) {
+        if (!readI16s(numHMetrics, lsbs)) return false;
+    } else {
+        for (int i = 0; i < numHMetrics; ++i)
+            lsbs.push_back(i < (int)xMins.size() ? xMins[i] : 0);
+    }
+    int numSideBearings = numGlyphs - numHMetrics;
+    if (hasLeftSideBearings) {
+        if (!readI16s(numSideBearings, sideBearings)) return false;
+    } else {
+        for (int i = 0; i < numSideBearings; ++i) {
+            int gid = numHMetrics + i;
+            sideBearings.push_back(gid < (int)xMins.size() ? xMins[gid] : 0);
+        }
+    }
+    if (pos != data.size()) return false;
+    hmtx.clear();
+    for (int i = 0; i < numHMetrics; ++i) {
+        appendU16(hmtx, (uint32_t)(uint16_t)advances[i]);
+        appendI16(hmtx, lsbs[i]);
+    }
+    for (int v : sideBearings) appendI16(hmtx, v);
+    return true;
+}
+bool decodeWoff2(const uint8_t* d, size_t n, std::vector<uint8_t>& sfnt) {
+    Reader r{d, n};
+    if (n < 48 || r.u32(0) != makeTag("wOF2")) return false;
+    uint32_t flavor = r.u32(4);
+    int numTables = r.u16(12);
+    uint32_t totalCompressedSize = r.u32(20);
+    if (numTables <= 0 || numTables > 512) return false;
+    struct Entry {
+        uint32_t tag;
+        uint32_t origLength, length;  // length = bytes in decompressed stream
+        int transformVersion;
+        bool transformed;
+    };
+    std::vector<Entry> entries;
+    size_t pos = 48;
+    size_t totalUncompressed = 0;
+    for (int i = 0; i < numTables; ++i) {
+        if (pos >= n) return false;
+        uint8_t flagsByte = d[pos++];
+        Entry e;
+        e.transformVersion = flagsByte >> 6;
+        int tagIndex = flagsByte & 0x3F;
+        if (tagIndex == 63) {
+            if (pos + 4 > n) return false;
+            e.tag = r.u32(pos);
+            pos += 4;
+        } else {
+            e.tag = makeTag(kWoff2KnownTags[tagIndex]);
+        }
+        if (!readBase128(d, n, pos, e.origLength)) return false;
+        e.length = e.origLength;
+        bool isGlyfLoca = e.tag == makeTag("glyf") || e.tag == makeTag("loca");
+        e.transformed = isGlyfLoca ? e.transformVersion != 3
+                                   : e.transformVersion != 0;
+        if (e.transformed) {
+            if (!readBase128(d, n, pos, e.length)) return false;
+            if (e.tag == makeTag("loca") && e.length != 0) return false;
+        }
+        totalUncompressed += e.length;
+        if (totalUncompressed > (256u << 20)) return false;
+        entries.push_back(e);
+    }
+    if (pos + totalCompressedSize > n) return false;
+    std::vector<uint8_t> stream;
+    if (!brotliDecompress(d + pos, totalCompressedSize, stream,
+                          totalUncompressed))
+        return false;
+    std::vector<SfntTable> tables;
+    std::map<uint32_t, size_t> rawIndex;  // tag -> index into tables
+    size_t streamPos = 0;
+    for (auto& e : entries) {
+        SfntTable t;
+        t.tag = e.tag;
+        t.data.assign(stream.begin() + (long)streamPos,
+                      stream.begin() + (long)(streamPos + e.length));
+        streamPos += e.length;
+        rawIndex[e.tag] = tables.size();
+        tables.push_back(std::move(t));
+    }
+    auto entryFor = [&](const char* tag) -> const Entry* {
+        uint32_t want = makeTag(tag);
+        for (auto& e : entries)
+            if (e.tag == want) return &e;
+        return nullptr;
+    };
+    // Transformed glyf/loca.
+    std::vector<int> xMins;
+    const Entry* glyfEntry = entryFor("glyf");
+    if (glyfEntry && glyfEntry->transformed) {
+        if (glyfEntry->transformVersion != 0) return false;
+        SfntTable* glyf = findTable(tables, "glyf");
+        SfntTable* loca = findTable(tables, "loca");
+        if (!glyf || !loca) return false;
+        std::vector<uint8_t> newGlyf, newLoca;
+        int locaFormat = 0;
+        if (!reconstructWoff2Glyf(glyf->data, newGlyf, newLoca, locaFormat,
+                                  xMins))
+            return false;
+        glyf->data = std::move(newGlyf);
+        loca->data = std::move(newLoca);
+        if (SfntTable* head = findTable(tables, "head"))
+            setU16(head->data, 50, (uint32_t)locaFormat);
+    } else if (const Entry* locaEntry = entryFor("loca")) {
+        if (locaEntry->transformed) return false;  // loca transform w/o glyf
+    }
+    // Transformed hmtx (only transform version 1 is defined).
+    if (const Entry* hmtxEntry = entryFor("hmtx")) {
+        if (hmtxEntry->transformed) {
+            if (hmtxEntry->transformVersion != 1) return false;
+            int numGlyphs = tableU16(findTable(tables, "maxp"), 4);
+            int numHMetrics = tableU16(findTable(tables, "hhea"), 34);
+            if (xMins.empty()) xMins = glyfXMins(tables, numGlyphs);
+            SfntTable* hmtx = findTable(tables, "hmtx");
+            std::vector<uint8_t> newHmtx;
+            if (!hmtx || !reconstructWoff2Hmtx(hmtx->data, numGlyphs,
+                                               numHMetrics, xMins, newHmtx))
+                return false;
+            hmtx->data = std::move(newHmtx);
+        }
+    }
+    // Any other transformed table uses an undefined transform: refuse
+    // rather than guess (spec defines transforms only for glyf/loca/hmtx).
+    for (auto& e : entries) {
+        if (!e.transformed) continue;
+        if (e.tag != makeTag("glyf") && e.tag != makeTag("loca") &&
+            e.tag != makeTag("hmtx"))
+            return false;
+    }
+    (void)rawIndex;
+    return buildSfnt(flavor, std::move(tables), sfnt);
+}
+
+// ------------------------------------------------------- PNG (bitmap glyphs)
+// Minimal PNG decoder for sbix/CBDT embedded strikes: color types
+// 0/2/3/4/6, bit depths 1/2/4/8/16, Adam7 interlace, PLTE + tRNS.
+bool decodePngRgba(const uint8_t* d, size_t n, int& width, int& height,
+                   std::vector<uint8_t>& rgba) {
+    static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (n < 8 || std::memcmp(d, kSig, 8) != 0) return false;
+    Reader r{d, n};
+    int bitDepth = 0, colorType = -1, interlace = 0;
+    width = height = 0;
+    std::vector<uint8_t> palette, trns, idat;
+    size_t pos = 8;
+    bool haveIhdr = false, haveIend = false;
+    while (pos + 12 <= n) {
+        uint32_t len = r.u32(pos);
+        uint32_t type = r.tag(pos + 4);
+        if (pos + 12 + len > n) return false;
+        const uint8_t* chunk = d + pos + 8;
+        if (type == makeTag("IHDR") && len >= 13) {
+            width = (int)r.u32(pos + 8);
+            height = (int)r.u32(pos + 12);
+            bitDepth = chunk[8];
+            colorType = chunk[9];
+            interlace = chunk[12];
+            haveIhdr = true;
+        } else if (type == makeTag("PLTE")) {
+            palette.assign(chunk, chunk + len);
+        } else if (type == makeTag("tRNS")) {
+            trns.assign(chunk, chunk + len);
+        } else if (type == makeTag("IDAT")) {
+            idat.insert(idat.end(), chunk, chunk + len);
+        } else if (type == makeTag("IEND")) {
+            haveIend = true;
+            break;
+        }
+        pos += 12 + len;
+    }
+    if (!haveIhdr || !haveIend || width <= 0 || height <= 0 ||
+        width > 8192 || height > 8192)
+        return false;
+    int channels = colorType == 0 || colorType == 3 ? 1
+                   : colorType == 2 ? 3
+                   : colorType == 4 ? 2
+                   : colorType == 6 ? 4 : 0;
+    if (channels == 0) return false;
+    if (bitDepth != 1 && bitDepth != 2 && bitDepth != 4 && bitDepth != 8 &&
+        bitDepth != 16)
+        return false;
+    if ((colorType == 2 || colorType == 4 || colorType == 6) && bitDepth < 8)
+        return false;
+    std::vector<uint8_t> raw;
+    if (!inflateZlib(idat.data(), idat.size(), raw)) return false;
+    rgba.assign((size_t)width * height * 4, 0);
+    int bitsPerPixel = channels * bitDepth;
+    // Adam7 pass geometry (xStart, yStart, xStep, yStep); pass 0 = whole.
+    static const int kAdam7[7][4] = {{0,0,8,8},{4,0,8,8},{0,4,4,8},{2,0,4,4},
+                                      {0,2,2,4},{1,0,2,2},{0,1,1,2}};
+    int passCount = interlace == 1 ? 7 : 1;
+    size_t rawPos = 0;
+    auto sampleAt = [&](const uint8_t* row, int pixel, int channel) -> int {
+        // Returns the sample scaled to 8 bits (palette: raw index).
+        int bitPos = (pixel * channels + channel) * bitDepth;
+        int bytePos = bitPos >> 3;
+        if (bitDepth == 16) return row[bytePos];
+        if (bitDepth == 8) return row[bytePos];
+        int shift = 8 - bitDepth - (bitPos & 7);
+        int v = (row[bytePos] >> shift) & ((1 << bitDepth) - 1);
+        if (colorType == 3) return v;
+        return v * 255 / ((1 << bitDepth) - 1);
+    };
+    for (int pass = 0; pass < passCount; ++pass) {
+        int x0 = interlace == 1 ? kAdam7[pass][0] : 0;
+        int y0 = interlace == 1 ? kAdam7[pass][1] : 0;
+        int dx = interlace == 1 ? kAdam7[pass][2] : 1;
+        int dy = interlace == 1 ? kAdam7[pass][3] : 1;
+        int passW = (width - x0 + dx - 1) / dx;
+        int passH = (height - y0 + dy - 1) / dy;
+        if (passW <= 0 || passH <= 0) continue;
+        size_t rowBytes = ((size_t)passW * bitsPerPixel + 7) / 8;
+        size_t bpp = std::max(1, bitsPerPixel / 8);
+        std::vector<uint8_t> prevRow(rowBytes, 0), row(rowBytes);
+        for (int py = 0; py < passH; ++py) {
+            if (rawPos + 1 + rowBytes > raw.size()) return false;
+            int filter = raw[rawPos++];
+            std::memcpy(row.data(), raw.data() + rawPos, rowBytes);
+            rawPos += rowBytes;
+            for (size_t i = 0; i < rowBytes; ++i) {
+                int a = i >= bpp ? row[i - bpp] : 0;
+                int b = prevRow[i];
+                int c = i >= bpp ? prevRow[i - bpp] : 0;
+                int recon = row[i];
+                switch (filter) {
+                    case 0: break;
+                    case 1: recon += a; break;
+                    case 2: recon += b; break;
+                    case 3: recon += (a + b) / 2; break;
+                    case 4: {
+                        int p = a + b - c;
+                        int pa = std::abs(p - a), pb = std::abs(p - b),
+                            pc = std::abs(p - c);
+                        recon += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+                        break;
+                    }
+                    default: return false;
+                }
+                row[i] = (uint8_t)recon;
+            }
+            int y = y0 + py * dy;
+            for (int px = 0; px < passW; ++px) {
+                int x = x0 + px * dx;
+                uint8_t* out = &rgba[((size_t)y * width + x) * 4];
+                switch (colorType) {
+                    case 0: {
+                        int g = sampleAt(row.data(), px, 0);
+                        out[0] = out[1] = out[2] = (uint8_t)g;
+                        out[3] = 255;
+                        if (trns.size() >= 2) {
+                            int transparent = (trns[0] << 8) | trns[1];
+                            int rawSample = bitDepth == 16
+                                ? (row[px * 2] << 8) | row[px * 2 + 1]
+                                : sampleAt(row.data(), px, 0);
+                            if (bitDepth < 8)
+                                rawSample = rawSample * ((1 << bitDepth) - 1) / 255;
+                            if (rawSample == transparent) out[3] = 0;
+                        }
+                        break;
+                    }
+                    case 2:
+                        out[0] = (uint8_t)sampleAt(row.data(), px, 0);
+                        out[1] = (uint8_t)sampleAt(row.data(), px, 1);
+                        out[2] = (uint8_t)sampleAt(row.data(), px, 2);
+                        out[3] = 255;
+                        break;
+                    case 3: {
+                        int idx = sampleAt(row.data(), px, 0);
+                        if ((size_t)idx * 3 + 2 < palette.size()) {
+                            out[0] = palette[idx * 3];
+                            out[1] = palette[idx * 3 + 1];
+                            out[2] = palette[idx * 3 + 2];
+                        }
+                        out[3] = idx < (int)trns.size() ? trns[idx] : 255;
+                        break;
+                    }
+                    case 4: {
+                        int g = sampleAt(row.data(), px, 0);
+                        out[0] = out[1] = out[2] = (uint8_t)g;
+                        out[3] = (uint8_t)sampleAt(row.data(), px, 1);
+                        break;
+                    }
+                    case 6:
+                        for (int ch = 0; ch < 4; ++ch)
+                            out[ch] = (uint8_t)sampleAt(row.data(), px, ch);
+                        break;
+                }
+            }
+            prevRow = row;
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+bool woff2BrotliAvailable() { return brotliDecompressFn() != nullptr; }
 
 // ------------------------------------------------------------------ unicode
 std::vector<uint32_t> utf8ToUtf32(const std::string& s) {
@@ -331,6 +1353,10 @@ struct Font::Impl {
         std::vector<int> fdSelect;  // gid -> FD index
         std::vector<double> defaultWidths, nominalWidths;
         bool cidKeyed = false;
+        // CFF2 (default instance only)
+        bool cff2 = false;
+        std::vector<int> regionCounts;  // vsindex -> variation region count
+        std::vector<int> fdVsindex;     // per-FD default vsindex
     } cff;
 
     const std::pair<size_t, size_t>* table(const char* tag) const {
@@ -341,6 +1367,7 @@ struct Font::Impl {
 };
 
 bool parseCff(Font& font, Font::Impl& impl, size_t off, size_t len);
+bool parseCff2(Font& font, Font::Impl& impl, size_t off, size_t len);
 struct FontAccess {
     static void setFamily(Font& f, const std::string& fam, const std::string& full) {
         if (f.family_.empty()) f.family_ = fam;
@@ -398,7 +1425,26 @@ bool Font::loadFromFile(const std::string& path, int faceIndex) {
 
 bool Font::loadFromMemory(const uint8_t* data, size_t size, int faceIndex) {
     valid_ = false;
+    isCff_ = false;
+    isCff2_ = false;
+    container_ = "sfnt";
     if (!data || size < 4) return false;
+    // WOFF/WOFF2 containers are decoded to a reconstructed SFNT first;
+    // everything downstream then works exactly as for TTF/OTF. This also
+    // makes SVG @font-face WOFF/WOFF2 data URIs work via registerFontData.
+    std::vector<uint8_t> decoded;
+    {
+        Reader probe{data, size};
+        uint32_t sig = probe.u32(0);
+        if (sig == makeTag("wOFF") || sig == makeTag("wOF2")) {
+            bool ok = sig == makeTag("wOFF") ? decodeWoff(data, size, decoded)
+                                             : decodeWoff2(data, size, decoded);
+            if (!ok) return false;
+            container_ = sig == makeTag("wOFF") ? "woff" : "woff2";
+            data = decoded.data();
+            size = decoded.size();
+        }
+    }
     impl_ = std::make_unique<Impl>();
     impl_->data.assign(data, data + size);
     impl_->r = Reader{impl_->data.data(), impl_->data.size()};
@@ -406,6 +1452,7 @@ bool Font::loadFromMemory(const uint8_t* data, size_t size, int faceIndex) {
     uint32_t magic = r.u32(0);
     size_t faceOff = 0;
     if (magic == makeTag("ttcf")) {
+        if (container_ == "sfnt") container_ = "ttc";
         uint32_t numFonts = r.u32(8);
         if (faceIndex < 0 || (uint32_t)faceIndex >= numFonts) return false;
         faceOff = r.u32(12 + 4 * (size_t)faceIndex);
@@ -427,10 +1474,15 @@ bool Font::loadFromMemory(const uint8_t* data, size_t size, int faceIndex) {
     } else if (r.u8(0) == 1 && r.u8(1) == 0 && r.u8(2) == 4) {
         bareCff = true;  // CFF header: major=1 minor=0 hdrSize=4
         impl_->tables[makeTag("CFF ")] = {0, size};
+        container_ = "cff";
+    } else if (r.u8(0) == 2 && r.u8(2) >= 5 && r.ok(0, 5)) {
+        bareCff = true;  // bare CFF2 program: major=2, hdrSize, topDictLen
+        impl_->tables[makeTag("CFF2")] = {0, size};
+        container_ = "cff";
     } else {
         return false;
     }
-    isCff_ = impl_->table("CFF ") != nullptr;
+    isCff_ = impl_->table("CFF ") != nullptr || impl_->table("CFF2") != nullptr;
     // head / maxp / hhea
     unitsPerEm_ = 1000;
     if (auto* head = impl_->table("head")) {
@@ -649,10 +1701,13 @@ bool Font::loadFromMemory(const uint8_t* data, size_t size, int faceIndex) {
             }
         }
     }
-    // CFF parse (also sets numGlyphs for bare CFF)
+    // CFF/CFF2 parse (also sets numGlyphs for bare CFF)
     if (isCff_) {
-        auto* cffTab = impl_->table("CFF ");
-        if (!parseCff(*this, *impl_, cffTab->first, cffTab->second)) {
+        auto* cff2Tab = impl_->table("CFF2");
+        auto* cffTab = cff2Tab ? cff2Tab : impl_->table("CFF ");
+        bool parsed = cff2Tab ? parseCff2(*this, *impl_, cffTab->first, cffTab->second)
+                              : parseCff(*this, *impl_, cffTab->first, cffTab->second);
+        if (!parsed) {
             if (bareCff) return false;
             isCff_ = false;
         } else if (bareCff) {
@@ -660,6 +1715,9 @@ bool Font::loadFromMemory(const uint8_t* data, size_t size, int faceIndex) {
             impl_->advances.assign((size_t)std::max(numGlyphs_, 0),
                                     (uint16_t)(unitsPerEm_ / 2));
         }
+        isCff2_ = impl_->cff.cff2;
+        if (isCff2_ && numGlyphs_ <= 0)
+            numGlyphs_ = (int)impl_->cff.charStrings.size();
     }
     if (numGlyphs_ <= 0) return false;
     valid_ = true;
@@ -916,18 +1974,85 @@ std::vector<std::pair<size_t, size_t>> cffIndex(const Reader& r, size_t off,
     next = dataAt + readOff(count) - 1;
     return out;
 }
+// CFF2 INDEX: like CFF INDEX but the count is a 32-bit Card32.
+std::vector<std::pair<size_t, size_t>> cff2Index(const Reader& r, size_t off,
+                                                 size_t& next) {
+    std::vector<std::pair<size_t, size_t>> out;
+    next = off;
+    if (!r.ok(off, 4)) return out;
+    uint32_t count = r.u32(off);
+    if (count == 0) { next = off + 4; return out; }
+    if (count > (1u << 20) || !r.ok(off, 5)) return out;
+    int offSize = r.u8(off + 4);
+    if (offSize < 1 || offSize > 4) return out;
+    size_t offsAt = off + 5;
+    auto readOff = [&](uint32_t i) {
+        size_t p = offsAt + (size_t)i * offSize;
+        uint32_t v = 0;
+        for (int k = 0; k < offSize; ++k) v = (v << 8) | r.u8(p + k);
+        return v;
+    };
+    size_t dataAt = offsAt + (size_t)(count + 1) * offSize;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t o1 = readOff(i), o2 = readOff(i + 1);
+        if (o1 == 0 || o2 < o1) { out.push_back({dataAt, 0}); continue; }
+        out.push_back({dataAt + o1 - 1, o2 - o1});
+    }
+    next = dataAt + readOff(count) - 1;
+    return out;
+}
+// Blend context for CFF2 DICTs: vsindex selects a region-count entry;
+// at the default instance all blend scalars are 0, so a blend collapses
+// to its base values.
+struct DictBlend {
+    const std::vector<int>* regionCounts = nullptr;
+    int vsindex = 0;
+    int regionCount() const {
+        if (!regionCounts || vsindex < 0 ||
+            vsindex >= (int)regionCounts->size())
+            return 0;
+        return (*regionCounts)[vsindex];
+    }
+};
 // DICT operand/operator stream. Callback: op code (12xx encoded as 1200+xx),
-// operands accumulated since last operator.
+// operands accumulated since last operator. With a DictBlend context,
+// CFF2 vsindex (22) updates it and blend (23) collapses the stack to
+// the base values instead of invoking the callback.
 template <typename F>
-void cffDict(const Reader& r, size_t off, size_t len, F&& onOp) {
+void cffDict(const Reader& r, size_t off, size_t len, F&& onOp,
+             DictBlend* blend = nullptr) {
     std::vector<double> stack;
     size_t p = off, end = off + len;
     while (p < end && r.ok(p, 1)) {
         uint8_t b = r.u8(p);
-        if (b <= 21) {
+        // DICT operators are 0..21, 12 xx, and (CFF2) 22 vsindex,
+        // 23 blend, 24 VarStore, 25 maxstack. Operands start at 28.
+        if (b <= 21 || (blend && b >= 22 && b <= 25)) {
             int op = b;
             ++p;
             if (b == 12 && p < end) op = 1200 + r.u8(p++);
+            if (blend && op == 22) {  // vsindex
+                if (!stack.empty()) blend->vsindex = (int)stack.back();
+                onOp(op, stack);
+                stack.clear();
+                continue;
+            }
+            if (blend && op == 23) {  // blend: v1..vn deltas... n blend
+                if (!stack.empty()) {
+                    int n = (int)stack.back();
+                    int k = blend->regionCount();
+                    if (n >= 0 && (int)stack.size() >= n + n * k + 1) {
+                        std::vector<double> base(
+                            stack.end() - 1 - n - n * k,
+                            stack.end() - 1 - n * k);
+                        stack.erase(stack.end() - 1 - n - n * k, stack.end());
+                        stack.insert(stack.end(), base.begin(), base.end());
+                    } else {
+                        stack.clear();
+                    }
+                }
+                continue;
+            }
             onOp(op, stack);
             stack.clear();
         } else if (b == 28) {
@@ -1188,12 +2313,148 @@ bool parseCff(Font& font, Font::Impl& impl, size_t off, size_t len) {
     return true;
 }
 
+// CFF2 parser (default instance). Layout: header (major=2, minor,
+// headerSize, topDictLength u16), Top DICT, Global Subr INDEX (Card32
+// count), then CharStrings / FDArray / FDSelect / VarStore at offsets
+// from the Top DICT. No Name/String INDEX, no charset (glyph order is
+// CID order), no widths in charstrings (hmtx supplies advances).
+bool parseCff2(Font& font, Font::Impl& impl, size_t off, size_t len) {
+    const Reader& r = impl.r;
+    if (!r.ok(off, 5) || r.u8(off) != 2) return false;
+    int hdrSize = r.u8(off + 2);
+    size_t topDictLen = r.u16(off + 3);
+    if (hdrSize < 5 || off + hdrSize + topDictLen > off + len) return false;
+    impl.cff.present = true;
+    impl.cff.cff2 = true;
+    impl.cff.off = off;
+    impl.cff.len = len;
+    impl.cff.cidKeyed = true;  // no charset/glyph names in CFF2
+    size_t next = 0;
+    impl.cff.globalSubrs = cff2Index(r, off + hdrSize + topDictLen, next);
+    size_t charStringsOff = 0, fdArrayOff = 0, fdSelectOff = 0, varStoreOff = 0;
+    size_t privateOff = 0, privateLen = 0;
+    double fontMatrixScale = 0;
+    // Two passes: VarStore first so Top DICT blends (e.g. FontMatrix)
+    // collapse with the right region counts in the second pass.
+    {
+        DictBlend probe{&impl.cff.regionCounts, 0};
+        cffDict(r, off + hdrSize, topDictLen,
+                [&](int op, const std::vector<double>& st) {
+                    if (op == 24 && !st.empty()) varStoreOff = off + (size_t)st[0];
+                },
+                &probe);
+    }
+    // VarStore: u16 length, then ItemVariationStore. Only the per-
+    // vsindex region counts matter at the default instance (blend
+    // scalars are all zero there); fvar defaults need no handling.
+    if (varStoreOff && r.ok(varStoreOff, 2)) {
+        size_t vs = varStoreOff + 2;  // skip length
+        // format u16, varRegionListOffset u32, itemVariationDataCount u16
+        if (r.ok(vs, 8)) {
+            int ivdCount = r.u16(vs + 6);
+            for (int i = 0; i < ivdCount; ++i) {
+                size_t ivd = vs + r.u32(vs + 8 + 4 * (size_t)i);
+                // itemCount u16, shortDeltaCount u16, regionIndexCount u16
+                impl.cff.regionCounts.push_back(r.u16(ivd + 4));
+            }
+        }
+    }
+    DictBlend topBlend{&impl.cff.regionCounts, 0};
+    cffDict(r, off + hdrSize, topDictLen,
+            [&](int op, const std::vector<double>& st) {
+                if (op == 17 && !st.empty()) charStringsOff = off + (size_t)st[0];
+                else if (op == 1236 && !st.empty()) fdArrayOff = off + (size_t)st[0];
+                else if (op == 1237 && !st.empty()) fdSelectOff = off + (size_t)st[0];
+                else if (op == 18 && st.size() >= 2) {
+                    privateLen = (size_t)st[0];
+                    privateOff = off + (size_t)st[1];
+                } else if (op == 1207 && !st.empty()) fontMatrixScale = st[0];
+            },
+            &topBlend);
+    if (fontMatrixScale > 0)
+        FontAccess::setUnitsPerEm(font, (int)std::lround(1.0 / fontMatrixScale));
+    if (charStringsOff == 0) return false;
+    size_t csNext = 0;
+    impl.cff.charStrings = cff2Index(r, charStringsOff, csNext);
+    int numGlyphs = (int)impl.cff.charStrings.size();
+    if (numGlyphs == 0) return false;
+    auto parsePrivate = [&](size_t pOff, size_t pLen, int fdIndex) {
+        size_t subrsOff = 0;
+        DictBlend blend{&impl.cff.regionCounts, 0};
+        if (pOff && pLen) {
+            cffDict(r, pOff, pLen,
+                    [&](int op, const std::vector<double>& st) {
+                        if (op == 19 && !st.empty())
+                            subrsOff = pOff + (size_t)st[0];
+                    },
+                    &blend);
+        }
+        if (fdIndex >= (int)impl.cff.localSubrs.size()) {
+            impl.cff.localSubrs.resize(fdIndex + 1);
+            impl.cff.defaultWidths.resize(fdIndex + 1, 0);
+            impl.cff.nominalWidths.resize(fdIndex + 1, 0);
+            impl.cff.fdVsindex.resize(fdIndex + 1, 0);
+        }
+        impl.cff.fdVsindex[fdIndex] = blend.vsindex;
+        if (subrsOff) {
+            size_t n2 = 0;
+            impl.cff.localSubrs[fdIndex] = cff2Index(r, subrsOff, n2);
+        }
+    };
+    if (fdArrayOff) {
+        size_t n2 = 0;
+        auto fdIndex = cff2Index(r, fdArrayOff, n2);
+        if (fdIndex.empty()) return false;
+        for (size_t fd = 0; fd < fdIndex.size(); ++fd) {
+            size_t fPrivateOff = 0, fPrivateLen = 0;
+            DictBlend blend{&impl.cff.regionCounts, 0};
+            cffDict(r, fdIndex[fd].first, fdIndex[fd].second,
+                    [&](int op, const std::vector<double>& st) {
+                        if (op == 18 && st.size() >= 2) {
+                            fPrivateLen = (size_t)st[0];
+                            fPrivateOff = off + (size_t)st[1];
+                        }
+                    },
+                    &blend);
+            parsePrivate(fPrivateOff, fPrivateLen, (int)fd);
+        }
+        impl.cff.fdSelect.assign(numGlyphs, 0);
+        if (fdSelectOff) {
+            int fmt = r.u8(fdSelectOff);
+            if (fmt == 0) {
+                for (int i = 0; i < numGlyphs; ++i)
+                    impl.cff.fdSelect[i] = r.u8(fdSelectOff + 1 + i);
+            } else if (fmt == 3 || fmt == 4) {
+                // Format 3: u16 ranges; format 4 (CFF2): u32 ranges.
+                bool wide = fmt == 4;
+                uint32_t nRanges = wide ? r.u32(fdSelectOff + 1)
+                                        : r.u16(fdSelectOff + 1);
+                size_t q = fdSelectOff + (wide ? 5 : 3);
+                for (uint32_t i = 0; i < nRanges; ++i) {
+                    uint32_t first = wide ? r.u32(q) : r.u16(q);
+                    int fd = r.u8(q + (wide ? 4 : 2));
+                    uint32_t sentinel = wide ? r.u32(q + 5) : r.u16(q + 3);
+                    for (uint32_t g = first; g < sentinel && g < (uint32_t)numGlyphs; ++g)
+                        impl.cff.fdSelect[g] = fd;
+                    q += wide ? 5 : 3;
+                }
+            }
+        }
+    } else {
+        parsePrivate(privateOff, privateLen, 0);
+    }
+    if (impl.cff.localSubrs.empty()) impl.cff.localSubrs.resize(1);
+    if (impl.cff.fdVsindex.empty()) impl.cff.fdVsindex.resize(1, 0);
+    return true;
+}
+
 // Type2 charstring interpreter.
 namespace {
 struct Type2 {
     const Font::Impl& impl;
     OutlineSink& sink;
     int fd = 0;
+    int vsindex = 0;  // CFF2: current variation-store index
     double x = 0, y = 0;
     bool havePoint = false;
     bool pathOpen = false;
@@ -1332,7 +2593,7 @@ struct Type2 {
             case 14: {  // endchar (seac form has 4 args: adx ady bchar achar)
                 if (st.size() >= 4 && widthPending) st.erase(st.begin());
                 widthPending = false;
-                if (st.size() == 4) {
+                if (st.size() == 4 && !impl.cff.cff2) {
                     // Deprecated seac: composite of base + accent glyphs by
                     // StandardEncoding code. Approximate: draw both glyphs
                     // found by name through the standard encoding names.
@@ -1503,7 +2764,26 @@ struct Type2 {
                 }
                 break;
             }
-            case 15: case 16: { st.clear(); break; }  // vsindex/blend (CFF2)
+            case 15: {  // vsindex (CFF2): operand selects region-count entry
+                vsindex = (int)pop();
+                break;
+            }
+            case 16: {  // blend (CFF2): v1..vn d1,1..dn,1 ... d1,k..dn,k n
+                int n = (int)pop();
+                int k = vsindex >= 0 &&
+                                vsindex < (int)impl.cff.regionCounts.size()
+                            ? impl.cff.regionCounts[vsindex]
+                            : 0;
+                if (n < 0 || (int)st.size() < n + n * k) {
+                    st.clear();
+                    break;
+                }
+                // Default instance: all scalars are 0, keep base values.
+                std::vector<double> base(st.end() - n - n * k, st.end() - n * k);
+                st.erase(st.end() - n - n * k, st.end());
+                st.insert(st.end(), base.begin(), base.end());
+                break;
+            }
             default:
                 // Unknown operator: clear stack to stay in sync.
                 st.clear();
@@ -1586,21 +2866,303 @@ void Type2::drawSeac(int code, double dx, double dy) {
     sub.run(cs.first, cs.second);
 }
 
+namespace {
+// Raw outline without COLR flattening (layer glyphs, recursion guard).
+bool outlineRaw(const Font& font, uint32_t gid, OutlineSink& sink);
+}  // namespace
 bool Font::outline(uint32_t gid, OutlineSink& sink) const {
     if (!valid_ || gid >= (uint32_t)numGlyphs_) return false;
-    if (impl_->cff.present && gid < impl_->cff.charStrings.size()) {
-        auto cs = impl_->cff.charStrings[gid];
+    // COLR v0 color glyph: flatten layers into one silhouette so plain
+    // outline callers draw something sensible; colorLayers() is the
+    // colored path.
+    std::vector<ColorLayer> layers;
+    if (colorLayers(gid, layers)) {
+        bool any = false;
+        for (const ColorLayer& layer : layers)
+            if (outlineRaw(*this, layer.gid, sink)) any = true;
+        if (any) return true;
+    }
+    return outlineRaw(*this, gid, sink);
+}
+namespace {
+bool outlineRaw(const Font& font, uint32_t gid, OutlineSink& sink) {
+    const Font::Impl& impl = FontAccess::impl(font);
+    if (gid >= (uint32_t)font.numGlyphs()) return false;
+    if (impl.cff.present && gid < impl.cff.charStrings.size()) {
+        auto cs = impl.cff.charStrings[gid];
         if (cs.second == 0) return false;
-        Type2 interp(*impl_, sink);
-        interp.fd = gid < impl_->cff.fdSelect.size() ? impl_->cff.fdSelect[gid] : 0;
+        Type2 interp(impl, sink);
+        interp.fd = gid < impl.cff.fdSelect.size() ? impl.cff.fdSelect[gid] : 0;
+        if (impl.cff.cff2) {
+            interp.widthPending = false;  // CFF2 charstrings carry no width
+            interp.vsindex = interp.fd < (int)impl.cff.fdVsindex.size()
+                                 ? impl.cff.fdVsindex[interp.fd]
+                                 : 0;
+        }
         interp.run(cs.first, cs.second);
         return interp.havePoint;
     }
-    if (!impl_->loca.empty()) {
+    if (!impl.loca.empty()) {
         std::vector<std::vector<GlyphPoint>> contours;
-        if (!glyfContours(*impl_, gid, 1, 0, 0, 1, 0, 0, 0, contours)) return false;
+        if (!glyfContours(impl, gid, 1, 0, 0, 1, 0, 0, 0, contours)) return false;
         emitContours(contours, sink);
         return true;
+    }
+    return false;
+}
+}  // namespace
+
+// ------------------------------------------------------------------ color
+bool Font::hasColorLayers() const {
+    auto* colr = impl_->table("COLR");
+    if (!colr || colr->second < 14) return false;
+    const Reader& r = impl_->r;
+    int version = r.u16(colr->first);
+    // v1 headers keep the v0 record fields; accept either when v0
+    // records are present. Pure v1 paint graphs are not supported.
+    return (version == 0 || version == 1) && r.u16(colr->first + 2) > 0;
+}
+bool Font::hasBitmapGlyphs() const {
+    return impl_->table("sbix") != nullptr || impl_->table("CBDT") != nullptr;
+}
+int Font::paletteCount() const {
+    auto* cpal = impl_->table("CPAL");
+    return cpal && cpal->second >= 12 ? impl_->r.u16(cpal->first + 4) : 0;
+}
+int Font::paletteEntryCount() const {
+    auto* cpal = impl_->table("CPAL");
+    return cpal && cpal->second >= 12 ? impl_->r.u16(cpal->first + 2) : 0;
+}
+bool Font::paletteColor(int palette, int index, Rgba& out) const {
+    auto* cpal = impl_->table("CPAL");
+    if (!cpal || cpal->second < 12) return false;
+    const Reader& r = impl_->r;
+    size_t o = cpal->first;
+    int numEntries = r.u16(o + 2), numPalettes = r.u16(o + 4);
+    int numRecords = r.u16(o + 6);
+    size_t recordsOff = o + r.u32(o + 8);
+    if (palette < 0 || palette >= numPalettes || index < 0 ||
+        index >= numEntries)
+        return false;
+    int firstRecord = r.u16(o + 12 + 2 * (size_t)palette);
+    int record = firstRecord + index;
+    if (record >= numRecords) return false;
+    size_t rec = recordsOff + 4 * (size_t)record;  // BGRA byte order
+    if (!r.ok(rec, 4)) return false;
+    out.b = r.u8(rec);
+    out.g = r.u8(rec + 1);
+    out.r = r.u8(rec + 2);
+    out.a = r.u8(rec + 3);
+    return true;
+}
+bool Font::colorLayers(uint32_t gid, std::vector<ColorLayer>& out,
+                       int palette) const {
+    out.clear();
+    auto* colr = impl_->table("COLR");
+    if (!colr || colr->second < 14) return false;
+    const Reader& r = impl_->r;
+    size_t o = colr->first;
+    int version = r.u16(o);
+    if (version != 0 && version != 1) return false;
+    int numBase = r.u16(o + 2);
+    size_t baseOff = o + r.u32(o + 4);
+    size_t layerOff = o + r.u32(o + 8);
+    int numLayers = r.u16(o + 12);
+    // Base glyph records are sorted by glyph id: binary search.
+    int lo = 0, hi = numBase;
+    const size_t kNoRecord = ~(size_t)0;
+    size_t record = kNoRecord;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        size_t rec = baseOff + 6 * (size_t)mid;
+        uint32_t baseGid = r.u16(rec);
+        if (gid < baseGid) hi = mid;
+        else if (gid > baseGid) lo = mid + 1;
+        else { record = rec; break; }
+    }
+    if (record == kNoRecord) return false;
+    int firstLayer = r.u16(record + 2);
+    int layerCount = r.u16(record + 4);
+    if (layerCount <= 0 || firstLayer + layerCount > numLayers) return false;
+    int palettes = paletteCount();
+    int usePalette = palettes > 0
+                         ? std::min(std::max(palette, 0), palettes - 1)
+                         : 0;
+    for (int i = 0; i < layerCount; ++i) {
+        size_t rec = layerOff + 4 * (size_t)(firstLayer + i);
+        ColorLayer layer;
+        layer.gid = r.u16(rec);
+        layer.paletteIndex = r.u16(rec + 2);
+        if (layer.paletteIndex == 0xFFFF) {
+            layer.useForeground = true;
+            layer.color = Rgba{0, 0, 0, 255};
+        } else {
+            layer.useForeground = false;
+            if (!paletteColor(usePalette, layer.paletteIndex, layer.color))
+                layer.color = Rgba{0, 0, 0, 255};
+        }
+        out.push_back(layer);
+    }
+    return !out.empty();
+}
+bool Font::bitmapGlyph(uint32_t gid, int targetPpem, BitmapGlyph& out) const {
+    if (!valid_ || gid >= (uint32_t)numGlyphs_) return false;
+    const Reader& r = impl_->r;
+    double upem = unitsPerEm_ > 0 ? unitsPerEm_ : 1000;
+    // ---- sbix (Apple color emoji): PNG/JPEG/TIFF strikes, 'dupe' aliases.
+    if (auto* sbix = impl_->table("sbix")) {
+        size_t o = sbix->first;
+        if (sbix->second >= 8) {
+            uint32_t numStrikes = r.u32(o + 4);
+            int bestStrike = -1, bestPpem = 0;
+            for (uint32_t i = 0; i < numStrikes; ++i) {
+                size_t strike = o + r.u32(o + 8 + 4 * (size_t)i);
+                int ppem = r.u16(strike);
+                bool better = bestStrike < 0 ||
+                    (targetPpem > 0
+                         ? (ppem >= targetPpem &&
+                            (bestPpem < targetPpem || ppem < bestPpem)) ||
+                               (ppem < targetPpem && bestPpem < targetPpem &&
+                                ppem > bestPpem)
+                         : ppem > bestPpem);
+                if (better) { bestStrike = (int)i; bestPpem = ppem; }
+            }
+            // Follow 'dupe' aliases (bounded).
+            uint32_t curGid = gid;
+            for (int hop = 0; hop < 4 && bestStrike >= 0; ++hop) {
+                size_t strike = o + r.u32(o + 8 + 4 * (size_t)bestStrike);
+                int ppem = r.u16(strike);
+                size_t offsetsAt = strike + 4;
+                uint32_t start = r.u32(offsetsAt + 4 * (size_t)curGid);
+                uint32_t end = r.u32(offsetsAt + 4 * (size_t)(curGid + 1));
+                if (end <= start || strike + end > o + sbix->second) break;
+                size_t glyphAt = strike + start;
+                int originX = r.i16(glyphAt), originY = r.i16(glyphAt + 2);
+                uint32_t graphicType = r.tag(glyphAt + 4);
+                const uint8_t* data = r.d + glyphAt + 8;
+                size_t dataLen = end - start - 8;
+                if (graphicType == makeTag("dupe") && dataLen >= 2) {
+                    curGid = (uint32_t)((data[0] << 8) | data[1]);
+                    continue;
+                }
+                if (graphicType != makeTag("png ")) break;  // jpg/tiff: gap
+                int w = 0, h = 0;
+                std::vector<uint8_t> rgba;
+                if (!decodePngRgba(data, dataLen, w, h, rgba)) break;
+                out.width = w;
+                out.height = h;
+                out.ppem = ppem;
+                out.rgba = std::move(rgba);
+                // Origin offsets are pixels at the strike ppem, measured
+                // to the bitmap's lower-left from the glyph origin.
+                double scale = ppem > 0 ? upem / ppem : 1;
+                out.left = originX * scale;
+                out.top = (originY + h) * scale;
+                return true;
+            }
+        }
+    }
+    // ---- CBDT/CBLC (Google color emoji): PNG image formats 17/18/19.
+    auto* cblc = impl_->table("CBLC");
+    auto* cbdt = impl_->table("CBDT");
+    if (cblc && cbdt && cblc->second >= 8) {
+        size_t o = cblc->first;
+        uint32_t numSizes = r.u32(o + 4);
+        int bestSize = -1, bestPpem = 0;
+        for (uint32_t i = 0; i < numSizes; ++i) {
+            size_t sizeAt = o + 8 + 48 * (size_t)i;
+            if (!r.ok(sizeAt, 48)) break;
+            int startGid = r.u16(sizeAt + 40), endGid = r.u16(sizeAt + 42);
+            if ((int)gid < startGid || (int)gid > endGid) continue;
+            int ppem = r.u8(sizeAt + 44);
+            bool better = bestSize < 0 ||
+                (targetPpem > 0
+                     ? (ppem >= targetPpem &&
+                        (bestPpem < targetPpem || ppem < bestPpem)) ||
+                           (ppem < targetPpem && bestPpem < targetPpem &&
+                            ppem > bestPpem)
+                     : ppem > bestPpem);
+            if (better) { bestSize = (int)i; bestPpem = ppem; }
+        }
+        if (bestSize >= 0) {
+            size_t sizeAt = o + 8 + 48 * (size_t)bestSize;
+            size_t indexArrayAt = o + r.u32(sizeAt);
+            uint32_t numIndexSubTables = r.u32(sizeAt + 8);
+            int ppemX = r.u8(sizeAt + 44), ppemY = r.u8(sizeAt + 45);
+            for (uint32_t i = 0; i < numIndexSubTables; ++i) {
+                size_t rec = indexArrayAt + 8 * (size_t)i;
+                int firstGid = r.u16(rec), lastGid = r.u16(rec + 2);
+                if ((int)gid < firstGid || (int)gid > lastGid) continue;
+                size_t sub = indexArrayAt + r.u32(rec + 4);
+                int indexFormat = r.u16(sub);
+                int imageFormat = r.u16(sub + 2);
+                size_t imageDataAt = cbdt->first + r.u32(sub + 4);
+                int glyphIndex = (int)gid - firstGid;
+                size_t glyphAt = 0;
+                size_t glyphLen = 0;
+                if (indexFormat == 1) {
+                    uint32_t a = r.u32(sub + 8 + 4 * (size_t)glyphIndex);
+                    uint32_t b = r.u32(sub + 8 + 4 * (size_t)(glyphIndex + 1));
+                    if (b <= a) return false;
+                    glyphAt = imageDataAt + a;
+                    glyphLen = b - a;
+                } else if (indexFormat == 3) {
+                    uint32_t a = r.u16(sub + 8 + 2 * (size_t)glyphIndex);
+                    uint32_t b = r.u16(sub + 8 + 2 * (size_t)(glyphIndex + 1));
+                    if (b <= a) return false;
+                    glyphAt = imageDataAt + a;
+                    glyphLen = b - a;
+                } else if (indexFormat == 2) {
+                    glyphLen = r.u32(sub + 8);
+                    glyphAt = imageDataAt + glyphLen * (size_t)glyphIndex;
+                } else {
+                    return false;
+                }
+                if (!r.ok(glyphAt, glyphLen)) return false;
+                // Image formats: 17 small metrics + PNG, 18 big metrics
+                // + PNG, 19 PNG only (metrics in index format 2 header).
+                int bearingX = 0, bearingY = 0;
+                size_t pngAt = glyphAt, pngLen = glyphLen;
+                auto smallMetrics = [&](size_t at) {
+                    bearingX = r.i8(at + 2);
+                    bearingY = r.i8(at + 3);
+                };
+                if (imageFormat == 17) {
+                    if (glyphLen < 9) return false;
+                    smallMetrics(glyphAt);
+                    pngLen = r.u32(glyphAt + 5);
+                    pngAt = glyphAt + 9;
+                } else if (imageFormat == 18) {
+                    if (glyphLen < 12) return false;
+                    bearingX = r.i8(glyphAt + 2);
+                    bearingY = r.i8(glyphAt + 3);
+                    pngLen = r.u32(glyphAt + 8);
+                    pngAt = glyphAt + 12;
+                } else if (imageFormat == 19) {
+                    if (glyphLen < 4) return false;
+                    if (indexFormat == 2) {  // big metrics in subtable header
+                        bearingX = r.i8(sub + 14);
+                        bearingY = r.i8(sub + 15);
+                    }
+                    pngLen = r.u32(glyphAt);
+                    pngAt = glyphAt + 4;
+                } else {
+                    return false;  // bit-packed EBDT-style formats: gap
+                }
+                if (pngAt + pngLen > glyphAt + glyphLen) return false;
+                int w = 0, h = 0;
+                std::vector<uint8_t> rgba;
+                if (!decodePngRgba(r.d + pngAt, pngLen, w, h, rgba))
+                    return false;
+                out.width = w;
+                out.height = h;
+                out.ppem = ppemX;
+                out.rgba = std::move(rgba);
+                out.left = ppemX > 0 ? bearingX * upem / ppemX : bearingX;
+                out.top = ppemY > 0 ? bearingY * upem / ppemY : bearingY;
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -2033,7 +3595,8 @@ bool hasFontExtension(const std::string& path) {
         size_t n = std::strlen(suf);
         return lp.size() > n && lp.compare(lp.size() - n, n, suf) == 0;
     };
-    return ends(".ttf") || ends(".otf") || ends(".ttc") || ends(".otc");
+    return ends(".ttf") || ends(".otf") || ends(".ttc") || ends(".otc") ||
+           ends(".woff") || ends(".woff2");
 }
 void scanDir(const std::string& dir, int depth) {
     if (depth > 3 || dir.empty()) return;

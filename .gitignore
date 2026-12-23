@@ -21,6 +21,9 @@ deps/ffmpeg/doc/
 deps/ffmpeg_x86/bin/
 deps/ffmpeg_x86/doc/
 deps/yt-dlp/yt-dlp.exe
+# Bundled brotlidec.dll (WOFF2) is small and built from source; track it
+!deps/brotli/bin/brotlidec.dll
+!deps/brotli_x86/bin/brotlidec.dll
 
 # Third-party reference directories
 KMP64_2026.7.24.12/

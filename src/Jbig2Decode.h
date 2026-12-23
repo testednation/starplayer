@@ -2,20 +2,21 @@
 // JBIG2Decode images. Bundled FFmpeg has no JBIG2 decoder, so StarPlayer
 // decodes these itself.
 //
-// Supported (arithmetic-coded paths, the common OCR/Acrobat/jbig2enc
-// output): page information, generic regions (templates 0-3, TPGDON),
-// symbol dictionaries (direct + refinement/aggregation, retained
-// contexts, export flags), text regions (strips, reference corners,
-// transposed, refinement instances template 0/1), pattern dictionaries,
-// halftone regions (Gray-coded bitplanes, skip mask), generic refinement
-// regions (TPGRON), intermediate regions, end of page/stripe/file,
-// JBIG2Globals streams, standalone sequential file header.
+// Supported: page information, generic regions (templates 0-3, TPGDON,
+// EXTTEMPLATE 12-AT template 0, MMR), symbol dictionaries (arithmetic
+// direct + refinement/aggregation with retained contexts and export
+// flags; Huffman with MMR/uncompressed collective bitmaps and Huffman
+// refinement/aggregation), text regions (arithmetic and Huffman, strips,
+// reference corners, transposed, refinement instances template 0/1,
+// run-coded symbol ID table), pattern dictionaries (arithmetic + MMR),
+// halftone regions (Gray-coded bitplanes, arithmetic + MMR, skip mask),
+// generic refinement regions (TPGRON), standard Huffman tables B.1-B.15
+// and custom Huffman table segments (type 53), intermediate regions,
+// end of page/stripe/file, JBIG2Globals streams, standalone sequential
+// file header.
 //
 // Not supported (reported via error string, image skipped by caller):
-// Huffman-coded symbol dictionaries / text regions, MMR-coded generic /
-// pattern / halftone data, EXTTEMPLATE generic regions, random-access
-// standalone files, custom Huffman table segments (only needed by the
-// Huffman paths above).
+// random-access standalone files.
 #pragma once
 
 #include <cstddef>

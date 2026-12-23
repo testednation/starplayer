@@ -1918,6 +1918,25 @@ ULONG STDMETHODCALLTYPE CTopoLoader::Release() {
 
 } // namespace
 
+// Private session<->sequencer interface. External linkage (shim::), NOT
+// the anonymous namespace below: the session obtains it by QueryInterface
+// (a void* round-trip), and an internal-linkage pure-virtual interface
+// lets GCC -O2/-O3 assume every derivation is visible here and
+// devirtualize calls to __cxa_pure_virtual (weak undefined = address 0)
+// -- the root cause of the -O3 session-test crash fixed in v3.2.0 (see
+// shim_test.cpp / mf_capture.cpp). The implementation is in this TU
+// today, but external linkage keeps the ordinary vtable call regardless.
+struct IStarSequencerInternal : IUnknown {
+    // Segment after `currentId`: its PD (for MENewPresentation) and id.
+    virtual HRESULT STDMETHODCALLTYPE NextSegment(
+        DWORD currentId, IMFPresentationDescriptor** ppPd,
+        DWORD* nextId) = 0;
+    virtual BOOL STDMETHODCALLTYPE IsLastSegment(DWORD id) = 0;
+    virtual LONGLONG STDMETHODCALLTYPE SegmentDuration(DWORD id) = 0;
+    virtual void STDMETHODCALLTYPE NotifySegmentStarted(DWORD id) = 0;
+    virtual void STDMETHODCALLTYPE NotifySegmentEnded(DWORD id) = 0;
+};
+
 namespace {
 
 // ============================================================================
@@ -1946,16 +1965,8 @@ const GUID kAttrSequencerSource =
 // {9B4E2A11-7C3F-4D88-A612-3E91F0B4C814}
 const IID kIidSequencerInternal =
     {0x9b4e2a11, 0x7c3f, 0x4d88, {0xa6, 0x12, 0x3e, 0x91, 0xf0, 0xb4, 0xc8, 0x14}};
-struct IStarSequencerInternal : IUnknown {
-    // Segment after `currentId`: its PD (for MENewPresentation) and id.
-    virtual HRESULT STDMETHODCALLTYPE NextSegment(
-        DWORD currentId, IMFPresentationDescriptor** ppPd,
-        DWORD* nextId) = 0;
-    virtual BOOL STDMETHODCALLTYPE IsLastSegment(DWORD id) = 0;
-    virtual LONGLONG STDMETHODCALLTYPE SegmentDuration(DWORD id) = 0;
-    virtual void STDMETHODCALLTYPE NotifySegmentStarted(DWORD id) = 0;
-    virtual void STDMETHODCALLTYPE NotifySegmentEnded(DWORD id) = 0;
-};
+// IStarSequencerInternal is defined at external linkage (shim::) above
+// the sequencer anonymous namespace; see the comment there.
 
 class CSequencerSource : public IMFSequencerSource,
                          public IMFMediaSource,

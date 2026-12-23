@@ -11,6 +11,10 @@
 //
 // v2.9.0: real font rendering (system + embedded + @font-face, shaping with
 // bidi/Arabic joining), PDF xref streams + object streams, encrypted PDFs
+// Color fonts (COLR v0/CPAL layers, sbix/CBDT bitmap glyphs) paint in
+// their own colors in SVG, PDF and EPS text; foreground COLR layers and
+// plain outlines use the current fill. WOFF/WOFF2/CFF2 fonts load through
+// WicFont (WOFF2 needs brotlidec.dll beside the exe, see deps/brotli).
 // (RC4/AES-128/AES-256), DCT/JPX/CCITT images, Type3 fonts, tiling +
 // shading patterns, SVG filters/markers/patterns/<image>/mask.
 //

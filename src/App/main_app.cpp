@@ -199,7 +199,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs); CoUninitialize(); return ok ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--version") == 0 || _wcsicmp(pArgs[i], L"--help") == 0) {
                 { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
-                    printf("StarPlayer v3.1.0 (Build 20261221)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --hw-mft=on|off --pdf-password=<pw> --register-alias --register-wmplayer\n"); }
+                    printf("StarPlayer v3.2.0 (Build 20261222)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --hw-mft=on|off --pdf-password=<pw> --register-alias --register-wmplayer\n"); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;
