@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach binaries to (e.g. v3.3.0)'
+        description: 'Release tag to build & attach binaries to (e.g. v3.3.0)'
         required: true
         default: 'v3.3.0'
 
@@ -15,7 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-and-audit-linux:
+    name: Cross-Compile x64/x86 (-O2) & PE Import Audit
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -64,7 +65,7 @@ jobs:
             fi
           done
 
-      - name: Package Portable ZIP & SHA256SUMS
+      - name: Package Portable ZIP
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -96,18 +97,115 @@ jobs:
                       zf.write(full, os.path.relpath(full, root))
           print('Created', out, os.path.getsize(out), 'bytes')
           "
-          (cd dist && sha256sum "${ZIP_NAME}" > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
 
-      - name: Upload Release Assets
+      - name: Upload compiled binaries for Windows installer packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: starplayer-compiled-bins
+          path: |
+            build64_ninja/StarPlayer.exe
+            build64_ninja/StarPlayerShellExt.dll
+            build64_ninja/StarPlayerSetup.exe
+            build64_ninja/StarPlayerCodecTest.exe
+            build64_ninja/mfplat.dll
+            build64_ninja/mf.dll
+            build64_ninja/mfreadwrite.dll
+            build32_ninja/StarPlayer.exe
+            build32_ninja/StarPlayerShellExt.dll
+            build32_ninja/StarPlayerSetup.exe
+            build32_ninja/mfplat.dll
+            build32_ninja/mf.dll
+            build32_ninja/mfreadwrite.dll
+            dist/StarPlayer_*_Portable.zip
+
+  package-windows-installers:
+    name: Build Inno Setup Installers (x64 & x86)
+    needs: build-and-audit-linux
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled x64/x86 binaries & portable ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: starplayer-compiled-bins
+          path: .
+
+      - name: Download FFmpeg x64 & x86 shared DLLs
+        shell: pwsh
+        run: |
+          python scripts/download_ffmpeg.py x64
+          python scripts/download_ffmpeg.py x86
+          Get-ChildItem deps/ffmpeg/bin/*.dll
+          Get-ChildItem deps/ffmpeg_x86/bin/*.dll
+
+      - name: Run Native Windows Codec Smoke Test (x64)
+        shell: pwsh
+        run: |
+          Copy-Item deps/ffmpeg/bin/*.dll build64_ninja/ -Force
+          Copy-Item deps/brotli/bin/brotlidec.dll build64_ninja/ -Force
+          & build64_ninja\StarPlayerCodecTest.exe
+
+      - name: Compile Inno Setup x64 & x86 Installers
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc installer\StarPlayer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc installer\StarPlayer_x86.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Generate Combined SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Push-Location dist
+          $files = Get-ChildItem -File | Where-Object { $_.Name -match '\.(exe|zip)$' } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f.Name).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+      - name: Upload final release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: starplayer-release-bundle
+          path: |
+            dist/StarPlayer_*_Setup.exe
+            dist/StarPlayer_*_x86_Setup.exe
+            dist/StarPlayer_*_Portable.zip
+            dist/SHA256SUMS.txt
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: package-windows-installers
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: starplayer-release-bundle
+          path: release-assets
+
+      - name: Upload Release Assets (Installers + Portable ZIP + SHA256SUMS)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          ZIP_NAME="dist/StarPlayer_${RELEASE_TAG}_Portable.zip"
+          ls -lh release-assets/
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$ZIP_NAME" dist/SHA256SUMS.txt screenshots/video-merger-v3.3.0.png --clobber
+            gh release upload "$RELEASE_TAG" release-assets/* screenshots/video-merger-v3.3.0.png --clobber
           else
-            gh release create "$RELEASE_TAG" "$ZIP_NAME" dist/SHA256SUMS.txt screenshots/video-merger-v3.3.0.png \
+            gh release create "$RELEASE_TAG" release-assets/* screenshots/video-merger-v3.3.0.png \
               --title "StarPlayer ${RELEASE_TAG}" --generate-notes
           fi

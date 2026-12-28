@@ -10,7 +10,7 @@ import zipfile
 import shutil
 
 X64_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
-X86_URL = "https://github.com/AnimMouse/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win32-gpl-shared.zip"
+X86_URL = "https://github.com/defisym/FFmpeg-Builds-Win32/releases/download/latest/ffmpeg-master-latest-win32-gpl-shared.zip"
 
 def download_progress(blocks, block_size, total_size):
     if total_size > 0:
