@@ -140,12 +140,24 @@ jobs:
           Get-ChildItem deps/ffmpeg/bin/*.dll
           Get-ChildItem deps/ffmpeg_x86/bin/*.dll
 
-      - name: Run Native Windows Codec Smoke Test (x64)
+      - name: Run Native Windows Lossless Video Merger Smoke Test (x64)
         shell: pwsh
         run: |
           Copy-Item deps/ffmpeg/bin/*.dll build64_ninja/ -Force
           Copy-Item deps/brotli/bin/brotlidec.dll build64_ninja/ -Force
-          & build64_ninja\StarPlayerCodecTest.exe
+          $tmp = Join-Path $env:RUNNER_TEMP "sp_merge_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $ff = "deps\ffmpeg\bin\ffmpeg.exe"
+          $fp = "deps\ffmpeg\bin\ffprobe.exe"
+          & $ff -y -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30:duration=2 -f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac "$tmp\clip1.mp4"
+          & $ff -y -hide_banner -loglevel error -f lavfi -i smptebars=size=640x360:rate=30:duration=2 -f lavfi -i sine=frequency=660:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac "$tmp\clip2.mp4"
+          $p = Start-Process -FilePath "build64_ninja\StarPlayer.exe" -ArgumentList "--merge-out=$tmp\merged.mp4", "$tmp\clip1.mp4", "$tmp\clip2.mp4" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "StarPlayer --merge-out failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$tmp\merged.mp4")) { throw "merged.mp4 was not created" }
+          & $fp -hide_banner -v error -show_entries format=duration,size -show_chapters "$tmp\merged.mp4"
+          & $ff -hide_banner -v error -i "$tmp\merged.mp4" -f null -
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe/ffmpeg decode audit failed" }
+          Write-Host "Native Windows lossless video merge verified OK!"
 
       - name: Compile Inno Setup x64 & x86 Installers
         shell: pwsh
