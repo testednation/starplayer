@@ -143,15 +143,17 @@ jobs:
       - name: Run Native Windows Lossless Video Merger Smoke Test (x64)
         shell: pwsh
         run: |
-          Copy-Item deps/ffmpeg/bin/*.dll build64_ninja/ -Force
-          Copy-Item deps/brotli/bin/brotlidec.dll build64_ninja/ -Force
           $tmp = Join-Path $env:RUNNER_TEMP "sp_merge_test"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $app = Join-Path $tmp "app"
+          New-Item -ItemType Directory -Force -Path $app | Out-Null
+          Copy-Item build64_ninja/StarPlayer.exe $app/ -Force
+          Copy-Item deps/ffmpeg/bin/*.dll $app/ -Force
+          Copy-Item deps/brotli/bin/brotlidec.dll $app/ -Force
           $ff = "deps\ffmpeg\bin\ffmpeg.exe"
           $fp = "deps\ffmpeg\bin\ffprobe.exe"
           & $ff -y -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30:duration=2 -f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac "$tmp\clip1.mp4"
           & $ff -y -hide_banner -loglevel error -f lavfi -i smptebars=size=640x360:rate=30:duration=2 -f lavfi -i sine=frequency=660:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac "$tmp\clip2.mp4"
-          $p = Start-Process -FilePath "build64_ninja\StarPlayer.exe" -ArgumentList "--merge-out=$tmp\merged.mp4", "$tmp\clip1.mp4", "$tmp\clip2.mp4" -Wait -PassThru -NoNewWindow
+          $p = Start-Process -FilePath "$app\StarPlayer.exe" -ArgumentList "--merge-out=$tmp\merged.mp4", "$tmp\clip1.mp4", "$tmp\clip2.mp4" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "StarPlayer --merge-out failed with exit code $($p.ExitCode)" }
           if (-not (Test-Path "$tmp\merged.mp4")) { throw "merged.mp4 was not created" }
           & $fp -hide_banner -v error -show_entries format=duration,size -show_chapters "$tmp\merged.mp4"
