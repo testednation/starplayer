@@ -1,7 +1,10 @@
 #include "BatchTranscoderDialog.h"
+#include "DarkThemeUI.h"
+#include "VideoMergerDialog.h"
 #include "../Common.h"
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <filesystem>
 #include <thread>
 #include <atomic>
@@ -186,103 +189,17 @@ bool CBatchTranscoderDialog::RemuxLosslessNative(const std::wstring& inPath, con
 bool CBatchTranscoderDialog::ConcatLosslessNative(const std::vector<std::wstring>& inPaths, const std::wstring& outPath, std::wstring& outErr) {
     if (inPaths.empty()) { outErr = L"No files queued"; return false; }
     if (inPaths.size() == 1) return RemuxLosslessNative(inPaths[0], outPath, outErr);
-
-    AVFormatContext* firstFmt = nullptr;
-    AVFormatContext* outFmt = nullptr;
-    std::string firstU8 = WtoU8(inPaths[0]);
-    std::string outU8 = WtoU8(outPath);
-
-    if (avformat_open_input(&firstFmt, firstU8.c_str(), nullptr, nullptr) < 0 ||
-        avformat_find_stream_info(firstFmt, nullptr) < 0) {
-        if (firstFmt) avformat_close_input(&firstFmt);
-        outErr = L"Cannot inspect first input file";
+    MergeOptions opts;
+    opts.outputPath = outPath;
+    opts.createChapters = true;
+    opts.includeAllStreams = true;
+    opts.preserveMetadata = true;
+    opts.faststartMp4 = true;
+    MergeResult mr = CVideoMergerDialog::MergeFilesLossless(inPaths, opts);
+    if (!mr.success) {
+        outErr = mr.error;
         return false;
     }
-    if (avformat_alloc_output_context2(&outFmt, nullptr, nullptr, outU8.c_str()) < 0 || !outFmt) {
-        avformat_close_input(&firstFmt);
-        outErr = L"Cannot allocate output muxer";
-        return false;
-    }
-
-    int outIdx = 0;
-    std::vector<AVMediaType> outTypes;
-    for (unsigned int i = 0; i < firstFmt->nb_streams; ++i) {
-        AVCodecParameters* par = firstFmt->streams[i]->codecpar;
-        if (par->codec_type != AVMEDIA_TYPE_VIDEO && par->codec_type != AVMEDIA_TYPE_AUDIO) continue;
-        AVStream* outSt = avformat_new_stream(outFmt, nullptr);
-        if (!outSt) continue;
-        avcodec_parameters_copy(outSt->codecpar, par);
-        outSt->codecpar->codec_tag = 0;
-        outSt->time_base = firstFmt->streams[i]->time_base;
-        outTypes.push_back(par->codec_type);
-        outIdx++;
-    }
-    avformat_close_input(&firstFmt);
-
-    if (!(outFmt->oformat->flags & AVFMT_NOFILE)) {
-        if (avio_open(&outFmt->pb, outU8.c_str(), AVIO_FLAG_WRITE) < 0) {
-            avformat_free_context(outFmt);
-            outErr = L"Cannot open output file for join";
-            return false;
-        }
-    }
-    if (avformat_write_header(outFmt, nullptr) < 0) {
-        if (!(outFmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&outFmt->pb);
-        avformat_free_context(outFmt);
-        outErr = L"Failed to write output header";
-        return false;
-    }
-
-    std::vector<int64_t> ptsOffset(outIdx, 0);
-    AVPacket* pkt = av_packet_alloc();
-
-    for (const auto& f : inPaths) {
-        AVFormatContext* cur = nullptr;
-        std::string u8 = WtoU8(f);
-        if (avformat_open_input(&cur, u8.c_str(), nullptr, nullptr) < 0) continue;
-        if (avformat_find_stream_info(cur, nullptr) < 0) { avformat_close_input(&cur); continue; }
-
-        std::vector<int> map(cur->nb_streams, -1);
-        for (int oi = 0; oi < outIdx; ++oi) {
-            for (unsigned int si = 0; si < cur->nb_streams; ++si) {
-                if (map[si] < 0 && cur->streams[si]->codecpar->codec_type == outTypes[oi]) {
-                    map[si] = oi;
-                    break;
-                }
-            }
-        }
-
-        std::vector<int64_t> maxPts(outIdx, 0);
-        while (av_read_frame(cur, pkt) >= 0) {
-            int oi = (pkt->stream_index >= 0 && pkt->stream_index < (int)map.size()) ? map[pkt->stream_index] : -1;
-            if (oi >= 0) {
-                AVStream* inSt = cur->streams[pkt->stream_index];
-                AVStream* outSt = outFmt->streams[oi];
-                av_packet_rescale_ts(pkt, inSt->time_base, outSt->time_base);
-                int64_t dur = pkt->duration > 0 ? pkt->duration : 1;
-                if (pkt->pts != AV_NOPTS_VALUE) {
-                    if (pkt->pts + dur > maxPts[oi]) maxPts[oi] = pkt->pts + dur;
-                    pkt->pts += ptsOffset[oi];
-                }
-                if (pkt->dts != AV_NOPTS_VALUE) {
-                    pkt->dts += ptsOffset[oi];
-                }
-                pkt->stream_index = oi;
-                pkt->pos = -1;
-                av_interleaved_write_frame(outFmt, pkt);
-            }
-            av_packet_unref(pkt);
-        }
-        for (int oi = 0; oi < outIdx; ++oi) {
-            ptsOffset[oi] += (maxPts[oi] > 0 ? maxPts[oi] : 1);
-        }
-        avformat_close_input(&cur);
-    }
-
-    av_packet_free(&pkt);
-    av_write_trailer(outFmt);
-    if (!(outFmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&outFmt->pb);
-    avformat_free_context(outFmt);
     return true;
 }
 
@@ -303,42 +220,33 @@ static LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         ctx->hwnd = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
 
-        ctx->hBg = CreateSolidBrush(RGB(22, 24, 30));
-        ctx->hFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        ctx->hBold = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        DarkUI::ApplyDarkTitleBar(hwnd);
+        DragAcceptFiles(hwnd, TRUE);
 
-        HWND hTitle = CreateWindowW(L"STATIC", L"Batch Transcoder, Instant Lossless Remuxer & Joiner",
-            WS_CHILD | WS_VISIBLE, 18, 14, 620, 26, hwnd, nullptr, nullptr, nullptr);
-        SendMessageW(hTitle, WM_SETFONT, (WPARAM)ctx->hBold, TRUE);
+        ctx->hBg = CreateSolidBrush(DarkUI::kBgWindow);
+        ctx->hFont = DarkUI::MakeFont(14, FW_NORMAL);
+        ctx->hBold = DarkUI::MakeFont(15, FW_SEMIBOLD);
 
         ctx->hList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
-            18, 48, 620, 190, hwnd, (HMENU)IDC_BATCH_LIST, nullptr, nullptr);
+            18, 66, 620, 186, hwnd, (HMENU)IDC_BATCH_LIST, nullptr, nullptr);
         SendMessageW(ctx->hList, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
 
-        HWND bAdd = CreateWindowW(L"BUTTON", L"Add Media Files...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            18, 248, 155, 32, hwnd, (HMENU)IDC_BATCH_ADD, nullptr, nullptr);
-        HWND bRem = CreateWindowW(L"BUTTON", L"Remove Selected", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            183, 248, 145, 32, hwnd, (HMENU)IDC_BATCH_REMOVE, nullptr, nullptr);
-        HWND bClr = CreateWindowW(L"BUTTON", L"Clear Queue", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            338, 248, 120, 32, hwnd, (HMENU)IDC_BATCH_CLEAR, nullptr, nullptr);
-        SendMessageW(bAdd, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
-        SendMessageW(bRem, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
-        SendMessageW(bClr, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
+        DarkUI::CreateButton(hwnd, IDC_BATCH_ADD, L"+ Add Media Files...", 18, 262, 160, 32, DarkUI::ButtonVariant::Primary, ctx->hBold);
+        DarkUI::CreateButton(hwnd, IDC_BATCH_REMOVE, L"Remove Selected", 188, 262, 145, 32, DarkUI::ButtonVariant::Danger, ctx->hFont);
+        DarkUI::CreateButton(hwnd, IDC_BATCH_CLEAR, L"Clear Queue", 343, 262, 118, 32, DarkUI::ButtonVariant::Subtle, ctx->hFont);
 
         HWND hLblP = CreateWindowW(L"STATIC", L"Output Operation / Preset:", WS_CHILD | WS_VISIBLE,
-            18, 294, 220, 22, hwnd, nullptr, nullptr, nullptr);
+            18, 306, 260, 22, hwnd, nullptr, nullptr, nullptr);
         SendMessageW(hLblP, WM_SETFONT, (WPARAM)ctx->hBold, TRUE);
 
         ctx->hPreset = CreateWindowW(L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            18, 320, 620, 220, hwnd, (HMENU)IDC_BATCH_PRESET, nullptr, nullptr);
+            18, 332, 620, 220, hwnd, (HMENU)IDC_BATCH_PRESET, nullptr, nullptr);
         SendMessageW(ctx->hPreset, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"1. Instant Lossless Remux -> MP4 (Zero Re-encode, Built-in libav)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"2. Instant Lossless Remux -> MKV (Zero Re-encode, Built-in libav)");
-        SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"3. Lossless Join / Concatenate All Queued Files -> Single MP4");
+        SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"3. Lossless Join / Concatenate All Queued Files -> Single MP4 (with Chapters)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"4. Extract Audio Track -> MP3 (192 kbps via FFmpeg)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"5. Smart Compress -> Under 10 MB (Discord Free Preset)");
         SendMessageW(ctx->hPreset, CB_ADDSTRING, 0, (LPARAM)L"6. Smart Compress -> Under 25 MB (Email / WhatsApp Preset)");
@@ -346,35 +254,66 @@ static LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         SendMessageW(ctx->hPreset, CB_SETCURSEL, 0, 0);
 
         ctx->hProg = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE,
-            18, 366, 620, 22, hwnd, (HMENU)IDC_BATCH_PROG, nullptr, nullptr);
+            18, 374, 620, 20, hwnd, (HMENU)IDC_BATCH_PROG, nullptr, nullptr);
         SendMessageW(ctx->hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-        ctx->hStatus = CreateWindowW(L"STATIC", L"Ready. Outputs are saved next to source files with descriptive suffixes.",
-            WS_CHILD | WS_VISIBLE, 18, 396, 620, 24, hwnd, (HMENU)IDC_BATCH_STATUS, nullptr, nullptr);
+        ctx->hStatus = CreateWindowW(L"STATIC", L"Ready. Drag & drop files or click '+ Add Media Files...'",
+            WS_CHILD | WS_VISIBLE, 18, 402, 620, 22, hwnd, (HMENU)IDC_BATCH_STATUS, nullptr, nullptr);
         SendMessageW(ctx->hStatus, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
 
-        ctx->hStart = CreateWindowW(L"BUTTON", L"Start Batch Job", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            358, 430, 145, 34, hwnd, (HMENU)IDC_BATCH_START, nullptr, nullptr);
-        HWND bClose = CreateWindowW(L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            513, 430, 125, 34, hwnd, (HMENU)IDC_BATCH_CANCEL, nullptr, nullptr);
-        SendMessageW(ctx->hStart, WM_SETFONT, (WPARAM)ctx->hBold, TRUE);
-        SendMessageW(bClose, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
+        ctx->hStart = DarkUI::CreateButton(hwnd, IDC_BATCH_START, L"Start Batch Job", 358, 434, 150, 34, DarkUI::ButtonVariant::Primary, ctx->hBold);
+        DarkUI::CreateButton(hwnd, IDC_BATCH_CANCEL, L"Close", 518, 434, 120, 34, DarkUI::ButtonVariant::Secondary, ctx->hFont);
 
         RefreshBatchList(ctx);
         return 0;
     }
-    case WM_CTLCOLORSTATIC: {
-        HDC hdc = (HDC)wParam;
-        SetTextColor(hdc, RGB(240, 246, 255));
-        SetBkColor(hdc, RGB(22, 24, 30));
-        return (LRESULT)ctx->hBg;
+    case WM_DROPFILES: {
+        if (!ctx->running) {
+            HDROP hDrop = (HDROP)wParam;
+            UINT cnt = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < cnt; ++i) {
+                wchar_t path[MAX_PATH] = {};
+                if (DragQueryFileW(hDrop, i, path, MAX_PATH)) ctx->files.push_back(path);
+            }
+            DragFinish(hDrop);
+            RefreshBatchList(ctx);
+        } else {
+            DragFinish((HDROP)wParam);
+        }
+        return 0;
     }
-    case WM_ERASEBKGND: {
-        HDC hdc = (HDC)wParam;
+    case WM_DRAWITEM: {
+        if (DarkUI::HandleDrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+        break;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, ctx->hBg);
-        return 1;
+        DarkUI::DrawDialogHeader(
+            hdc, rc.right, 54,
+            L"Batch Transcoder, Remuxer & Lossless Joiner",
+            L"Zero re-encode remux/join via libav  •  Smart size presets  •  Editing proxies",
+            nullptr, ctx->hBold, ctx->hFont);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, DarkUI::kTextPrimary);
+        SetBkColor(hdc, DarkUI::kBgWindow);
+        return (LRESULT)ctx->hBg;
+    }
+    case WM_CTLCOLORLISTBOX: {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, DarkUI::kTextPrimary);
+        SetBkColor(hdc, DarkUI::kBgInput);
+        static HBRUSH s_hListBg = CreateSolidBrush(DarkUI::kBgInput);
+        return (LRESULT)s_hListBg;
+    }
+    case WM_ERASEBKGND:
+        return 1;
     case WM_BATCH_PROGRESS: {
         int pct = (int)wParam;
         SendMessageW(ctx->hProg, PBM_SETPOS, pct, 0);

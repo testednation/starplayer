@@ -1,5 +1,5 @@
 ; ============================================================================
-;  StarPlayer Inno Setup installer  –  v3.2.0 (Build 20261222)
+;  StarPlayer Inno Setup installer  –  v3.3.0 (Build 20261228)
 ; ============================================================================
 ;  Performs EVERYTHING the manual registration flow does, machine-wide:
 ;    [Files]    regserver flag -> runs StarPlayerShellExt.dll!DllRegisterServer
@@ -16,8 +16,8 @@
 ; ============================================================================
 
 #define MyAppName "StarPlayer"
-#define MyAppVersion "3.2.0"
-#define MyAppBuild "20261222"
+#define MyAppVersion "3.3.0"
+#define MyAppBuild "20261228"
 #define MyAppPublisher "StarPlayer Project"
 #define MyAppURL "https://gitlab.com/ibay770/starplayer"
 #define MyAppExe "StarPlayer.exe"
@@ -72,7 +72,7 @@ Source: "..\build64_ninja\mfplat.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreve
 Source: "..\build64_ninja\mf.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\build64_ninja\mfreadwrite.dll"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
 Source: "..\src\MfShim\README-MF-SHIM.md"; DestDir: "{app}\mf-shim"; Flags: ignoreversion; Tasks: mfshim
-Source: "..\docs\SMOKE-TEST-v3.2.0.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\SMOKE-TEST-v3.3.0.md"; DestDir: "{app}"; Flags: ignoreversion
 ; --- Bundled FFmpeg runtime (engine delay-load + tools) ---
 Source: "..\deps\ffmpeg\bin\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\deps\ffmpeg\bin\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion

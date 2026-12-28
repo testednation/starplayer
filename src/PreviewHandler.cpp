@@ -1,10 +1,11 @@
 #include "PreviewHandler.h"
 #include "Version.h"
+#include <type_traits>
 
 template<typename T, typename U>
-static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
+static inline typename std::common_type<T, U>::type min(T a, U b) { return a < b ? a : b; }
 template<typename T, typename U>
-static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a : b; }
+static inline typename std::common_type<T, U>::type max(T a, U b) { return a > b ? a : b; }
 
 static const wchar_t* SZ_WINDOW_CLASS = L"StarPlayer_PreviewClass";
 static const UINT_PTR TIMER_ID_UI = 1001;

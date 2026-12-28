@@ -2,14 +2,15 @@
 #include "WicSvgPdf.h"
 #include <fstream>
 #include <filesystem>
+#include <type_traits>
 extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
 template<typename T, typename U>
-static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
+static inline typename std::common_type<T, U>::type min(T a, U b) { return a < b ? a : b; }
 template<typename T, typename U>
-static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a : b; }
+static inline typename std::common_type<T, U>::type max(T a, U b) { return a > b ? a : b; }
 
 CStarPlayerThumbnailProvider::CStarPlayerThumbnailProvider() : m_cRef(1) {
     DllAddRef();

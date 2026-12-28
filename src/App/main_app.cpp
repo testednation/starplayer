@@ -2,10 +2,12 @@
 #include "FFmpegDownloader.h"
 #include "CodecManagerDialog.h"
 #include "BatchTranscoderDialog.h"
+#include "VideoMergerDialog.h"
 #include "../SystemCodecs.h"
 #include "../MftPerCodec.h"
 #include "../MftHardware.h"
 #include "../WicSvgPdf.h"
+#include "../Version.h"
 #include <algorithm>
 
 LONG g_cDllRef = 0;
@@ -109,6 +111,71 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;
+            } else if (_wcsicmp(pArgs[i], L"--merge") == 0) {
+                std::vector<std::wstring> mergeInputs;
+                for (int j = 1; j < argCount; ++j) {
+                    if (j == i || pArgs[j][0] == L'-') continue;
+                    mergeInputs.push_back(pArgs[j]);
+                }
+                std::wstring mergedToOpen;
+                CVideoMergerDialog::Show(nullptr, mergeInputs, mergeInputs, &mergedToOpen);
+                LocalFree(pArgs);
+                if (mergedToOpen.empty()) {
+                    CoUninitialize();
+                    return 0;
+                }
+                FFmpegDownloader::EnsureFFmpegAvailable(NULL);
+                CStarPlayerApp app(hInstance);
+                if (!app.Create(nCmdShow, 1024, 600)) {
+                    CoUninitialize();
+                    return 1;
+                }
+                app.OpenFile(mergedToOpen, 0.0, 1.0f, false);
+                app.RunMessageLoop();
+                timeEndPeriod(1);
+                CoUninitialize();
+                return 0;
+            } else if (_wcsnicmp(pArgs[i], L"--merge-out=", 12) == 0) {
+                MergeOptions opts;
+                opts.outputPath = pArgs[i] + 12;
+                std::vector<MergeClipInfo> clips;
+                for (int j = 1; j < argCount; ++j) {
+                    if (j == i) continue;
+                    if (_wcsicmp(pArgs[j], L"--no-chapters") == 0) { opts.createChapters = false; continue; }
+                    if (_wcsicmp(pArgs[j], L"--primary-streams") == 0) { opts.includeAllStreams = false; continue; }
+                    if (_wcsicmp(pArgs[j], L"--no-faststart") == 0) { opts.faststartMp4 = false; continue; }
+                    if (_wcsnicmp(pArgs[j], L"--trim=", 7) == 0) continue;
+                    if (pArgs[j][0] == L'-') continue;
+                    clips.push_back(CVideoMergerDialog::ProbeClip(pArgs[j]));
+                }
+                // Optional per-clip trim flags: --trim=<1-based-index>:<inSec>:<outSec>
+                for (int j = 1; j < argCount; ++j) {
+                    if (_wcsnicmp(pArgs[j], L"--trim=", 7) == 0) {
+                        int idx = 0; double tIn = -1.0, tOut = -1.0;
+                        if (swscanf_s(pArgs[j] + 7, L"%d:%lf:%lf", &idx, &tIn, &tOut) >= 2) {
+                            if (idx >= 1 && idx <= (int)clips.size()) {
+                                clips[idx - 1].trimInSec = tIn;
+                                clips[idx - 1].trimOutSec = tOut;
+                            }
+                        }
+                    }
+                }
+                std::wstring compat;
+                bool okCompat = CVideoMergerDialog::AuditCompatibility(clips, compat);
+                MergeResult mr = CVideoMergerDialog::MergeClipsLossless(clips, opts);
+                if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                printf("Audit (%s): %ls\n", okCompat ? "OK" : "WARN", compat.c_str());
+                if (mr.success) {
+                    printf("MERGED OK: %ls (clips=%d, packets=%lld, duration=%.2fs, chapters=%d, bytes=%llu)\n",
+                           mr.outputPath.c_str(), mr.clipsMerged, (long long)mr.packetsWritten,
+                           mr.totalDurationSec, mr.chaptersWritten, (unsigned long long)mr.outputBytes);
+                } else {
+                    printf("MERGE FAILED: %ls\n", mr.error.c_str());
+                }
+                fflush(stdout);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return mr.success ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--claim-mxf") == 0) {
                 wchar_t exePath[MAX_PATH] = {};
                 GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -199,7 +266,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs); CoUninitialize(); return ok ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--version") == 0 || _wcsicmp(pArgs[i], L"--help") == 0) {
                 { if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
-                    printf("StarPlayer v3.2.0 (Build 20261222)\n--codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --hw-mft=on|off --pdf-password=<pw> --register-alias --register-wmplayer\n"); }
+                    printf("%s\n--merge [files...] --merge-out=<out> [--no-chapters] [--primary-streams] [--trim=<idx>:<in>:<out>] --batch --codecs-ui --install-codecs --uninstall-codecs --test-wic --test-mf --replace-mode=stock|star-preferred|star-only --restore-stock-codecs --mft-list --mft-enable=<family> --mft-disable=<family> --hw-mft=on|off --pdf-password=<pw> --register-alias --register-wmplayer\n", STARPLAYER_FULL_NAME_A); }
                 LocalFree(pArgs);
                 CoUninitialize();
                 return 0;

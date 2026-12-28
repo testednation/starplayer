@@ -52,6 +52,7 @@ public:
     void LaunchOpenUrl() { OpenUrlDialog(); }
     void LaunchRadioBrowser() { ShowRadioBrowser(); }
     void LaunchBatchTranscoder();
+    void LaunchVideoMerger(bool preloadPlaylist = false);
 
     HWND GetHwnd() const { return m_hwnd; }
     void RunMessageLoop();

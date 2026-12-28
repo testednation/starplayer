@@ -45,7 +45,11 @@ public:
         ACTION_MINI_PLAYER_TOGGLE,
         ACTION_TOGGLE_HW_ACCEL,
         ACTION_OPEN_URL,
-        ACTION_CYCLE_BRAVIA_ENGINE
+        ACTION_CYCLE_BRAVIA_ENGINE,
+        ACTION_OPEN_FILE,
+        ACTION_OPEN_MERGER,
+        ACTION_OPEN_CODECS,
+        ACTION_MERGE_PLAYLIST
     };
 
     enum RepeatMode {
@@ -84,6 +88,12 @@ private:
     RECT m_rcHdrButton;
     RECT m_rcUrlButton;
     RECT m_rc3DButton;
+    RECT m_rcMergeButton;
+    RECT m_rcPlaylistMergeBtn;
+    RECT m_rcWelcomeOpen;
+    RECT m_rcWelcomeMerge;
+    RECT m_rcWelcomeUrl;
+    RECT m_rcWelcomeCodecs;
 
     // Current state
     bool m_isPlaying;
@@ -101,6 +111,8 @@ private:
     bool m_isHoveringVolume;
     int m_hoverMouseX;
     int m_hoverMouseY;
+    int m_mouseX;
+    int m_mouseY;
     double m_hoverRatio;
 
     // OSD Badge

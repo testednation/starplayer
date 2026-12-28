@@ -1,15 +1,19 @@
 #include "QuickControlDialog.h"
+#include "DarkThemeUI.h"
 #include <commctrl.h>
 
 static const wchar_t* SZ_QUICKCTRL_CLASS = L"StarPlayerQuickControlClass";
 static HWND s_hQuickCtrlWnd = NULL;
 
 struct QuickControlData {
-    HWND hParent;
-    CPlayerEngine* pEngine;
-    CUIOverlay* pOverlay;
-    HFONT hTitleFont;
-    HFONT hBodyFont;
+    HWND hParent = nullptr;
+    CPlayerEngine* pEngine = nullptr;
+    CUIOverlay* pOverlay = nullptr;
+    HFONT hTitleFont = nullptr;
+    HFONT hSectionFont = nullptr;
+    HFONT hBodyFont = nullptr;
+    HBRUSH hBrBg = nullptr;
+    HBRUSH hBrCard = nullptr;
 };
 
 static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -20,105 +24,96 @@ static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         CREATESTRUCT* cs = (CREATESTRUCT*)lParam;
         pData = (QuickControlData*)cs->lpCreateParams;
         SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)pData);
+        DarkUI::ApplyDarkTitleBar(hwnd);
 
-        // Center on parent
+        pData->hBrBg = CreateSolidBrush(DarkUI::kBgWindow);
+        pData->hBrCard = CreateSolidBrush(DarkUI::kBgCard);
+
         RECT rcParent;
         GetWindowRect(cs->hwndParent ? cs->hwndParent : GetDesktopWindow(), &rcParent);
         int pw = rcParent.right - rcParent.left;
         int ph = rcParent.bottom - rcParent.top;
-        int dw = 480;
-        int dh = 635;
+        int dw = 486;
+        int dh = 666;
         int dx = rcParent.left + (pw - dw) / 2;
         int dy = rcParent.top + (ph - dh) / 2;
         SetWindowPos(hwnd, NULL, dx, dy, dw, dh, SWP_NOZORDER);
 
         HINSTANCE hInst = cs->hInstance;
+        auto lbl = [&](const wchar_t* text, int x, int y, int w) {
+            HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, 20, hwnd, NULL, hInst, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)pData->hBodyFont, TRUE);
+            return h;
+        };
+        auto btn = [&](int id, const wchar_t* text, int x, int y, int w, int h = 26, DarkUI::ButtonVariant v = DarkUI::ButtonVariant::Secondary) {
+            return DarkUI::CreateButton(hwnd, id, text, x, y, w, h, v, pData->hBodyFont);
+        };
 
-        // Group 1: Video Color Adjustments
-        CreateWindowExW(0, L"BUTTON", L"Color Adjustments", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                        15, 45, 435, 115, hwnd, NULL, hInst, NULL);
+        // Card 1: Video Color Adjustments (y = 52..166)
+        lbl(L"Brightness:", 28, 82, 82);
+        btn(2001, L"-5", 114, 78, 46);
+        btn(2002, L"+5", 166, 78, 46);
 
-        // Brightness
-        CreateWindowExW(0, L"STATIC", L"Brightness:", WS_CHILD | WS_VISIBLE, 30, 70, 85, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"-5", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 67, 45, 24, hwnd, (HMENU)2001, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"+5", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 67, 45, 24, hwnd, (HMENU)2002, hInst, NULL);
+        lbl(L"Contrast:", 234, 82, 72);
+        btn(2003, L"-5%", 310, 78, 48);
+        btn(2004, L"+5%", 364, 78, 48);
 
-        // Contrast
-        CreateWindowExW(0, L"STATIC", L"Contrast:", WS_CHILD | WS_VISIBLE, 240, 70, 75, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"-5%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 320, 67, 45, 24, hwnd, (HMENU)2003, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"+5%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 370, 67, 45, 24, hwnd, (HMENU)2004, hInst, NULL);
+        lbl(L"Saturation:", 28, 114, 82);
+        btn(2005, L"-5%", 114, 110, 46);
+        btn(2006, L"+5%", 166, 110, 46);
 
-        // Saturation
-        CreateWindowExW(0, L"STATIC", L"Saturation:", WS_CHILD | WS_VISIBLE, 30, 100, 85, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"-5%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 97, 45, 24, hwnd, (HMENU)2005, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"+5%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 97, 45, 24, hwnd, (HMENU)2006, hInst, NULL);
+        btn(2007, L"Reset Colors", 234, 110, 108, 26, DarkUI::ButtonVariant::Subtle);
+        btn(2008, L"Rotate 90", 28, 140, 92, 24);
+        btn(2009, L"Flip Horiz", 126, 140, 92, 24);
 
-        // Reset Colors & Geometry
-        CreateWindowExW(0, L"BUTTON", L"Reset Colors (100%)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 240, 97, 130, 24, hwnd, (HMENU)2007, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Rotate 90", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 127, 85, 24, hwnd, (HMENU)2008, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Flip Horiz", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 127, 85, 24, hwnd, (HMENU)2009, hInst, NULL);
+        // Card 2: Playback Speed & Audio/Video Sync (y = 176..278)
+        lbl(L"Speed:", 28, 206, 56);
+        btn(2101, L"0.5x", 90, 202, 52);
+        btn(2102, L"0.75x", 148, 202, 54);
+        btn(2103, L"1.0x", 208, 202, 52, 26, DarkUI::ButtonVariant::Primary);
+        btn(2104, L"1.25x", 266, 202, 54);
+        btn(2105, L"1.5x", 326, 202, 52);
+        btn(2106, L"2.0x", 384, 202, 52);
 
-        // Group 2: Playback Speed & Audio/Video Sync
-        CreateWindowExW(0, L"BUTTON", L"Speed & Synchronization", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                        15, 170, 435, 110, hwnd, NULL, hInst, NULL);
+        lbl(L"Audio Sync:", 28, 240, 82);
+        btn(2110, L"+50ms", 114, 236, 66);
+        btn(2111, L"-50ms", 186, 236, 66);
+        btn(2112, L"Reset (0ms)", 258, 236, 98, 26, DarkUI::ButtonVariant::Subtle);
 
-        CreateWindowExW(0, L"STATIC", L"Speed:", WS_CHILD | WS_VISIBLE, 30, 195, 60, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"0.5x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 95, 192, 50, 24, hwnd, (HMENU)2101, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"0.75x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 150, 192, 50, 24, hwnd, (HMENU)2102, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"1.0x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 205, 192, 50, 24, hwnd, (HMENU)2103, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"1.25x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 260, 192, 50, 24, hwnd, (HMENU)2104, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"1.5x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 315, 192, 50, 24, hwnd, (HMENU)2105, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"2.0x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 370, 192, 50, 24, hwnd, (HMENU)2106, hInst, NULL);
+        // Card 3: Shaders & Visual Filters (y = 288..406)
+        btn(2201, L"Sharpen", 28, 316, 88);
+        btn(2202, L"Spatial NR", 122, 316, 96);
+        btn(2208, L"Temporal NR", 224, 316, 102);
+        btn(2209, L"3DNR", 332, 316, 104);
 
-        CreateWindowExW(0, L"STATIC", L"Audio Sync:", WS_CHILD | WS_VISIBLE, 30, 230, 85, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"+50ms", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 227, 60, 24, hwnd, (HMENU)2110, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"-50ms", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 185, 227, 60, 24, hwnd, (HMENU)2111, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Reset (0ms)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 250, 227, 90, 24, hwnd, (HMENU)2112, hInst, NULL);
+        btn(2211, L"WarpSharp", 28, 348, 88);
+        btn(2212, L"Deblock", 122, 348, 96);
+        btn(2206, L"Full Range", 224, 348, 102);
+        btn(2200, L"Disable Shaders", 332, 348, 104, 26, DarkUI::ButtonVariant::Subtle);
 
-        // Group 3: Shaders & Visual Filters
-        CreateWindowExW(0, L"BUTTON", L"PotPlayer Video Noise Reduction & Enhancement Shaders", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                        15, 290, 435, 120, hwnd, NULL, hInst, NULL);
+        // Card 4: Audio Clarity & Enhancement DSP (y = 416..500)
+        btn(2210, L"Normalizer", 28, 442, 126, 24);
+        btn(2220, L"Noise Reducer", 162, 442, 132, 24);
+        btn(2221, L"Voice Emphasis", 302, 442, 134, 24);
+        btn(2222, L"Crystality", 28, 470, 126, 24);
+        btn(2223, L"Dolby 3D Sound", 162, 470, 132, 24);
+        btn(2224, L"Audio Smoother", 302, 470, 134, 24);
 
-        CreateWindowExW(0, L"BUTTON", L"Sharpen", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 315, 85, 24, hwnd, (HMENU)2201, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Spatial Denoise", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 315, 105, 24, hwnd, (HMENU)2202, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Temporal NR", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 230, 315, 95, 24, hwnd, (HMENU)2208, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"3DNR (3D Noise)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 330, 315, 105, 24, hwnd, (HMENU)2209, hInst, NULL);
+        // Card 5: Deinterlacing, Stabilization & Zoom (y = 510..582)
+        lbl(L"Deint:", 28, 536, 46);
+        btn(2230, L"Off", 78, 532, 42, 24);
+        btn(2231, L"Blend", 124, 532, 52, 24);
+        btn(2232, L"Bob", 180, 532, 44, 24);
+        btn(2233, L"Linear", 228, 532, 54, 24);
+        btn(2237, L"Stabilize EIS", 288, 532, 96, 24);
 
-        CreateWindowExW(0, L"BUTTON", L"WarpSharp", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 345, 85, 24, hwnd, (HMENU)2211, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Deblock Filter", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 345, 105, 24, hwnd, (HMENU)2212, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Remap Full Range", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 230, 345, 115, 24, hwnd, (HMENU)2206, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Disable Shaders", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 375, 120, 24, hwnd, (HMENU)2200, hInst, NULL);
-
-        // Group 4: Audio Clarity & Enhancement DSP
-        CreateWindowExW(0, L"BUTTON", L"PotPlayer Audio Noise Reduction & Clarity DSP", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                        15, 410, 435, 75, hwnd, NULL, hInst, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"Normalizer (Night)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 432, 120, 24, hwnd, (HMENU)2210, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Noise Reducer (Hiss)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 155, 432, 130, 24, hwnd, (HMENU)2220, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Voice Emphasis", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 290, 432, 110, 24, hwnd, (HMENU)2221, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Crystality", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30, 458, 95, 22, hwnd, (HMENU)2222, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Dolby 3D Sound", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 130, 458, 125, 22, hwnd, (HMENU)2223, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Audio Smoother", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 260, 458, 140, 22, hwnd, (HMENU)2224, hInst, NULL);
-
-        // Group 5: KMPlayer Deinterlacing, Stabilization & Pan / Scan Zoom
-        CreateWindowExW(0, L"BUTTON", L"Deinterlacing, Stabilization && Pan / Scan Zoom", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                        15, 490, 435, 75, hwnd, NULL, hInst, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Deinterlace:", WS_CHILD | WS_VISIBLE, 30, 512, 80, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Off", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 115, 509, 45, 24, hwnd, (HMENU)2230, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Blend", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 165, 509, 50, 24, hwnd, (HMENU)2231, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Bob", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 220, 509, 45, 24, hwnd, (HMENU)2232, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Linear", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 270, 509, 55, 24, hwnd, (HMENU)2233, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Stabilize EIS", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 330, 509, 105, 24, hwnd, (HMENU)2237, hInst, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Zoom:", WS_CHILD | WS_VISIBLE, 30, 538, 45, 20, hwnd, NULL, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"-10%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 80, 535, 45, 22, hwnd, (HMENU)2234, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"+10%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 130, 535, 45, 22, hwnd, (HMENU)2235, hInst, NULL);
-        CreateWindowExW(0, L"BUTTON", L"100% (Reset)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 180, 535, 90, 22, hwnd, (HMENU)2236, hInst, NULL);
+        lbl(L"Zoom:", 28, 560, 46);
+        btn(2234, L"-10%", 78, 558, 54, 22);
+        btn(2235, L"+10%", 138, 558, 54, 22);
+        btn(2236, L"100% Reset", 198, 558, 92, 22, DarkUI::ButtonVariant::Subtle);
 
         // Close Button
-        CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                        335, 570, 115, 30, hwnd, (HMENU)IDCANCEL, hInst, NULL);
+        btn(IDCANCEL, L"Close", 342, 588, 114, 30, DarkUI::ButtonVariant::Primary);
         return 0;
     }
 
@@ -228,48 +223,62 @@ static LRESULT CALLBACK QuickControlWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         return 0;
     }
 
+    case WM_DRAWITEM: {
+        if (DarkUI::HandleDrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+        break;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, pData->hBrBg);
 
-        // Header background
-        RECT rcHeader = { 0, 0, rc.right, 38 };
-        HBRUSH hHeaderBrush = CreateSolidBrush(RGB(18, 14, 26));
-        FillRect(hdc, &rcHeader, hHeaderBrush);
-        DeleteObject(hHeaderBrush);
+        DarkUI::DrawDialogHeader(
+            hdc, rc.right, 44,
+            L"Quick Control Center",
+            nullptr, L"Alt+G / F5",
+            pData->hTitleFont, pData->hBodyFont);
 
-        HPEN hSep = CreatePen(PS_SOLID, 1, RGB(130, 74, 255));
-        HGDIOBJ hOldP = SelectObject(hdc, hSep);
-        MoveToEx(hdc, 0, 38, NULL);
-        LineTo(hdc, rc.right, 38);
-        SelectObject(hdc, hOldP);
-        DeleteObject(hSep);
+        auto drawSectionCard = [&](int yTop, int yBot, const wchar_t* title) {
+            RECT rCard = { 14, yTop, rc.right - 14, yBot };
+            DarkUI::DrawCard(hdc, rCard, DarkUI::kBgCard, DarkUI::kBorderSubtle, 8);
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ oldF = SelectObject(hdc, pData->hSectionFont);
+            SetTextColor(hdc, DarkUI::kTextAccent);
+            RECT rLbl = { 26, yTop + 6, rc.right - 26, yTop + 24 };
+            DrawTextW(hdc, title, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, oldF);
+        };
 
-        // Title text
-        SelectObject(hdc, pData->hTitleFont);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(180, 130, 255));
-        RECT rcTitle = { 15, 0, rc.right, 38 };
-        DrawTextW(hdc, L"KMPlayer Quick Control Center (Alt+G)", -1, &rcTitle, DT_SINGLELINE | DT_VCENTER);
+        drawSectionCard(52,  170, L"COLOR & GEOMETRY");
+        drawSectionCard(178, 272, L"PLAYBACK SPEED & AUDIO SYNC");
+        drawSectionCard(280, 386, L"VIDEO ENHANCEMENT SHADERS");
+        drawSectionCard(394, 500, L"AUDIO CLARITY & DSP");
+        drawSectionCard(508, 584, L"DEINTERLACE, STABILIZATION & ZOOM");
 
         EndPaint(hwnd, &ps);
         return 0;
     }
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
+    case WM_CTLCOLORSTATIC: {
         HDC hdcStatic = (HDC)wParam;
-        SetTextColor(hdcStatic, RGB(220, 220, 230));
-        SetBkMode(hdcStatic, TRANSPARENT);
-        return (LRESULT)GetStockObject(NULL_BRUSH);
+        SetTextColor(hdcStatic, DarkUI::kTextPrimary);
+        SetBkColor(hdcStatic, DarkUI::kBgCard);
+        return (LRESULT)pData->hBrCard;
     }
 
     case WM_DESTROY: {
         if (pData) {
             if (pData->hTitleFont) DeleteObject(pData->hTitleFont);
+            if (pData->hSectionFont) DeleteObject(pData->hSectionFont);
             if (pData->hBodyFont) DeleteObject(pData->hBodyFont);
+            if (pData->hBrBg) DeleteObject(pData->hBrBg);
+            if (pData->hBrCard) DeleteObject(pData->hBrCard);
             delete pData;
         }
         SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
@@ -294,7 +303,7 @@ void CQuickControlDialog::Show(HWND hParent, CPlayerEngine* pEngine, CUIOverlay*
         wcex.lpfnWndProc = QuickControlWndProc;
         wcex.hInstance = hInst;
         wcex.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wcex.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wcex.hbrBackground = NULL;
         wcex.lpszClassName = SZ_QUICKCTRL_CLASS;
         RegisterClassExW(&wcex);
     }
@@ -303,19 +312,16 @@ void CQuickControlDialog::Show(HWND hParent, CPlayerEngine* pEngine, CUIOverlay*
     pData->hParent = hParent;
     pData->pEngine = pEngine;
     pData->pOverlay = pOverlay;
-    pData->hTitleFont = CreateFontW(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    pData->hBodyFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    pData->hTitleFont = DarkUI::MakeFont(17, FW_BOLD);
+    pData->hSectionFont = DarkUI::MakeFont(11, FW_BOLD);
+    pData->hBodyFont = DarkUI::MakeFont(13, FW_NORMAL);
 
     s_hQuickCtrlWnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         SZ_QUICKCTRL_CLASS,
-        L"Quick Control Center",
+        L"Quick Control Center — StarPlayer",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 480, 520,
+        CW_USEDEFAULT, CW_USEDEFAULT, 486, 650,
         hParent, NULL, hInst, pData);
 
     ShowWindow(s_hQuickCtrlWnd, SW_SHOW);

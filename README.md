@@ -6,14 +6,34 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.2.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261222-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v3.3.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261228-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
-> **What's New in v3.2.0 (Build 20261222) — JBIG2 Huffman/MMR/EXTTEMPLATE, WOFF/WOFF2/CFF2/Color Fonts, -O2 UB Fix:**
+<p align="center">
+  <img src="screenshots/video-merger-v3.3.0.png" alt="StarPlayer v3.3.0 Lossless Video Merger &amp; Concatenator" width="88%">
+</p>
+
+<p align="center">
+  <img src="screenshots/starplayer-welcome-v3.3.0.png" alt="StarPlayer v3.3.0 Welcome Hub &amp; Modern Dark Transport Bar" width="48%">
+  &nbsp;
+  <img src="screenshots/codec-manager-v3.3.0.png" alt="StarPlayer v3.3.0 Polished Dark Codec Manager" width="48%">
+</p>
+
+> **What's New in v3.3.0 (Build 20261228) — LosslessCut-Style Video Merger & Modern Dark UI Polish:**
+> - **Lossless Video Merger & Concatenator (`Ctrl+Shift+M`, Tools menu, `MERGE` toolbar button, `--merge` / `--merge-out=`)**: Native `libavformat` zero-reencode stream-copy video joining inspired by LosslessCut — joins MP4, MKV, MOV, MPEG-TS, and WebM files at disk speed without re-encoding.
+>   - **Proportional Segment Timeline & Compatibility Audit**: Interactive color-coded timeline preview bar (clickable to select segments), per-clip stream probing (video codec/resolution/FPS, audio codec/sample rate/channels, subtitle count, duration, file size), and real-time compatibility banner (green match vs. amber mismatch calling out exact differing clips).
+>   - **Full Clip Workflow**: Drag-and-drop reordering, Move Up/Down, natural numeric sort (`clip2` before `clip10`), Reverse, From Playlist import, per-clip lossless trim modal (`In`/`Out` seconds or `MM:SS.cc`, keyframe-aligned), automatic `AVChapter` chapter markers from each merged file, `movflags=+faststart` for MP4/MOV, all-stream & metadata preservation, progress & cancel, and optional auto-open in StarPlayer.
+>   - **Headless CLI**: `StarPlayer.exe --merge-out=joined.mp4 [--no-chapters] [--primary-streams] [--no-faststart] [--trim=<1-idx>:<in>:<out>] clip1.mp4 clip2.mp4 ...` (verified under Wine + `ffprobe` + full `ffmpeg -v error -f null -` decode across MP4, MKV, per-clip trim, and mismatch audit).
+> - **Modern Dark UI Polish (`DarkThemeUI`)**: Unified Midnight Onyx & Electric Cyan design system with runtime `dwmapi.dll` dark title bars (zero static import for XP/Wine compatibility), owner-drawn hover/press rounded buttons, gradient headers, and elevated dark cards across **Video Merger**, **Codec Manager**, **Batch Transcoder**, **Quick Control Box**, **Open URL / Stream**, and **PotPlayer Menu**.
+> - **Main Player Welcome Hub & Transport Bar Overhaul**: Redesigned Welcome Hub with vector StarPlayer emblem and 4 clickable quick-action cards (`Open Media`, `Merge Videos`, `Open Stream`, `Codec Manager`); refined Modern Dark transport bar with `Prev`/`Next`, featured `MERGE` & `LIST` pills, rounded pill seekbar & volume slider, LosslessCut A-B trim highlight band, crisp 2 px audio waveform bars, fixed slide-out Playlist Drawer layout (with one-click `MERGE`), and multi-file drag-and-drop queue support.
+> - **Optimization UB Fix (`min`/`max` dangling reference)**: Fixed a pre-existing C++ undefined behavior bug in local `min`/`max` templates (`decltype(a < b ? a : b)` deduced a dangling lvalue reference when `T == U`) in `UIOverlay.cpp`, `StarPlayerApp.cpp`, `PreviewHandler.cpp`, and `ThumbnailProvider.cpp`, preventing seekbar/timecode corruption under `-O2`/`-O3`.
+> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.3.0.md`.
+>
+> **Previously in v3.2.0 (Build 20261222) — JBIG2 Huffman/MMR/EXTTEMPLATE, WOFF/WOFF2/CFF2/Color Fonts, -O2 UB Fix:**
 > - **JBIG2 completed**: Huffman-coded symbol dictionaries and text regions (standard tables B.1-B.15 + custom Huffman table segments, run-coded symbol IDs, Huffman refinement/aggregation), MMR-coded generic/pattern/halftone data, and EXTTEMPLATE (12-AT template 0) generic regions, on top of the v3.1.0 arithmetic paths. 10 fixtures (9 pixel-validated against Poppler, EXTTEMPLATE hand-verified); codec test 35 pass / 0 fail / 1 skip under Wine.
 > - **Web + color fonts in SVG/PDF/EPS text**: WOFF (own inflate) and WOFF2 (transformed glyf/loca/hmtx; Brotli via the bundled `brotlidec.dll` beside the exe, built from google/brotli v1.1.0, MIT — see `deps/brotli/README.md`), CFF2 variable fonts at the default instance, COLR v0 + CPAL layered color glyphs, and sbix/CBDT embedded-PNG bitmap glyphs, all wired into the SVG/PDF/EPS rasterizer. Without `brotlidec.dll`, WOFF2 fonts fail to load cleanly and everything else is unaffected.
 > - **Root-cause fix for the -O2/-O3 crash (releases no longer pinned to -O1)**: COM interfaces implemented outside their translation unit (`IStarShimRendererStats`/`2`, `IMFSequencerSource`, `IMFMediaSourceTopologyProvider` in `shim_test.cpp`; `ICreateDevEnumShim` in `mf_capture.cpp`; `IStarSequencerInternal` in `mf_session.cpp`) were declared in anonymous namespaces. With internal linkage GCC may assume every derivation is visible in the TU; the only visible derivations leave the methods pure, so -O2/-O3 devirtualization replaced vtable calls with a direct call to `__cxa_pure_virtual` — a weak undefined symbol, i.e. a jump to address 0. The interfaces now have external linkage, the shim DLLs/test force-link the real `__cxa_pure_virtual` as hardening, and the whole app ships at **-O2** (shim session/tee/sequencer/scrub/sink tests pass 3/3 at -O2 and -O3 under Wine x64; -O3 whole-app is not shipped).

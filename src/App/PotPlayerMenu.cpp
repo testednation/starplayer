@@ -195,16 +195,16 @@ bool CPotPlayerMenu::OnDrawItem(DRAWITEMSTRUCT* pDIS) {
     bool isDisabled = (pDIS->itemState & ODS_DISABLED) != 0 || (pDIS->itemState & ODS_GRAYED) != 0 || pItem->isDisabled;
     bool isChecked = (pDIS->itemState & ODS_CHECKED) != 0 || pItem->isChecked;
 
-    // High-Contrast Onyx & Amber Palette
-    const COLORREF CLR_BG_NORMAL     = RGB(22, 24, 30);     // Deep Dark Onyx
-    const COLORREF CLR_BG_HOVER      = RGB(52, 50, 44);     // Clearly distinct warm highlight
-    const COLORREF CLR_AMBER_ACCENT  = RGB(255, 198, 26);   // Vivid Amber
-    const COLORREF CLR_TEXT_NORMAL   = RGB(248, 250, 255);  // Pure Crisp White
-    const COLORREF CLR_TEXT_HOVER    = RGB(255, 218, 72);   // Bright Amber Highlight
-    const COLORREF CLR_TEXT_DISABLED = RGB(132, 136, 148);  // Readable Muted Gray
-    const COLORREF CLR_SHORTCUT_NORM = RGB(196, 204, 220);  // Crisp Bright Silver
-    const COLORREF CLR_SHORTCUT_HOVR = RGB(255, 232, 140);  // Bright Gold
-    const COLORREF CLR_SEPARATOR     = RGB(74, 78, 92);     // Visible Divider Line
+    // Refined Midnight Onyx & Electric Amber/Cyan Palette
+    const COLORREF CLR_BG_NORMAL     = RGB(17, 20, 27);     // Deep Midnight Onyx
+    const COLORREF CLR_BG_HOVER      = RGB(32, 42, 58);     // Crisp elevated slate highlight
+    const COLORREF CLR_AMBER_ACCENT  = RGB(56, 189, 248);   // Electric Cyan accent strip
+    const COLORREF CLR_TEXT_NORMAL   = RGB(241, 245, 249);  // Crisp Primary White
+    const COLORREF CLR_TEXT_HOVER    = RGB(145, 232, 255);  // Bright Cyan Highlight
+    const COLORREF CLR_TEXT_DISABLED = RGB(114, 128, 152);  // Readable Muted Slate
+    const COLORREF CLR_SHORTCUT_NORM = RGB(164, 178, 200);  // Soft Silver
+    const COLORREF CLR_SHORTCUT_HOVR = RGB(245, 205, 92);   // Warm Gold Shortcut
+    const COLORREF CLR_SEPARATOR     = RGB(46, 56, 76);     // Subtle Hairline Divider
 
     // 1. Draw Background
     COLORREF bgClr = (isSelected && !isDisabled) ? CLR_BG_HOVER : CLR_BG_NORMAL;
@@ -212,9 +212,9 @@ bool CPotPlayerMenu::OnDrawItem(DRAWITEMSTRUCT* pDIS) {
     FillRect(memDC, &localRc, hBrBg);
     DeleteObject(hBrBg);
 
-    // 2. Draw Left Amber Indicator Strip on Hover (4px)
+    // 2. Draw Left Accent Indicator Strip on Hover (3px)
     if (isSelected && !isDisabled && !pItem->isSeparator) {
-        RECT rcBar = { 0, 0, 4, h };
+        RECT rcBar = { 0, 2, 3, h - 2 };
         HBRUSH hBrBar = CreateSolidBrush(CLR_AMBER_ACCENT);
         FillRect(memDC, &rcBar, hBrBar);
         DeleteObject(hBrBar);

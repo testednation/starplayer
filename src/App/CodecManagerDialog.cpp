@@ -36,6 +36,7 @@
 #define _UNICODE
 #endif
 #include "CodecManagerDialog.h"
+#include "DarkThemeUI.h"
 #include "../SystemCodecs.h"
 #include "../MftPerCodec.h"
 #include "../MftHardware.h"
@@ -622,6 +623,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
         d = (CodecMgrData*)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)d);
+        DarkUI::ApplyDarkTitleBar(hwnd);
         HINSTANCE hInst = cs->hInstance;
         const int LX = 16, LW = 430, RX = 462, RW = 502;
 
@@ -650,16 +652,13 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         };
         auto button = [&](int id, const wchar_t* text, int x, int y, int w,
                           int hgt = 30, bool def = false) {
-            HWND h = CreateWindowExW(0, L"BUTTON", text,
-                WS_CHILD | WS_VISIBLE |
-                    (def ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),
-                x, y, w, hgt, hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
-            SendMessageW(h, WM_SETFONT, (WPARAM)d->hFontBody, TRUE);
-            return h;
+            DarkUI::ButtonVariant v = def ? DarkUI::ButtonVariant::Primary
+                : (id == IDC_CM_BTN_UNINSTALL ? DarkUI::ButtonVariant::Danger : DarkUI::ButtonVariant::Secondary);
+            return DarkUI::CreateButton(hwnd, id, text, x, y, w, hgt, v, d->hFontBody);
         };
 
         // ---- Left: mode, pictures, video/audio, Windows integration ----
-        int y = 50;
+        int y = 52;
         section(L"How should Windows use StarPlayer codecs?", LX, y, LW);
         y += 16;
         d->hRadioStock = CreateWindowExW(0, L"BUTTON",
@@ -683,7 +682,7 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         d->hModeNote = note(L"", LX + 18, y, LW - 18, 26,
                             IDC_CM_STATIC_MODE_NOTE);
         y += 30;
-        button(IDC_CM_BTN_APPLY_MODE, L"Apply mode", LX, y, 130, 28);
+        button(IDC_CM_BTN_APPLY_MODE, L"Apply mode", LX, y, 130, 28, true);
         button(IDC_CM_BTN_BACKUP, L"Back up stock", LX + 135, y, 145, 28);
         button(IDC_CM_BTN_RESTORE, L"Restore stock", LX + 285, y, 145, 28);
         y += 36;
@@ -1052,34 +1051,23 @@ static LRESULT CALLBACK CodecMgrWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         return 0;
     }
 
+    case WM_DRAWITEM: {
+        if (DarkUI::HandleDrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+        break;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, d->hBrBg);
-        RECT rcHdr = { 0, 0, rc.right, 46 };
-        HBRUSH hHdr = CreateSolidBrush(RGB(14, 24, 44));
-        FillRect(hdc, &rcHdr, hHdr);
-        DeleteObject(hHdr);
-        HPEN hLine = CreatePen(PS_SOLID, 1, RGB(0, 180, 240));
-        HGDIOBJ oldP = SelectObject(hdc, hLine);
-        MoveToEx(hdc, 0, 46, nullptr);
-        LineTo(hdc, rc.right, 46);
-        SelectObject(hdc, oldP);
-        DeleteObject(hLine);
-        SetBkMode(hdc, TRANSPARENT);
-        HGDIOBJ oldF = SelectObject(hdc, d->hFontTitle);
-        SetTextColor(hdc, RGB(0, 225, 255));
-        RECT rcTitle = { 16, 0, rc.right - 220, 46 };
-        DrawTextW(hdc, L"Codec Manager - let other apps use StarPlayer",
-                  -1, &rcTitle, DT_SINGLELINE | DT_VCENTER);
-        SelectObject(hdc, d->hFontSmall);
-        SetTextColor(hdc, RGB(150, 175, 205));
-        RECT rcVer = { rc.right - 216, 0, rc.right - 16, 46 };
-        DrawTextW(hdc, L"StarPlayer " STARPLAYER_VERSION_WSTR, -1, &rcVer,
-                  DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
-        SelectObject(hdc, oldF);
+        DarkUI::DrawDialogHeader(
+            hdc, rc.right, 46,
+            L"Codec Manager — let other apps use StarPlayer",
+            nullptr,
+            L"StarPlayer " STARPLAYER_VERSION_WSTR,
+            d->hFontTitle, d->hFontSmall);
         EndPaint(hwnd, &ps);
         return 0;
     }

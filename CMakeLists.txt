@@ -149,6 +149,8 @@ add_executable(StarPlayer WIN32
     src/App/VlcEffectsDialog.cpp
     src/App/SmartLibraryDialog.cpp
     src/App/BatchTranscoderDialog.cpp
+    src/App/DarkThemeUI.cpp
+    src/App/VideoMergerDialog.cpp
     src/App/RemoteControlServer.cpp
     src/App/SceneSearchDialog.cpp
     src/VisualizerPresets.cpp

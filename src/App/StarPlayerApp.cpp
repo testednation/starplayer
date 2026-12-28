@@ -18,6 +18,8 @@
 #include "AudioCdDialog.h"
 #include "CodecManagerDialog.h"
 #include "BatchTranscoderDialog.h"
+#include "DarkThemeUI.h"
+#include "VideoMergerDialog.h"
 #include "SceneSearchDialog.h"
 #include "../SystemCodecs.h"
 #include "../VisualizerPresets.h"
@@ -28,11 +30,12 @@
 #include <wininet.h>
 #include <filesystem>
 #include <algorithm>
+#include <type_traits>
 
 template<typename T, typename U>
-static inline auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
+static inline typename std::common_type<T, U>::type min(T a, U b) { return a < b ? a : b; }
 template<typename T, typename U>
-static inline auto max(T a, U b) -> decltype(a > b ? a : b) { return a > b ? a : b; }
+static inline typename std::common_type<T, U>::type max(T a, U b) { return a > b ? a : b; }
 
 static const wchar_t* SZ_APP_WINDOW_CLASS = L"StarPlayerAppClass";
 static const UINT_PTR APP_TIMER_UI = 2001;
@@ -143,6 +146,7 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
         nullptr, nullptr, m_hInst, this);
 
     if (!m_hwnd) return false;
+    DarkUI::ApplyDarkTitleBar(m_hwnd);
     CPotPlayerMenu::EnableDarkThemeForMenus(m_hwnd);
 
     HICON hAppIcon = LoadIcon(m_hInst, MAKEINTRESOURCE(IDI_APP_ICON));
@@ -190,7 +194,11 @@ bool CStarPlayerApp::Create(int nCmdShow, int initialW, int initialH) {
 
 struct UrlDialogContext {
     std::wstring enteredUrl;
-    HWND hEdit;
+    HWND hEdit = nullptr;
+    HFONT hFont = nullptr;
+    HFONT hBold = nullptr;
+    HBRUSH hBg = nullptr;
+    HBRUSH hEditBg = nullptr;
 };
 
 static LRESULT CALLBACK UrlPromptWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -200,30 +208,53 @@ static LRESULT CALLBACK UrlPromptWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
         CREATESTRUCT* cs = (CREATESTRUCT*)lParam;
         ctx = (UrlDialogContext*)cs->lpCreateParams;
         SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)ctx);
+        DarkUI::ApplyDarkTitleBar(hwnd);
+
+        ctx->hBg = CreateSolidBrush(DarkUI::kBgWindow);
+        ctx->hEditBg = CreateSolidBrush(DarkUI::kBgInput);
+        ctx->hFont = DarkUI::MakeFont(14, FW_NORMAL);
+        ctx->hBold = DarkUI::MakeFont(15, FW_SEMIBOLD);
 
         RECT rcP;
         GetWindowRect(cs->hwndParent ? cs->hwndParent : GetDesktopWindow(), &rcP);
         int pw = rcP.right - rcP.left, ph = rcP.bottom - rcP.top;
-        int dw = 520, dh = 180;
+        int dw = 540, dh = 192;
         SetWindowPos(hwnd, NULL, rcP.left + (pw - dw) / 2, rcP.top + (ph - dh) / 2, dw, dh, SWP_NOZORDER);
 
-        CreateWindowExW(0, L"STATIC", L"Enter URL to Stream (YouTube, Twitch, HLS, HTTP/HTTPS):",
-                        WS_CHILD | WS_VISIBLE, 20, 20, 470, 20, hwnd, NULL, cs->hInstance, NULL);
+        HWND hLbl = CreateWindowExW(0, L"STATIC", L"Enter URL to Stream (YouTube, Twitch, HLS, HTTP/HTTPS, RTSP):",
+                        WS_CHILD | WS_VISIBLE, 20, 20, 490, 22, hwnd, NULL, cs->hInstance, NULL);
+        SendMessageW(hLbl, WM_SETFONT, (WPARAM)ctx->hBold, TRUE);
 
         ctx->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ctx->enteredUrl.c_str(),
-                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                     20, 50, 465, 26, hwnd, (HMENU)101, cs->hInstance, NULL);
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                     20, 50, 484, 28, hwnd, (HMENU)101, cs->hInstance, NULL);
+        SendMessageW(ctx->hEdit, WM_SETFONT, (WPARAM)ctx->hFont, TRUE);
 
-        CreateWindowExW(0, L"BUTTON", L"Play / Stream",
-                        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                        255, 95, 110, 30, hwnd, (HMENU)IDOK, cs->hInstance, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Cancel",
-                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                        375, 95, 110, 30, hwnd, (HMENU)IDCANCEL, cs->hInstance, NULL);
+        DarkUI::CreateButton(hwnd, IDOK, L"Play / Stream", 268, 98, 126, 34, DarkUI::ButtonVariant::Primary, ctx->hBold);
+        DarkUI::CreateButton(hwnd, IDCANCEL, L"Cancel", 404, 98, 100, 34, DarkUI::ButtonVariant::Secondary, ctx->hFont);
 
         SetFocus(ctx->hEdit);
         SendMessage(ctx->hEdit, EM_SETSEL, 0, -1);
         return 0;
+    }
+    case WM_ERASEBKGND: {
+        RECT rc; GetClientRect(hwnd, &rc);
+        FillRect((HDC)wParam, &rc, ctx->hBg);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        SetTextColor((HDC)wParam, DarkUI::kTextPrimary);
+        SetBkColor((HDC)wParam, DarkUI::kBgWindow);
+        return (LRESULT)ctx->hBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        SetTextColor((HDC)wParam, DarkUI::kTextPrimary);
+        SetBkColor((HDC)wParam, DarkUI::kBgInput);
+        return (LRESULT)ctx->hEditBg;
+    }
+    case WM_DRAWITEM: {
+        if (DarkUI::HandleDrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+        break;
     }
     case WM_COMMAND: {
         int id = LOWORD(wParam);
@@ -240,8 +271,17 @@ static LRESULT CALLBACK UrlPromptWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
         }
         break;
     }
+    case WM_CLOSE:
+        ctx->enteredUrl.clear();
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY: {
-        PostQuitMessage(0);
+        if (ctx) {
+            if (ctx->hFont) DeleteObject(ctx->hFont);
+            if (ctx->hBold) DeleteObject(ctx->hBold);
+            if (ctx->hBg) DeleteObject(ctx->hBg);
+            if (ctx->hEditBg) DeleteObject(ctx->hEditBg);
+        }
         return 0;
     }
     }
@@ -286,7 +326,7 @@ void CStarPlayerApp::OpenUrlDialog() {
         wcex.lpfnWndProc = UrlPromptWndProc;
         wcex.hInstance = hInst;
         wcex.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wcex.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wcex.hbrBackground = NULL;
         wcex.lpszClassName = SZ_URL_CLASS;
         RegisterClassExW(&wcex);
     }
@@ -296,16 +336,17 @@ void CStarPlayerApp::OpenUrlDialog() {
         SZ_URL_CLASS,
         L"Open Web Stream / YouTube URL (Ctrl+U)",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 520, 180,
+        CW_USEDEFAULT, CW_USEDEFAULT, 540, 192,
         m_hwnd, NULL, hInst, &ctx);
 
     if (hDlg) {
         EnableWindow(m_hwnd, FALSE);
         MSG msg;
-        while (GetMessageW(&msg, NULL, 0, 0)) {
-            if (!IsWindow(hDlg)) break;
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
+            if (!IsDialogMessageW(hDlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         EnableWindow(m_hwnd, TRUE);
         SetForegroundWindow(m_hwnd);
@@ -479,6 +520,22 @@ void CStarPlayerApp::OnAsyncMediaOpened(bool success) {
 
 void CStarPlayerApp::LaunchBatchTranscoder() {
     CBatchTranscoderDialog::Show(m_hwnd, m_currentFile);
+}
+
+void CStarPlayerApp::LaunchVideoMerger(bool preloadPlaylist) {
+    std::vector<std::wstring> initial;
+    if (preloadPlaylist && !m_playlist.empty()) {
+        initial = m_playlist;
+    } else if (!m_currentFile.empty()) {
+        initial.push_back(m_currentFile);
+    }
+    std::wstring mergedOut;
+    CVideoMergerDialog::Show(m_hwnd, initial, m_playlist, &mergedOut);
+    if (!mergedOut.empty()) {
+        OpenFile(mergedOut, 0.0, 1.0f, false);
+        m_uiOverlay.ShowOSD(L"Opened Merged Video: " + std::filesystem::path(mergedOut).filename().wstring(), 3000);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void CStarPlayerApp::OpenSecondarySubtitleDialog() {
@@ -1742,6 +1799,10 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'M':
+        if (isCtrlDown && isShiftDown) { // Ctrl+Shift+M: LosslessCut-style Video Merger
+            LaunchVideoMerger(false);
+            return true;
+        }
         if ((GetKeyState(VK_MENU) & 0x8000) != 0) { // Alt + M: SVP Demo Mode Split-Screen
             SvpConfig cfg = m_playerEngine.GetVideoRenderer()->GetSvpConfig();
             cfg.demoSplit = !cfg.demoSplit;
@@ -2664,6 +2725,8 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7260: LaunchBatchTranscoder(); return 0;
         case 7261: ToggleRemoteControlServer(); return 0;
         case 7262: JoinWatchPartyPrompt(); return 0;
+        case 7263: LaunchVideoMerger(false); return 0;
+        case 7264: LaunchVideoMerger(true); return 0;
         case 7265: m_uiOverlay.ToggleTimelineWaveform(); m_uiOverlay.ShowOSD(m_uiOverlay.IsTimelineWaveformVisible() ? L"Timeline Audio Waveform: ON" : L"Timeline Audio Waveform: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7266: m_uiOverlay.ToggleLoudnessMeter(); m_uiOverlay.ShowOSD(m_uiOverlay.IsLoudnessMeterVisible() ? L"Broadcast Loudness Meter (LUFS): ON" : L"Broadcast Loudness Meter: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         // v2.3.0 KitSlate Pro Camera, Proxy, EDL, Transcript, Scene Search, SMPTE TC & Keep-Awake
@@ -3536,6 +3599,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             wchar_t sbuf[32]; swprintf_s(sbuf, L"Speed %.2fx", m_playerEngine.GetSpeed());
             m_uiOverlay.ShowOSD(sbuf);
         } else if (act == CUIOverlay::ACTION_OPEN_URL) {
+            ReleaseCapture();
             OpenUrlDialog();
         } else if (act == CUIOverlay::ACTION_CYCLE_SKIN) {
             m_uiOverlay.CycleSkin();
@@ -3569,6 +3633,18 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             NextTrack();
         } else if (act == CUIOverlay::ACTION_TOGGLE_FULLSCREEN) {
             ToggleFullscreen();
+        } else if (act == CUIOverlay::ACTION_OPEN_FILE) {
+            ReleaseCapture();
+            OpenMediaFileDialog();
+        } else if (act == CUIOverlay::ACTION_OPEN_MERGER) {
+            ReleaseCapture();
+            LaunchVideoMerger(false);
+        } else if (act == CUIOverlay::ACTION_MERGE_PLAYLIST) {
+            ReleaseCapture();
+            LaunchVideoMerger(true);
+        } else if (act == CUIOverlay::ACTION_OPEN_CODECS) {
+            ReleaseCapture();
+            CCodecManagerDialog::Show(m_hwnd);
         } else if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
         } else if (act == CUIOverlay::ACTION_NONE) {
@@ -3648,23 +3724,36 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
     }
     case WM_DROPFILES: {
         HDROP hDrop = (HDROP)wParam;
-        wchar_t droppedPath[MAX_PATH] = {};
-        if (DragQueryFileW(hDrop, 0, droppedPath, MAX_PATH)) {
-            std::wstring ext = std::filesystem::path(droppedPath).extension().wstring();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-            if (ext == L".srt" || ext == L".vtt" || ext == L".ass" || ext == L".ssa" || ext == L".sub") {
-                if (m_playerEngine.LoadSubtitleFile(droppedPath)) {
-                    std::wstring fName = std::filesystem::path(droppedPath).filename().wstring();
-                    m_uiOverlay.ShowOSD(L"Subtitles Loaded: " + fName);
+        UINT dropCount = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        std::vector<std::wstring> droppedMedia;
+        for (UINT i = 0; i < dropCount; ++i) {
+            wchar_t droppedPath[MAX_PATH] = {};
+            if (DragQueryFileW(hDrop, i, droppedPath, MAX_PATH)) {
+                std::wstring ext = std::filesystem::path(droppedPath).extension().wstring();
+                std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+                if (ext == L".srt" || ext == L".vtt" || ext == L".ass" || ext == L".ssa" || ext == L".sub") {
+                    if (m_playerEngine.LoadSubtitleFile(droppedPath)) {
+                        std::wstring fName = std::filesystem::path(droppedPath).filename().wstring();
+                        m_uiOverlay.ShowOSD(L"Subtitles Loaded: " + fName);
+                    } else {
+                        m_uiOverlay.ShowOSD(L"Failed to load subtitles");
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 } else {
-                    m_uiOverlay.ShowOSD(L"Failed to load subtitles");
+                    droppedMedia.push_back(droppedPath);
                 }
-                InvalidateRect(hwnd, nullptr, FALSE);
-            } else {
-                OpenFile(droppedPath);
             }
         }
         DragFinish(hDrop);
+        if (!droppedMedia.empty()) {
+            OpenFile(droppedMedia[0]);
+            if (droppedMedia.size() > 1) {
+                std::vector<std::wstring> extra(droppedMedia.begin() + 1, droppedMedia.end());
+                EnqueueFiles(extra);
+                m_uiOverlay.ShowOSD(L"Queued " + std::to_wstring(droppedMedia.size()) +
+                                    L" files — Press Ctrl+Shift+M to Merge Losslessly", 3500);
+            }
+        }
         return 0;
     }
     case WM_KEYDOWN:
@@ -6433,6 +6522,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6402, L"Export Animated GIF Clip...", L"Ctrl+Shift+G");
     menu.AddItem(hToolsMenu, 7182, L"Burst Capture Frames (A-B \x2192 PNGs)", L"Alt+E");
     menu.AddItem(hToolsMenu, 6406, L"Trim Video Clip (RealTrimmer)...", L"Ctrl+T");
+    menu.AddItem(hToolsMenu, 7263, L"Merge / Concatenate Video Files (LosslessCut)...", L"Ctrl+Shift+M");
     menu.AddItem(hToolsMenu, 7277, L"Ask StarPlayer: Scene Indexer, Tags && Transcript Search...", L"Alt+Space");
     menu.AddItem(hToolsMenu, 7271, L"Generate 720p Editing Proxy (_Proxy.mov)...");
     HMENU hExportProMenu = menu.CreateSubMenu();
@@ -6574,6 +6664,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hRoot, 6410, L"Tutorial & Guide...", L"F1");
     menu.AddItem(hRoot, 6502, L"Fullscreen", L"Enter", m_isFullscreen);
     menu.AddItem(hRoot, 6507, L"Control Center (Box)...", L"F5", CQuickControlDialog::IsOpen());
+    menu.AddItem(hRoot, 7263, L"Merge Video Files (LosslessCut)...", L"Ctrl+Shift+M");
     menu.AddItem(hRoot, 6404, L"MediaInfo Inspector...", L"Ctrl+F1");
     menu.AddSeparator(hRoot);
     menu.AddItem(hRoot, 6601, L"Register Explorer 'Play with StarPlayer' && Open With");
