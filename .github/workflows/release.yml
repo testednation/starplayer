@@ -1,0 +1,113 @@
+name: Build & Publish StarPlayer Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach binaries to (e.g. v3.3.0)'
+        required: true
+        default: 'v3.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 cmake ninja-build python3
+
+      - name: Build Win64 Release (-O2)
+        run: |
+          cmake -S . -B build64_ninja -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=AMD64 \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix \
+            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix \
+            -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+          cmake --build build64_ninja -j $(nproc)
+
+      - name: Build Win32 (x86) Release (-O2)
+        run: |
+          cmake -S . -B build32_ninja -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=x86 \
+            -DCMAKE_C_COMPILER=i686-w64-mingw32-gcc-posix \
+            -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++-posix \
+            -DCMAKE_RC_COMPILER=i686-w64-mingw32-windres \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+          cmake --build build32_ninja -j $(nproc)
+
+      - name: PE Import Audit (Zero MinGW Runtime DLLs)
+        run: |
+          for bin in build64_ninja/StarPlayer.exe build64_ninja/StarPlayerShellExt.dll build32_ninja/StarPlayer.exe build32_ninja/StarPlayerShellExt.dll; do
+            echo "=== Auditing $bin ==="
+            imports=$(objdump -p "$bin" | grep "DLL Name:")
+            echo "$imports"
+            if echo "$imports" | grep -qiE "libgcc_s|libstdc\+\+|libwinpthread"; then
+              echo "ERROR: Forbidden MinGW runtime DLL import found in $bin"
+              exit 1
+            fi
+          done
+
+      - name: Package Portable ZIP & SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist/pkg/x64/mf-shim dist/pkg/x86/mf-shim
+          cp build64_ninja/StarPlayer.exe build64_ninja/StarPlayerShellExt.dll dist/pkg/x64/
+          cp build64_ninja/mfplat.dll build64_ninja/mf.dll build64_ninja/mfreadwrite.dll dist/pkg/x64/mf-shim/
+          cp src/MfShim/README-MF-SHIM.md dist/pkg/x64/mf-shim/
+          cp deps/brotli/bin/brotlidec.dll dist/pkg/x64/
+          cp deps/brotli/LICENSE dist/pkg/x64/LICENSE-brotli.txt
+
+          cp build32_ninja/StarPlayer.exe build32_ninja/StarPlayerShellExt.dll dist/pkg/x86/
+          cp build32_ninja/mfplat.dll build32_ninja/mf.dll build32_ninja/mfreadwrite.dll dist/pkg/x86/mf-shim/
+          cp src/MfShim/README-MF-SHIM.md dist/pkg/x86/mf-shim/
+          cp deps/brotli_x86/bin/brotlidec.dll dist/pkg/x86/
+          cp deps/brotli/LICENSE dist/pkg/x86/LICENSE-brotli.txt
+
+          cp README.md dist/pkg/
+          cp docs/SMOKE-TEST-*.md dist/pkg/ 2>/dev/null || true
+
+          ZIP_NAME="StarPlayer_${RELEASE_TAG}_Portable.zip"
+          python3 -c "
+          import os, zipfile
+          root = 'dist/pkg'
+          out = 'dist/${ZIP_NAME}'
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for dp, _, fns in os.walk(root):
+                  for fn in sorted(fns):
+                      full = os.path.join(dp, fn)
+                      zf.write(full, os.path.relpath(full, root))
+          print('Created', out, os.path.getsize(out), 'bytes')
+          "
+          (cd dist && sha256sum "${ZIP_NAME}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Release Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ZIP_NAME="dist/StarPlayer_${RELEASE_TAG}_Portable.zip"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_NAME" dist/SHA256SUMS.txt screenshots/video-merger-v3.3.0.png --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_NAME" dist/SHA256SUMS.txt screenshots/video-merger-v3.3.0.png \
+              --title "StarPlayer ${RELEASE_TAG}" --generate-notes
+          fi
