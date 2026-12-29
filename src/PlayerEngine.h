@@ -11,11 +11,20 @@ typedef CAudioRendererDSound CAudioRenderer;
 #include <condition_variable>
 #include <vector>
 #include <string>
+#include <unordered_map>
 
 enum HWAccelType {
     HW_ACCEL_NONE = 0,
     HW_ACCEL_D3D11VA = 1,
     HW_ACCEL_DXVA2 = 2
+};
+
+struct PeekTile {
+    double ratio = 0.0;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> bgra;
+    bool ready = false;
 };
 
 struct SubtitleItem {
@@ -117,6 +126,34 @@ private:
     std::mutex       m_thumbMutex;
     bool EnsureThumbExtractor();
     void ReleaseThumbExtractor();
+
+    // Async Non-Blocking Video Peek Worker + LRU Frame Cache (zero UI stutter on hover/scrub/filmstrip)
+    struct PeekCacheEntry {
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> bgra;
+        uint64_t stamp = 0;
+    };
+    struct PeekJob {
+        int key = 0;
+        double ratio = 0.0;
+        int width = 224;
+        int height = 126;
+        bool highPriority = true;
+    };
+    std::thread m_peekThread;
+    std::mutex m_peekLifecycleMutex;
+    std::mutex m_peekMutex;
+    std::condition_variable m_peekCv;
+    std::atomic<bool> m_peekRunning;
+    std::unordered_map<int, PeekCacheEntry> m_peekCache;
+    std::vector<PeekJob> m_peekQueue;
+    std::wstring m_peekCacheSource;
+    HWND m_peekNotifyHwnd;
+    uint64_t m_peekStampCounter;
+    void StartPeekWorkerIfNeeded();
+    void StopPeekWorker();
+    void PeekWorkerLoop();
 
     // Multi-Audio Track Discovery
     std::vector<int> m_audioStreams;
@@ -347,6 +384,9 @@ public:
     // demux/decode context so storyboards and hover previews show the frame
     // at the requested position without disturbing live playback.
     bool ExtractThumbnailAtRatio(double ratio, int outW, int outH, std::vector<uint8_t>& outBgra);
+    bool GetPeekThumbnailAsync(double ratio, int outW, int outH, HWND notifyHwnd, std::vector<uint8_t>& outBgra);
+    void GetPeekFilmstripAsync(int count, double winStartRatio, double winEndRatio, int tileW, int tileH,
+                               HWND notifyHwnd, std::vector<PeekTile>& outTiles);
     CVideoRenderer* GetVideoRenderer() { return &m_videoRenderer; }
 
     // Color Adjustments

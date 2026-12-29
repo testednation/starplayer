@@ -1,4 +1,5 @@
 #include "PotPlayerMenu.h"
+#include "../FontSystem.h"
 #include <algorithm>
 
 HFONT CPotPlayerMenu::s_hFont = NULL;
@@ -107,18 +108,10 @@ BOOL CPotPlayerMenu::Track(HWND hwndParent, int screenX, int screenY, UINT flags
 
 void CPotPlayerMenu::EnsureFonts() {
     if (!s_hFont) {
-        s_hFont = CreateFontW(
-            s_highVisibility ? -15 : -13, 0, 0, 0,
-            s_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        s_hFont = StarFont::MakeUi(s_highVisibility ? 14 : 13, s_highVisibility ? FW_MEDIUM : FW_NORMAL);
     }
     if (!s_hFontShortcut) {
-        s_hFontShortcut = CreateFontW(
-            s_highVisibility ? -13 : -11, 0, 0, 0,
-            s_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        s_hFontShortcut = StarFont::MakeMono(s_highVisibility ? 12 : 11, FW_NORMAL);
     }
 }
 

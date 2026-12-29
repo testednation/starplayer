@@ -725,11 +725,11 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         ctx->hBrCard  = CreateSolidBrush(DarkUI::kBgCard);
         ctx->hBrInput = CreateSolidBrush(DarkUI::kBgInput);
 
-        ctx->hFontTitle = DarkUI::MakeFont(19, FW_BOLD);
+        ctx->hFontTitle = DarkUI::MakeDisplayFont(19, FW_SEMIBOLD);
         ctx->hFontSub   = DarkUI::MakeFont(13, FW_NORMAL);
         ctx->hFontBody  = DarkUI::MakeFont(14, FW_NORMAL);
         ctx->hFontBold  = DarkUI::MakeFont(14, FW_SEMIBOLD);
-        ctx->hFontSmall = DarkUI::MakeFont(12, FW_SEMIBOLD);
+        ctx->hFontSmall = DarkUI::MakeFont(12, FW_MEDIUM);
 
         RECT rcC; GetClientRect(hwnd, &rcC);
         int W = rcC.right - rcC.left;

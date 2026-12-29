@@ -220,6 +220,7 @@ CPlayerEngine::CPlayerEngine()
       m_videoStreamIdx(-1), m_audioStreamIdx(-1),
       m_swsCtx(nullptr), m_swrCtx(nullptr),
       m_thumbFmt(nullptr), m_thumbCodec(nullptr), m_thumbStream(-1),
+      m_peekRunning(false), m_peekNotifyHwnd(nullptr), m_peekStampCounter(0),
       m_currentAudioTrackIndex(0), m_targetAudioTrackIndex(-1),
       m_subtitlesEnabled(true), m_dualSubtitlesEnabled(true), m_activeSubtitleStreamIndex(-1),
       m_isRunning(false), m_isPaused(false),
@@ -1206,20 +1207,24 @@ void CPlayerEngine::TogglePlay() {
 
 void CPlayerEngine::Seek(double ratio) {
     if (!m_fmtCtx || m_durationSec <= 0.0) return;
+    double dur = m_durationSec.load();
     ratio = (std::max)(0.0, (std::min)(1.0, ratio));
-    int64_t targetTime = (int64_t)(ratio * m_durationSec * AV_TIME_BASE);
+    double targetSec = ratio * dur;
+    int64_t targetTime = (int64_t)(targetSec * AV_TIME_BASE);
 
+    m_eofSignaled = false;
     m_seekTargetPts = targetTime;
+    m_currentPositionSec = targetSec;
     m_seekRequested = true;
-    m_currentPositionSec = ratio * m_durationSec;
     m_cvWake.notify_all();
 }
 
 void CPlayerEngine::SeekRelative(double deltaSec) {
-    if (m_durationSec <= 0.0) return;
+    double dur = m_durationSec.load();
+    if (!m_fmtCtx || dur <= 0.0) return;
     double cur = m_currentPositionSec.load();
-    double next = (std::max)(0.0, (std::min)(m_durationSec.load(), cur + deltaSec));
-    Seek(next / m_durationSec.load());
+    double next = (std::max)(0.0, (std::min)(dur, cur + deltaSec));
+    Seek(next / dur);
 }
 
 void CPlayerEngine::VolumeChange(float delta) {
@@ -1421,6 +1426,7 @@ bool CPlayerEngine::CaptureSnapshotEx(std::wstring& outSavedPath, bool asJpeg) {
 
 void CPlayerEngine::Close() {
     StopWaveformExtraction();
+    StopPeekWorker();
     m_isRunning = false;
     m_isPaused = false;
     m_cvWake.notify_all();
@@ -1530,59 +1536,212 @@ void CPlayerEngine::DecodeLoop() {
             }
         }
 
-        // Handle Seek request
+        const int64_t startTimeUs = (m_fmtCtx && m_fmtCtx->start_time != AV_NOPTS_VALUE) ? m_fmtCtx->start_time : 0;
+        auto toRelUs = [&](const AVFrame* f, AVRational tb) -> int64_t {
+            int64_t raw = 0;
+            if (f->pts != AV_NOPTS_VALUE) raw = av_rescale_q(f->pts, tb, { 1, 1000000 });
+            else if (f->pkt_dts != AV_NOPTS_VALUE) raw = av_rescale_q(f->pkt_dts, tb, { 1, 1000000 });
+            int64_t rel = raw - startTimeUs;
+            return (rel < 0) ? 0 : rel;
+        };
+        auto renderDecodedFrame = [&](AVFrame* f) {
+            AVFrame* renderFrame = f;
+            AVFrame* swFrame = nullptr;
+            if (f->format == AV_PIX_FMT_D3D11 || f->format == AV_PIX_FMT_DXVA2_VLD) {
+                swFrame = av_frame_alloc();
+                if (av_hwframe_transfer_data(swFrame, f, 0) == 0) renderFrame = swFrame;
+                else { av_frame_free(&swFrame); swFrame = nullptr; }
+            }
+            m_videoRenderer.RenderFrame(renderFrame, m_swsCtx);
+            if (swFrame) av_frame_free(&swFrame);
+        };
+        auto fallbackToSoftwareVideoDecoder = [&]() -> bool {
+            if (!m_fmtCtx || m_videoStreamIdx < 0 || !m_hwDeviceCtx) return false;
+            AVStream* vs = m_fmtCtx->streams[m_videoStreamIdx];
+            const AVCodec* dec = avcodec_find_decoder(vs->codecpar->codec_id);
+            if (!dec) return false;
+            AVCodecContext* swCtx = avcodec_alloc_context3(dec);
+            if (!swCtx) return false;
+            avcodec_parameters_to_context(swCtx, vs->codecpar);
+            swCtx->thread_count = 0;
+            if (avcodec_open2(swCtx, dec, nullptr) < 0) {
+                avcodec_free_context(&swCtx);
+                return false;
+            }
+            if (m_videoCodecCtx) avcodec_free_context(&m_videoCodecCtx);
+            m_videoCodecCtx = swCtx;
+            av_buffer_unref(&m_hwDeviceCtx);
+            m_hwDeviceCtx = nullptr;
+            m_hwPixFmt = AV_PIX_FMT_NONE;
+            m_hwAccelType = HW_ACCEL_NONE;
+            LogDebug(L"Hardware decoder failed on frame — fell back cleanly to Software decoding");
+            return true;
+        };
+
+        // Handle Seek request (frame-accurate advance so slider/arrows never snap back to keyframe 0:00)
         if (m_seekRequested) {
             int64_t seekTime = m_seekTargetPts.load();
             m_seekRequested = false;
 
-            av_seek_frame(m_fmtCtx, -1, seekTime, AVSEEK_FLAG_BACKWARD);
+            if (m_fmtCtx->pb) {
+                m_fmtCtx->pb->eof_reached = 0;
+                m_fmtCtx->pb->error = 0;
+            }
+            int64_t absSeekUs = startTimeUs + seekTime;
+            if (av_seek_frame(m_fmtCtx, -1, absSeekUs, AVSEEK_FLAG_BACKWARD) < 0) {
+                avformat_seek_file(m_fmtCtx, -1, INT64_MIN, absSeekUs, INT64_MAX, 0);
+            }
             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
             m_audioRenderer.Flush();
             m_videoRenderer.ResetStabilizer();
 
+            // Decode forward from the landed keyframe to the exact requested timestamp
+            // so paused scrubbing and +/-5s arrow keys never snap back to an earlier keyframe.
+            if (m_videoStreamIdx >= 0 && m_videoCodecCtx) {
+                AVFrame* bestFrame = nullptr;
+                int64_t bestRelUs = -1;
+                int guard = 0;
+                int decodedVideo = 0;
+                bool hwFailedOnce = false;
+                while (!m_seekRequested && m_isRunning && guard++ < 600 && decodedVideo < 240) {
+                    if (av_read_frame(m_fmtCtx, packet) < 0) break;
+                    if (packet->stream_index == m_videoStreamIdx) {
+                        int sret = avcodec_send_packet(m_videoCodecCtx, packet);
+                        if (sret < 0 && m_hwDeviceCtx && !hwFailedOnce) {
+                            hwFailedOnce = true;
+                            av_packet_unref(packet);
+                            if (fallbackToSoftwareVideoDecoder()) {
+                                av_seek_frame(m_fmtCtx, -1, absSeekUs, AVSEEK_FLAG_BACKWARD);
+                                continue;
+                            }
+                            break;
+                        }
+                        if (sret == 0) {
+                            bool reachedTarget = false;
+                            while (avcodec_receive_frame(m_videoCodecCtx, frame) == 0) {
+                                int64_t relUs = toRelUs(frame, m_videoTimeBase);
+                                if (!bestFrame) bestFrame = av_frame_alloc();
+                                if (bestFrame) {
+                                    av_frame_unref(bestFrame);
+                                    av_frame_ref(bestFrame, frame);
+                                    bestRelUs = relUs;
+                                }
+                                decodedVideo++;
+                                if (relUs >= seekTime - 25000) {
+                                    reachedTarget = true;
+                                    break;
+                                }
+                            }
+                            if (reachedTarget) {
+                                av_packet_unref(packet);
+                                break;
+                            }
+                        }
+                    }
+                    av_packet_unref(packet);
+                }
+                if (bestFrame) {
+                    renderDecodedFrame(bestFrame);
+                    if (!m_seekRequested) {
+                        // Keep exact requested position if keyframe landed far before target;
+                        // otherwise adopt the landed frame's accurate timestamp.
+                        if (bestRelUs >= seekTime - 150000) {
+                            m_currentPositionSec = (double)bestRelUs / 1000000.0;
+                            seekTime = bestRelUs;
+                        } else {
+                            m_currentPositionSec = (double)seekTime / 1000000.0;
+                        }
+                    }
+                    av_frame_free(&bestFrame);
+                    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+                } else if (!m_seekRequested) {
+                    m_currentPositionSec = (double)seekTime / 1000000.0;
+                }
+            } else {
+                m_currentPositionSec = (double)seekTime / 1000000.0;
+                if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+
             clockStart = av_gettime_relative();
             firstPtsUs = seekTime;
             hasFirstFrame = true;
-            if (m_isPaused && m_videoStreamIdx >= 0) {
-                m_stepFrameRequest = 1;
-            }
+            m_stepFrameRequest = 0;
         }
 
         // Handle Frame Stepping while Paused
         int step = m_stepFrameRequest.exchange(0);
         if (step != 0) {
-            if (step < 0) {
-                // Seek back ~0.08 sec (approx 2 frames) then decode 1 forward
+            if (step < 0 && m_videoStreamIdx >= 0 && m_videoCodecCtx) {
                 double curPos = m_currentPositionSec.load();
-                int64_t backPts = (int64_t)((std::max)(0.0, curPos - 0.08) * AV_TIME_BASE);
-                av_seek_frame(m_fmtCtx, -1, backPts, AVSEEK_FLAG_BACKWARD);
-                if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
-            }
-            // Read until next video frame
-            while (av_read_frame(m_fmtCtx, packet) >= 0) {
-                if (packet->stream_index == m_videoStreamIdx && m_videoCodecCtx) {
-                    if (avcodec_send_packet(m_videoCodecCtx, packet) == 0) {
-                        if (avcodec_receive_frame(m_videoCodecCtx, frame) == 0) {
-                            if (frame->pts != AV_NOPTS_VALUE) {
-                                m_currentPositionSec = (double)av_rescale_q(frame->pts, m_videoTimeBase, { 1, 1000000 }) / 1000000.0;
+                double frameDur = (m_videoFps >= 1.0 && m_videoFps <= 240.0) ? (1.0 / m_videoFps) : (1.0 / 30.0);
+                double targetSec = (std::max)(0.0, curPos - frameDur);
+                int64_t targetUs = (int64_t)(targetSec * 1000000.0);
+                int64_t absSeekUs = startTimeUs + (int64_t)((std::max)(0.0, targetSec - 0.1) * 1000000.0);
+                if (m_fmtCtx->pb) { m_fmtCtx->pb->eof_reached = 0; m_fmtCtx->pb->error = 0; }
+                av_seek_frame(m_fmtCtx, -1, absSeekUs, AVSEEK_FLAG_BACKWARD);
+                avcodec_flush_buffers(m_videoCodecCtx);
+                AVFrame* prevBest = nullptr;
+                int64_t prevBestUs = 0;
+                int guard = 0;
+                while (guard++ < 180 && av_read_frame(m_fmtCtx, packet) >= 0) {
+                    if (packet->stream_index == m_videoStreamIdx && avcodec_send_packet(m_videoCodecCtx, packet) == 0) {
+                        bool stopLoop = false;
+                        while (avcodec_receive_frame(m_videoCodecCtx, frame) == 0) {
+                            int64_t relUs = toRelUs(frame, m_videoTimeBase);
+                            if (relUs > targetUs + 5000 && prevBest) {
+                                stopLoop = true;
+                                break;
                             }
-                            AVFrame* renderFrame = frame;
-                            AVFrame* swFrame = nullptr;
-                            if (frame->format == AV_PIX_FMT_D3D11 || frame->format == AV_PIX_FMT_DXVA2_VLD) {
-                                swFrame = av_frame_alloc();
-                                if (av_hwframe_transfer_data(swFrame, frame, 0) == 0) renderFrame = swFrame;
-                                else { av_frame_free(&swFrame); swFrame = nullptr; }
+                            if (!prevBest) prevBest = av_frame_alloc();
+                            if (prevBest) {
+                                av_frame_unref(prevBest);
+                                av_frame_ref(prevBest, frame);
+                                prevBestUs = relUs;
                             }
-                            m_videoRenderer.RenderFrame(renderFrame, m_swsCtx);
-                            if (swFrame) av_frame_free(&swFrame);
+                            if (relUs >= targetUs - 5000) {
+                                stopLoop = true;
+                                break;
+                            }
+                        }
+                        if (stopLoop) { av_packet_unref(packet); break; }
+                    }
+                    av_packet_unref(packet);
+                }
+                if (prevBest) {
+                    m_currentPositionSec = (double)prevBestUs / 1000000.0;
+                    renderDecodedFrame(prevBest);
+                    av_frame_free(&prevBest);
+                    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
+            } else {
+                // Read until next video frame (with hwaccel software fallback on first-frame failure)
+                bool hwFailedOnce = false;
+                while (av_read_frame(m_fmtCtx, packet) >= 0) {
+                    if (packet->stream_index == m_videoStreamIdx && m_videoCodecCtx) {
+                        int sret = avcodec_send_packet(m_videoCodecCtx, packet);
+                        if (sret < 0 && m_hwDeviceCtx && !hwFailedOnce) {
+                            hwFailedOnce = true;
+                            av_packet_unref(packet);
+                            if (fallbackToSoftwareVideoDecoder()) {
+                                av_seek_frame(m_fmtCtx, -1, startTimeUs, AVSEEK_FLAG_BACKWARD);
+                                continue;
+                            }
+                            break;
+                        }
+                        if (sret == 0 && avcodec_receive_frame(m_videoCodecCtx, frame) == 0) {
+                            int64_t relUs = toRelUs(frame, m_videoTimeBase);
+                            if (!m_seekRequested) {
+                                m_currentPositionSec = (double)relUs / 1000000.0;
+                            }
+                            renderDecodedFrame(frame);
                             if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
                             av_packet_unref(packet);
                             break;
                         }
                     }
+                    av_packet_unref(packet);
                 }
-                av_packet_unref(packet);
             }
             continue;
         }
@@ -1614,7 +1773,7 @@ void CPlayerEngine::DecodeLoop() {
                 m_fmtCtx->pb->eof_reached = 0;
                 m_fmtCtx->pb->error = 0;
             }
-            av_seek_frame(m_fmtCtx, -1, 0, AVSEEK_FLAG_BACKWARD);
+            av_seek_frame(m_fmtCtx, -1, startTimeUs, AVSEEK_FLAG_BACKWARD);
             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
             m_audioRenderer.Flush();
@@ -1626,15 +1785,18 @@ void CPlayerEngine::DecodeLoop() {
         }
 
         if (packet->stream_index == m_videoStreamIdx && m_videoCodecCtx) {
-            if (avcodec_send_packet(m_videoCodecCtx, packet) == 0) {
+            int sret = avcodec_send_packet(m_videoCodecCtx, packet);
+            if (sret < 0 && m_hwDeviceCtx) {
+                if (fallbackToSoftwareVideoDecoder()) {
+                    sret = avcodec_send_packet(m_videoCodecCtx, packet);
+                }
+            }
+            if (sret == 0) {
                 while (avcodec_receive_frame(m_videoCodecCtx, frame) == 0) {
-                    int64_t ptsUs = 0;
-                    if (frame->pts != AV_NOPTS_VALUE) {
-                        ptsUs = av_rescale_q(frame->pts, m_videoTimeBase, { 1, 1000000 });
-                    } else if (frame->pkt_dts != AV_NOPTS_VALUE) {
-                        ptsUs = av_rescale_q(frame->pkt_dts, m_videoTimeBase, { 1, 1000000 });
+                    int64_t ptsUs = toRelUs(frame, m_videoTimeBase);
+                    if (!m_seekRequested) {
+                        m_currentPositionSec = (double)ptsUs / 1000000.0;
                     }
-                    m_currentPositionSec = (double)ptsUs / 1000000.0;
 
                     // Handle A-B Loop boundary
                     int64_t loopB = m_loopPointB.load();
@@ -1642,7 +1804,7 @@ void CPlayerEngine::DecodeLoop() {
                     if (loopA >= 0 && loopB > loopA) {
                         int64_t curPtsTimeBase = (int64_t)(m_currentPositionSec.load() * AV_TIME_BASE);
                         if (curPtsTimeBase >= loopB) {
-                            av_seek_frame(m_fmtCtx, -1, loopA, AVSEEK_FLAG_BACKWARD);
+                            av_seek_frame(m_fmtCtx, -1, startTimeUs + loopA, AVSEEK_FLAG_BACKWARD);
                             if (m_videoCodecCtx) avcodec_flush_buffers(m_videoCodecCtx);
                             if (m_audioCodecCtx) avcodec_flush_buffers(m_audioCodecCtx);
                             m_audioRenderer.Flush();
@@ -1849,50 +2011,330 @@ bool CPlayerEngine::ExtractThumbnailAtRatio(double ratio, int outW, int outH, st
         return fallback();
 
     // Seek the extractor (never touches the live decode loop's contexts)
-    int64_t ts = (int64_t)(ratio * m_durationSec.load() * AV_TIME_BASE);
+    int64_t startTimeUs = (m_thumbFmt->start_time != AV_NOPTS_VALUE) ? m_thumbFmt->start_time : 0;
+    int64_t targetRelUs = (int64_t)(ratio * m_durationSec.load() * AV_TIME_BASE);
+    int64_t ts = startTimeUs + targetRelUs;
+    if (m_thumbFmt->pb) {
+        m_thumbFmt->pb->eof_reached = 0;
+        m_thumbFmt->pb->error = 0;
+    }
     if (av_seek_frame(m_thumbFmt, -1, ts, AVSEEK_FLAG_BACKWARD) < 0)
         return fallback();
     avcodec_flush_buffers(m_thumbCodec);
 
     AVFrame* frame = av_frame_alloc();
-    if (!frame) return false;
+    AVFrame* bestFrame = av_frame_alloc();
+    if (!frame || !bestFrame) {
+        if (frame) av_frame_free(&frame);
+        if (bestFrame) av_frame_free(&bestFrame);
+        return false;
+    }
 
+    AVRational tb = m_thumbFmt->streams[m_thumbStream]->time_base;
     bool got = false;
+    int decodedCount = 0;
     int guard = 0;
     AVPacket* pkt = av_packet_alloc();
-    while (!got && pkt && guard++ < 600) {
+    while (pkt && guard++ < 1200 && decodedCount < 240) {
         if (av_read_frame(m_thumbFmt, pkt) < 0) break;
         if (pkt->stream_index == m_thumbStream &&
             avcodec_send_packet(m_thumbCodec, pkt) == 0) {
+            bool reached = false;
             while (avcodec_receive_frame(m_thumbCodec, frame) == 0) {
+                av_frame_unref(bestFrame);
+                av_frame_ref(bestFrame, frame);
                 got = true;
+                decodedCount++;
+                int64_t rawUs = (frame->pts != AV_NOPTS_VALUE)
+                    ? av_rescale_q(frame->pts, tb, { 1, 1000000 })
+                    : ((frame->pkt_dts != AV_NOPTS_VALUE) ? av_rescale_q(frame->pkt_dts, tb, { 1, 1000000 }) : ts);
+                if (rawUs >= ts - 50000) {
+                    reached = true;
+                    break;
+                }
+            }
+            if (reached) {
+                av_packet_unref(pkt);
                 break;
             }
         }
         av_packet_unref(pkt);
     }
     if (pkt) av_packet_free(&pkt);
+    av_frame_free(&frame);
 
-    if (!got) {
-        av_frame_free(&frame);
+    if (!got || bestFrame->width <= 0 || bestFrame->height <= 0) {
+        av_frame_free(&bestFrame);
         return fallback();
     }
 
+    // Preserve aspect ratio with clean midnight-obsidian letterboxing
+    double srcAR = (double)bestFrame->width / (double)bestFrame->height;
+    double dstAR = (double)outW / (double)outH;
+    int scaledW = outW, scaledH = outH;
+    if (srcAR > dstAR) {
+        scaledW = outW;
+        scaledH = (std::max)(2, (int)(outW / srcAR + 0.5));
+    } else {
+        scaledH = outH;
+        scaledW = (std::max)(2, (int)(outH * srcAR + 0.5));
+    }
+    int offX = (outW - scaledW) / 2;
+    int offY = (outH - scaledH) / 2;
+
     SwsContext* sws = sws_getContext(
-        frame->width, frame->height, (AVPixelFormat)frame->format,
-        outW, outH, AV_PIX_FMT_BGRA,
-        SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        bestFrame->width, bestFrame->height, (AVPixelFormat)bestFrame->format,
+        scaledW, scaledH, AV_PIX_FMT_BGRA,
+        SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!sws) {
-        av_frame_free(&frame);
+        av_frame_free(&bestFrame);
         return false;
     }
+
     outBgra.resize((size_t)outW * outH * 4);
-    uint8_t* dstData[4] = { outBgra.data(), nullptr, nullptr, nullptr };
+    // Fill letterbox background (#0B0E16)
+    for (size_t i = 0; i < (size_t)outW * outH; ++i) {
+        outBgra[i * 4 + 0] = 22;  // B
+        outBgra[i * 4 + 1] = 14;  // G
+        outBgra[i * 4 + 2] = 11;  // R
+        outBgra[i * 4 + 3] = 255; // A
+    }
+
+    uint8_t* dstData[4] = { outBgra.data() + ((size_t)offY * outW + offX) * 4, nullptr, nullptr, nullptr };
     int dstLinesize[4] = { outW * 4, 0, 0, 0 };
-    sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstData, dstLinesize);
+    sws_scale(sws, bestFrame->data, bestFrame->linesize, 0, bestFrame->height, dstData, dstLinesize);
     sws_freeContext(sws);
-    av_frame_free(&frame);
+    av_frame_free(&bestFrame);
     return true;
+}
+
+void CPlayerEngine::StartPeekWorkerIfNeeded() {
+    std::lock_guard<std::mutex> lifeLk(m_peekLifecycleMutex);
+    if (m_isOpening.load() || !m_isRunning.load()) return;
+    if (m_peekRunning.load() && m_peekThread.joinable()) return;
+    if (m_peekThread.joinable()) {
+        m_peekRunning = false;
+        m_peekCv.notify_all();
+        m_peekThread.join();
+    }
+    m_peekRunning = true;
+    m_peekThread = std::thread(&CPlayerEngine::PeekWorkerLoop, this);
+}
+
+void CPlayerEngine::StopPeekWorker() {
+    std::lock_guard<std::mutex> lifeLk(m_peekLifecycleMutex);
+    m_peekRunning = false;
+    {
+        std::lock_guard<std::mutex> lk(m_peekMutex);
+        m_peekQueue.clear();
+    }
+    m_peekCv.notify_all();
+    if (m_peekThread.joinable()) {
+        m_peekThread.join();
+    }
+    std::lock_guard<std::mutex> lk(m_peekMutex);
+    m_peekCache.clear();
+    m_peekCacheSource.clear();
+    m_peekNotifyHwnd = nullptr;
+}
+
+void CPlayerEngine::PeekWorkerLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    while (m_peekRunning.load()) {
+        PeekJob job;
+        HWND notifyHwnd = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(m_peekMutex);
+            m_peekCv.wait(lk, [this]() {
+                return !m_peekRunning.load() || !m_peekQueue.empty();
+            });
+            if (!m_peekRunning.load()) break;
+            if (m_peekQueue.empty()) continue;
+
+            // Prioritize newest hover/scrub peek job (highPriority), else FIFO filmstrip tile
+            int pickIdx = -1;
+            for (int i = (int)m_peekQueue.size() - 1; i >= 0; --i) {
+                if (m_peekQueue[i].highPriority) { pickIdx = i; break; }
+            }
+            if (pickIdx < 0) pickIdx = 0;
+            job = m_peekQueue[pickIdx];
+            m_peekQueue.erase(m_peekQueue.begin() + pickIdx);
+            notifyHwnd = m_peekNotifyHwnd;
+
+            // Skip if already cached at matching size
+            auto it = m_peekCache.find(job.key);
+            if (it != m_peekCache.end() && it->second.width == job.width && it->second.height == job.height) {
+                continue;
+            }
+        }
+
+        std::vector<uint8_t> bgra;
+        if (ExtractThumbnailAtRatio(job.ratio, job.width, job.height, bgra) && !bgra.empty()) {
+            std::lock_guard<std::mutex> lk(m_peekMutex);
+            if (!m_peekRunning.load()) break;
+            if (m_peekCacheSource != m_filePath) continue;
+
+            // Evict oldest entries if cache grows beyond 96 frames
+            if (m_peekCache.size() >= 96) {
+                int oldestKey = -1;
+                uint64_t oldestStamp = UINT64_MAX;
+                for (const auto& kv : m_peekCache) {
+                    if (kv.second.stamp < oldestStamp) {
+                        oldestStamp = kv.second.stamp;
+                        oldestKey = kv.first;
+                    }
+                }
+                if (oldestKey >= 0) m_peekCache.erase(oldestKey);
+            }
+            PeekCacheEntry entry;
+            entry.width = job.width;
+            entry.height = job.height;
+            entry.bgra = std::move(bgra);
+            entry.stamp = ++m_peekStampCounter;
+            m_peekCache[job.key] = std::move(entry);
+        }
+
+        if (notifyHwnd && IsWindow(notifyHwnd)) {
+            InvalidateRect(notifyHwnd, nullptr, FALSE);
+        }
+    }
+}
+
+bool CPlayerEngine::GetPeekThumbnailAsync(double ratio, int outW, int outH, HWND notifyHwnd, std::vector<uint8_t>& outBgra) {
+    outBgra.clear();
+    if (outW <= 0 || outH <= 0 || m_isOpening.load() || !m_isRunning.load()) return false;
+    ratio = (std::max)(0.0, (std::min)(1.0, ratio));
+
+    // Streams or IStream preview handler: fall back to fast scaled live frame
+    if (m_filePath.empty() || m_filePath.find(L"://") != std::wstring::npos || m_durationSec.load() <= 0.0) {
+        return m_videoRenderer.GetThumbnail(outW, outH, outBgra);
+    }
+
+    // Quantize to 200 buckets (0.5% timeline resolution) + size tag
+    int bucket = (int)(ratio * 200.0 + 0.5);
+    int key = (outW << 16) | (bucket & 0xFFFF);
+
+    bool needDecode = false;
+    bool foundExactOrNear = false;
+    {
+        std::lock_guard<std::mutex> lk(m_peekMutex);
+        if (m_peekCacheSource != m_filePath) {
+            m_peekCache.clear();
+            m_peekQueue.clear();
+            m_peekCacheSource = m_filePath;
+        }
+        m_peekNotifyHwnd = notifyHwnd;
+
+        auto it = m_peekCache.find(key);
+        if (it != m_peekCache.end() && it->second.width == outW && it->second.height == outH) {
+            it->second.stamp = ++m_peekStampCounter;
+            outBgra = it->second.bgra;
+            return true;
+        }
+
+        // Return closest already-cached frame while exact target decodes asynchronously
+        int bestDist = 18;
+        const PeekCacheEntry* bestEntry = nullptr;
+        for (const auto& kv : m_peekCache) {
+            if (kv.second.width == outW && kv.second.height == outH) {
+                int b = kv.first & 0xFFFF;
+                int dist = (b > bucket) ? (b - bucket) : (bucket - b);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestEntry = &kv.second;
+                }
+            }
+        }
+        if (bestEntry) {
+            outBgra = bestEntry->bgra;
+            foundExactOrNear = true;
+        }
+
+        // Replace any stale high-priority hover job so rapid mouse movement stays instant
+        m_peekQueue.erase(
+            std::remove_if(m_peekQueue.begin(), m_peekQueue.end(),
+                           [](const PeekJob& j) { return j.highPriority; }),
+            m_peekQueue.end());
+        PeekJob job;
+        job.key = key;
+        job.ratio = (double)bucket / 200.0;
+        job.width = outW;
+        job.height = outH;
+        job.highPriority = true;
+        m_peekQueue.push_back(job);
+        needDecode = true;
+    }
+
+    if (needDecode) {
+        StartPeekWorkerIfNeeded();
+        m_peekCv.notify_one();
+    }
+    return foundExactOrNear;
+}
+
+void CPlayerEngine::GetPeekFilmstripAsync(int count, double winStartRatio, double winEndRatio, int tileW, int tileH,
+                                          HWND notifyHwnd, std::vector<PeekTile>& outTiles) {
+    outTiles.clear();
+    if (count <= 0 || tileW <= 0 || tileH <= 0 || m_isOpening.load() || !m_isRunning.load() || m_durationSec.load() <= 0.0) return;
+    if (count > 12) count = 12;
+    winStartRatio = (std::max)(0.0, (std::min)(1.0, winStartRatio));
+    winEndRatio = (std::max)(winStartRatio, (std::min)(1.0, winEndRatio));
+    double span = (winEndRatio > winStartRatio + 0.0001) ? (winEndRatio - winStartRatio) : 1.0;
+
+    outTiles.resize((size_t)count);
+    bool queuedAny = false;
+    {
+        std::lock_guard<std::mutex> lk(m_peekMutex);
+        if (m_peekCacheSource != m_filePath) {
+            m_peekCache.clear();
+            m_peekQueue.clear();
+            m_peekCacheSource = m_filePath;
+        }
+        m_peekNotifyHwnd = notifyHwnd;
+
+        for (int i = 0; i < count; ++i) {
+            double r = winStartRatio + span * (((double)i + 0.5) / (double)count);
+            r = (std::max)(0.0, (std::min)(0.995, r));
+            int bucket = (int)(r * 200.0 + 0.5);
+            int key = (tileW << 16) | (bucket & 0xFFFF);
+
+            PeekTile& tile = outTiles[(size_t)i];
+            tile.ratio = r;
+            tile.width = tileW;
+            tile.height = tileH;
+            tile.ready = false;
+
+            auto it = m_peekCache.find(key);
+            if (it != m_peekCache.end() && it->second.width == tileW && it->second.height == tileH) {
+                it->second.stamp = ++m_peekStampCounter;
+                tile.bgra = it->second.bgra;
+                tile.ready = true;
+            } else {
+                bool alreadyQueued = false;
+                for (const auto& q : m_peekQueue) {
+                    if (q.key == key && q.width == tileW && q.height == tileH) {
+                        alreadyQueued = true;
+                        break;
+                    }
+                }
+                if (!alreadyQueued && m_peekQueue.size() < 24) {
+                    PeekJob job;
+                    job.key = key;
+                    job.ratio = (double)bucket / 200.0;
+                    job.width = tileW;
+                    job.height = tileH;
+                    job.highPriority = false;
+                    m_peekQueue.push_back(job);
+                    queuedAny = true;
+                }
+            }
+        }
+    }
+
+    if (queuedAny) {
+        StartPeekWorkerIfNeeded();
+        m_peekCv.notify_one();
+    }
 }
 
 bool CPlayerEngine::EnsureThumbExtractor() {

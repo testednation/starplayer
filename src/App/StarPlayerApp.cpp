@@ -449,14 +449,17 @@ std::wstring CStarPlayerApp::ResolveStreamUrl(const std::wstring& inputUrl) {
 
 void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float startVol, bool forceAutoPlay) {
     if (path.empty()) return;
+    // Copy by value immediately: callers like PlayIndex(i) pass m_playlist[i] by const-ref,
+    // and BuildPlaylistFromFolder() clears m_playlist below!
+    std::wstring safePath = path;
     StopVideoComparison(); // a fresh file ends any A|B session
     SavePlaybackPosition();
     SaveBookmarks();
-    m_currentFile = path;
-    AddRecentFile(path);
-    BuildPlaylistFromFolder(path);
+    m_currentFile = safePath;
+    AddRecentFile(safePath);
+    BuildPlaylistFromFolder(safePath);
 
-    std::wstring fname = std::filesystem::path(path).filename().wstring();
+    std::wstring fname = std::filesystem::path(safePath).filename().wstring();
     std::wstring title = L"StarPlayer - " + fname;
     SetWindowTextW(m_hwnd, title.c_str());
     m_uiOverlay.SetMediaTitle(fname);
@@ -475,7 +478,7 @@ void CStarPlayerApp::OpenFile(const std::wstring& path, double startTime, float 
     InvalidateRect(m_hwnd, nullptr, FALSE);
 
     // Non-blocking async open on cancellable worker thread (zero UI freeze!)
-    m_playerEngine.OpenMediaAsync(path.c_str(), m_hwnd, m_pendingAutoPlay, WM_APP_MEDIA_OPENED);
+    m_playerEngine.OpenMediaAsync(safePath.c_str(), m_hwnd, m_pendingAutoPlay, WM_APP_MEDIA_OPENED);
 }
 
 void CStarPlayerApp::OnAsyncMediaOpened(bool success) {
@@ -1223,6 +1226,13 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return true;
         }
+        if (key == '0' && !isShiftDown && (GetKeyState(VK_MENU) & 0x8000) == 0 && m_playerEngine.GetDuration() > 0.0) {
+            m_playerEngine.Seek(0.0);
+            m_uiOverlay.SetSeekPositionImmediate(0.0);
+            m_uiOverlay.ShowOSD(L"Seek 0%  (00:00)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
         break;
 
     case VK_NUMPAD5: // Numpad 5: Reset Zoom & Pan
@@ -1599,7 +1609,7 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             if (m_playerEngine.HasLoopA() || m_playerEngine.HasLoopB()) {
                 double startSec = m_playerEngine.HasLoopA() ? (m_playerEngine.GetLoopRatioA() * m_playerEngine.GetDuration()) : 0.0;
                 double endSec = m_playerEngine.HasLoopB() ? (m_playerEngine.GetLoopRatioB() * m_playerEngine.GetDuration()) : m_playerEngine.GetDuration();
-                if (m_playerEngine.HasLoopA()) m_playerEngine.Seek(startSec);
+                if (m_playerEngine.HasLoopA()) m_playerEngine.Seek(m_playerEngine.GetLoopRatioA());
                 m_uiOverlay.ZoomToRange(startSec, endSec);
             } else {
                 m_uiOverlay.ToggleTimelineZoom();
@@ -1885,6 +1895,12 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         ShowEqEditor(); // 10-Band Equalizer Editor (documented shortcut, now real)
         return true;
 
+    case VK_F4:
+        m_uiOverlay.ToggleVideoPeek();
+        m_uiOverlay.ShowOSD(m_uiOverlay.IsVideoPeekVisible() ? L"Video Peek Filmstrip: ON" : L"Video Peek Filmstrip: OFF");
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return true;
+
     case VK_DELETE:
         DeleteCurrentFile();
         return true;
@@ -1900,17 +1916,74 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
 
-    case VK_LEFT:
-        m_playerEngine.SeekRelative((isShiftDown && isCtrlDown) ? -10.0 : -5.0);
-        m_uiOverlay.SetVisible(true);
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+    case VK_HOME:
+        if (m_playerEngine.GetDuration() > 0.0) {
+            m_playerEngine.Seek(0.0);
+            m_uiOverlay.SetSeekPositionImmediate(0.0);
+            m_uiOverlay.ShowOSD(L"Seek: 00:00 (Start)");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
         return true;
 
-    case VK_RIGHT:
-        m_playerEngine.SeekRelative((isShiftDown && isCtrlDown) ? +30.0 : +5.0);
+    case VK_END:
+        if (m_playerEngine.GetDuration() > 0.0) {
+            double dur = m_playerEngine.GetDuration();
+            double target = (std::max)(0.0, dur - 1.0);
+            m_playerEngine.Seek(target / dur);
+            m_uiOverlay.SetSeekPositionImmediate(target);
+            m_uiOverlay.ShowOSD(L"Seek: Near End");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+        return true;
+
+    case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9':
+        if (!isCtrlDown && !isShiftDown && (GetKeyState(VK_MENU) & 0x8000) == 0 && m_playerEngine.GetDuration() > 0.0) {
+            int digit = (int)(key - '0');
+            double r = digit * 0.10;
+            double dur = m_playerEngine.GetDuration();
+            m_playerEngine.Seek(r);
+            m_uiOverlay.SetSeekPositionImmediate(r * dur);
+            int sec = (int)(r * dur);
+            wchar_t sb[48];
+            swprintf_s(sb, L"Seek %d%%  (%02d:%02d)", digit * 10, sec / 60, sec % 60);
+            m_uiOverlay.ShowOSD(sb);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
+        break;
+
+    case VK_LEFT: {
+        double delta = (isCtrlDown && isShiftDown) ? -60.0 : (isCtrlDown ? -30.0 : (isShiftDown ? -1.0 : -5.0));
+        if (m_playerEngine.GetDuration() > 0.0) {
+            m_playerEngine.SeekRelative(delta);
+            double pos = m_playerEngine.GetPosition();
+            m_uiOverlay.SetSeekPositionImmediate(pos);
+            int pSec = (int)pos, dSec = (int)m_playerEngine.GetDuration();
+            wchar_t sb[64];
+            swprintf_s(sb, L"Seek %.0fs  (%02d:%02d / %02d:%02d)", delta, pSec / 60, pSec % 60, dSec / 60, dSec % 60);
+            m_uiOverlay.ShowOSD(sb, 1200);
+        }
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
+    }
+
+    case VK_RIGHT: {
+        double delta = (isCtrlDown && isShiftDown) ? +60.0 : (isCtrlDown ? +30.0 : (isShiftDown ? +1.0 : +5.0));
+        if (m_playerEngine.GetDuration() > 0.0) {
+            m_playerEngine.SeekRelative(delta);
+            double pos = m_playerEngine.GetPosition();
+            m_uiOverlay.SetSeekPositionImmediate(pos);
+            int pSec = (int)pos, dSec = (int)m_playerEngine.GetDuration();
+            wchar_t sb[64];
+            swprintf_s(sb, L"Seek +%.0fs  (%02d:%02d / %02d:%02d)", delta, pSec / 60, pSec % 60, dSec / 60, dSec % 60);
+            m_uiOverlay.ShowOSD(sb, 1200);
+        }
+        m_uiOverlay.SetVisible(true);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return true;
+    }
 
     case VK_UP:
         if (isCtrlDown) { // LosslessCut Timeline Zoom In
@@ -1926,6 +1999,13 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         m_playerEngine.VolumeChange(+0.05f);
+        m_uiOverlay.SetPlaybackState(
+            m_playerEngine.IsPlaying(), m_playerEngine.IsMuted(), m_playerEngine.GetVolume(),
+            m_playerEngine.GetPosition(), m_playerEngine.GetDuration(), m_playerEngine.GetSpeed());
+        {
+            wchar_t vb[32]; swprintf_s(vb, L"Volume: %d%%", (int)(m_playerEngine.GetVolume() * 100.0f + 0.5f));
+            m_uiOverlay.ShowOSD(vb, 1200);
+        }
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
@@ -1944,6 +2024,13 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         m_playerEngine.VolumeChange(-0.05f);
+        m_uiOverlay.SetPlaybackState(
+            m_playerEngine.IsPlaying(), m_playerEngine.IsMuted(), m_playerEngine.GetVolume(),
+            m_playerEngine.GetPosition(), m_playerEngine.GetDuration(), m_playerEngine.GetSpeed());
+        {
+            wchar_t vb[32]; swprintf_s(vb, L"Volume: %d%%", (int)(m_playerEngine.GetVolume() * 100.0f + 0.5f));
+            m_uiOverlay.ShowOSD(vb, 1200);
+        }
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return true;
@@ -2781,6 +2868,11 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 6504: TogglePlaylistDrawer(); return 0;
         case 6505: m_uiOverlay.ToggleVisualizer(); m_uiOverlay.ShowOSD(m_uiOverlay.IsVisualizerEnabled() ? L"Spectrum Visualizer: ON" : L"Spectrum Visualizer: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6506: m_uiOverlay.ToggleStatsHUD(); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
+        case 6545:
+            m_uiOverlay.ToggleVideoPeek();
+            m_uiOverlay.ShowOSD(m_uiOverlay.IsVideoPeekVisible() ? L"Video Peek Filmstrip: ON" : L"Video Peek Filmstrip: OFF");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return 0;
 
         case 6510: m_uiOverlay.SetSkin(SKIN_MODERN_DARK); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 6511: m_uiOverlay.SetSkin(SKIN_WMP_CLASSIC); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
@@ -3532,12 +3624,19 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
+        int y = GET_Y_LPARAM(lParam);
+        RECT rcC; GetClientRect(hwnd, &rcC);
+        if (m_uiOverlay.IsPointInTransportBar(y, rcC.bottom)) {
+            return 0; // Never toggle fullscreen when double-clicking seekbar, volume, or Video Peek strip
+        }
         ToggleFullscreen();
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        ::SetFocus(hwnd);
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+        RECT rcClient; GetClientRect(hwnd, &rcClient);
 
         if (m_isMiniPlayer && !m_appbarDocked && !m_taskbarDocked && y < 38) {
             CUIOverlay::Action miniAct = m_uiOverlay.OnMouseDown(x, y);
@@ -3549,14 +3648,32 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
         }
 
-        SetCapture(hwnd);
         CUIOverlay::Action act = m_uiOverlay.OnMouseDown(x, y);
-        if (act == CUIOverlay::ACTION_PLAYLIST_ITEM_CLICKED) {
+        if (m_uiOverlay.IsScrubbing() || m_uiOverlay.IsDraggingVolume()) {
+            SetCapture(hwnd);
+        }
+
+        if (act == CUIOverlay::ACTION_PEEK_TOGGLE) {
+            m_uiOverlay.ShowOSD(m_uiOverlay.IsVideoPeekVisible() ? L"Video Peek Filmstrip: ON" : L"Video Peek Filmstrip: OFF", 1600);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        } else if (act == CUIOverlay::ACTION_PEEK_SEEK) {
+            double r = m_uiOverlay.GetPeekClickedRatio();
+            m_playerEngine.Seek(r);
+            double targetSec = r * m_playerEngine.GetDuration();
+            m_uiOverlay.SetSeekPositionImmediate(targetSec);
+            int s = (int)targetSec;
+            wchar_t pb[48];
+            swprintf_s(pb, L"Video Peek Jump: %02d:%02d", s / 60, s % 60);
+            m_uiOverlay.ShowOSD(pb, 1400);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        } else if (act == CUIOverlay::ACTION_PLAYLIST_ITEM_CLICKED) {
             PlayIndex(m_uiOverlay.GetClickedPlaylistItem());
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -3594,12 +3711,14 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             m_uiOverlay.ShowOSD(m_playerEngine.IsMuted() ? L"Muted" : L"Unmuted");
         } else if (act == CUIOverlay::ACTION_VOLUME_SLIDER) {
             m_playerEngine.SetVolume(m_uiOverlay.GetVolume());
+            wchar_t vb[32]; swprintf_s(vb, L"Volume: %d%%", (int)(m_uiOverlay.GetVolume() * 100.0f + 0.5f));
+            m_uiOverlay.ShowOSD(vb, 900);
         } else if (act == CUIOverlay::ACTION_CYCLE_SPEED) {
             m_playerEngine.CycleSpeed();
             wchar_t sbuf[32]; swprintf_s(sbuf, L"Speed %.2fx", m_playerEngine.GetSpeed());
             m_uiOverlay.ShowOSD(sbuf);
         } else if (act == CUIOverlay::ACTION_OPEN_URL) {
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             OpenUrlDialog();
         } else if (act == CUIOverlay::ACTION_CYCLE_SKIN) {
             m_uiOverlay.CycleSkin();
@@ -3634,20 +3753,24 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         } else if (act == CUIOverlay::ACTION_TOGGLE_FULLSCREEN) {
             ToggleFullscreen();
         } else if (act == CUIOverlay::ACTION_OPEN_FILE) {
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             OpenMediaFileDialog();
         } else if (act == CUIOverlay::ACTION_OPEN_MERGER) {
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             LaunchVideoMerger(false);
         } else if (act == CUIOverlay::ACTION_MERGE_PLAYLIST) {
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             LaunchVideoMerger(true);
         } else if (act == CUIOverlay::ACTION_OPEN_CODECS) {
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             CCodecManagerDialog::Show(m_hwnd);
         } else if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
         } else if (act == CUIOverlay::ACTION_NONE) {
+            if (m_uiOverlay.IsPointInTransportBar(y, rcClient.bottom)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0; // Do not toggle play when clicking transport bar padding
+            }
             if (m_playerEngine.GetVideoRenderer()->IsVr360Enabled() ||
                 m_playerEngine.GetVideoRenderer()->GetZoomFactor() > 1.001f || (GetKeyState(VK_MENU) & 0x8000) != 0) {
                 m_isDraggingCanvas = true;
@@ -3656,7 +3779,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 SetCapture(hwnd);
                 return 0;
             }
-            if (!m_playerEngine.IsPlaying()) {
+            if (m_playerEngine.GetDuration() > 0.0 && !m_playerEngine.IsPlaying()) {
                 m_playerEngine.Play();
             }
             m_uiOverlay.SetVisible(true);
@@ -3669,13 +3792,15 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         int y = GET_Y_LPARAM(lParam);
         if (m_isDraggingCanvas) {
             m_isDraggingCanvas = false;
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         }
-        ReleaseCapture();
+        if (GetCapture() == hwnd) ReleaseCapture();
         CUIOverlay::Action act = m_uiOverlay.OnMouseUp(x, y);
         if (act == CUIOverlay::ACTION_SEEK) {
             m_playerEngine.Seek(m_uiOverlay.GetScrubRatio());
+        } else if (act == CUIOverlay::ACTION_VOLUME_SLIDER) {
+            m_playerEngine.SetVolume(m_uiOverlay.GetVolume());
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -3790,9 +3915,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             DeleteObject(hDiv);
 
             // A/B labels
-            HFONT hLbl = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            HFONT hLbl = DarkUI::MakeFont(16, FW_BOLD);
             HGDIOBJ hOldFont = SelectObject(memDC, hLbl);
             SetBkMode(memDC, TRANSPARENT);
             std::wstring nameA = std::filesystem::path(m_currentFile).filename().wstring();
@@ -3825,10 +3948,32 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         }
 
         std::vector<uint8_t> thumbBgra;
-        if (m_uiOverlay.IsHoveringSeek()) {
-            m_playerEngine.ExtractThumbnailAtRatio(m_uiOverlay.GetHoverRatio(), 128, 72, thumbBgra);
+        const int peekW = 224, peekH = 126;
+        if ((m_uiOverlay.IsHoveringSeek() || m_uiOverlay.IsScrubbing()) && !m_uiOverlay.IsVideoPeekVisible()) {
+            double peekRatio = m_uiOverlay.IsScrubbing() ? m_uiOverlay.GetScrubRatio() : m_uiOverlay.GetHoverRatio();
+            m_playerEngine.GetPeekThumbnailAsync(peekRatio, peekW, peekH, hwnd, thumbBgra);
         }
-        m_uiOverlay.Paint(memDC, w, h, thumbBgra.empty() ? nullptr : &thumbBgra, 128, 72);
+        if (m_uiOverlay.IsVideoPeekVisible() && m_playerEngine.GetDuration() > 0.0) {
+            double winStart = 0.0, winEnd = m_playerEngine.GetDuration();
+            m_uiOverlay.GetTimelineWindow(winStart, winEnd);
+            double dur = m_playerEngine.GetDuration();
+            int nTiles = m_uiOverlay.GetRecommendedPeekCount(w);
+            std::vector<PeekTile> rawTiles;
+            m_playerEngine.GetPeekFilmstripAsync(nTiles, winStart / dur, winEnd / dur, 160, 90, hwnd, rawTiles);
+            std::vector<UIPeekTile> uiTiles;
+            uiTiles.reserve(rawTiles.size());
+            for (auto& rt : rawTiles) {
+                UIPeekTile ut;
+                ut.ratio = rt.ratio;
+                ut.width = rt.width;
+                ut.height = rt.height;
+                ut.bgra = std::move(rt.bgra);
+                ut.ready = rt.ready;
+                uiTiles.push_back(std::move(ut));
+            }
+            m_uiOverlay.SetVideoPeekTiles(std::move(uiTiles));
+        }
+        m_uiOverlay.Paint(memDC, w, h, thumbBgra.empty() ? nullptr : &thumbBgra, peekW, peekH);
 
         BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
         SelectObject(memDC, oldBmp);
@@ -3972,14 +4117,22 @@ void CStarPlayerApp::RenameCurrentFile() {
         m_hwnd, nullptr, m_hInst, nullptr);
 
     if (hPrompt) {
+        DarkUI::ApplyDarkTitleBar(hPrompt);
+        HFONT hDlgFont = DarkUI::MakeFont(14, FW_NORMAL);
         RECT rcParent;
         GetWindowRect(m_hwnd, &rcParent);
         SetWindowPos(hPrompt, NULL, rcParent.left + 50, rcParent.top + 50, 420, 150, SWP_NOZORDER);
 
-        CreateWindowExW(0, L"STATIC", L"Enter new file name:", WS_CHILD | WS_VISIBLE, 20, 15, 360, 20, hPrompt, nullptr, m_hInst, nullptr);
+        HWND hStatic = CreateWindowExW(0, L"STATIC", L"Enter new file name:", WS_CHILD | WS_VISIBLE, 20, 15, 360, 20, hPrompt, nullptr, m_hInst, nullptr);
         HWND hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", oldName.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 20, 40, 360, 24, hPrompt, (HMENU)101, m_hInst, nullptr);
         HWND hOk = CreateWindowExW(0, L"BUTTON", L"Rename", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 200, 75, 85, 28, hPrompt, (HMENU)IDOK, m_hInst, nullptr);
         HWND hCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 295, 75, 85, 28, hPrompt, (HMENU)IDCANCEL, m_hInst, nullptr);
+        if (hDlgFont) {
+            SendMessageW(hStatic, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+            SendMessageW(hEdit, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+            SendMessageW(hOk, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+            SendMessageW(hCancel, WM_SETFONT, (WPARAM)hDlgFont, TRUE);
+        }
         SetFocus(hEdit);
         SendMessage(hEdit, EM_SETSEL, 0, -1);
 
@@ -4012,6 +4165,7 @@ void CStarPlayerApp::RenameCurrentFile() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if (hDlgFont) DeleteObject(hDlgFont);
         EnableWindow(m_hwnd, TRUE);
         SetFocus(m_hwnd);
 
@@ -5501,12 +5655,8 @@ LRESULT CALLBACK CStarPlayerApp::HibernateCurtainProc(HWND hwnd, UINT msg, WPARA
         FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
 
         SetBkMode(hdc, TRANSPARENT);
-        HFONT hTitle = CreateFontW(-22, 0, 0, 0, FW_LIGHT, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        HFONT hSub = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT hTitle = DarkUI::MakeDisplayFont(22, FW_LIGHT);
+        HFONT hSub = DarkUI::MakeFont(13, FW_NORMAL);
         HGDIOBJ oldF = SelectObject(hdc, hTitle);
 
         int cy = (rc.bottom - rc.top) / 2;
@@ -6609,6 +6759,7 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
         menu.AddSubMenu(hViewMenu, hTbMenu, L"Taskbar Player (TrayPlayer)", L"Ctrl+Alt+T");
     }
     menu.AddItem(hViewMenu, 6504, L"Playlist Panel", L"F6 / Ctrl+L", m_uiOverlay.IsPlaylistVisible());
+    menu.AddItem(hViewMenu, 6545, L"Video Peek Filmstrip", L"F4", m_uiOverlay.IsVideoPeekVisible());
     menu.AddItem(hViewMenu, 6507, L"Control Center (Box)", L"F5 / Alt+G", CQuickControlDialog::IsOpen());
     menu.AddItem(hViewMenu, 6506, L"Stats HUD", L"Tab", m_uiOverlay.IsStatsHUDVisible());
     menu.AddItem(hViewMenu, 7278, L"Show SMPTE Timecode (HH:MM:SS:FF)", L"", m_uiOverlay.IsSmpteTimecodeEnabled());

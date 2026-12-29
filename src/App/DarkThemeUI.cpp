@@ -5,6 +5,7 @@
 #define _UNICODE
 #endif
 #include "DarkThemeUI.h"
+#include "../FontSystem.h"
 #include <algorithm>
 
 namespace DarkUI {
@@ -85,10 +86,21 @@ void ApplyDarkTitleBar(HWND hwnd) {
 }
 
 HFONT MakeFont(int pixelHeight, int weight, const wchar_t* face) {
-    return CreateFontW(
-        -pixelHeight, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face ? face : L"Segoe UI");
+    if (face && *face) {
+        return CreateFontW(
+            -pixelHeight, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+    }
+    return StarFont::MakeUi(pixelHeight, weight);
+}
+
+HFONT MakeDisplayFont(int pixelHeight, int weight) {
+    return StarFont::MakeDisplay(pixelHeight, weight);
+}
+
+HFONT MakeMonoFont(int pixelHeight, int weight) {
+    return StarFont::MakeMono(pixelHeight, weight);
 }
 
 void StyleButton(HWND hBtn, ButtonVariant variant, HFONT font) {

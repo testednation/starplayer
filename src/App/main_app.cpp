@@ -291,10 +291,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     bool openUrlRequested = false;
     bool radioRequested = false;
     bool forceAutoPlay = false;
+    bool peekRequested = false;
     double startTime = 0.0;
     float startVol = 1.0f;
 
-    // Parse command line arguments: <filepath>... [/enqueue] [--autoplay] [--time <sec>] [--volume <float>] [--open-url] [--radio]
+    // Parse command line arguments: <filepath>... [/enqueue] [--autoplay] [--peek] [--time <sec>] [--volume <float>] [--open-url] [--radio]
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -307,6 +308,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 enqueueRequested = true;
             } else if (_wcsicmp(argv[i], L"--autoplay") == 0 || _wcsicmp(argv[i], L"/play") == 0) {
                 forceAutoPlay = true;
+            } else if (_wcsicmp(argv[i], L"--peek") == 0) {
+                peekRequested = true;
             } else if (_wcsicmp(argv[i], L"--open-url") == 0) {
                 openUrlRequested = true;
             } else if (_wcsicmp(argv[i], L"--radio") == 0) {
@@ -366,6 +369,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             app.ShowAudioCDDialog();
         } else {
             app.OpenFile(mediaPaths[0], startTime, startVol, forceAutoPlay);
+            if (peekRequested) {
+                app.SetVideoPeekVisible(true);
+            }
             if (mediaPaths.size() > 1) {
                 app.EnqueueFiles(std::vector<std::wstring>(mediaPaths.begin() + 1, mediaPaths.end()));
             }

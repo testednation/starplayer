@@ -553,25 +553,23 @@ bool CStarPlayerPreviewHandler::HandleShortcut(WPARAM key, LPARAM lParam) {
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
 
-    case VK_LEFT:
-        if (isShiftDown && isCtrlDown) {
-            m_playerEngine.SeekRelative(-10.0);
-        } else {
-            m_playerEngine.SeekRelative(-5.0);
-        }
+    case VK_LEFT: {
+        double delta = (isShiftDown && isCtrlDown) ? -60.0 : (isCtrlDown ? -30.0 : (isShiftDown ? -1.0 : -5.0));
+        m_playerEngine.SeekRelative(delta);
+        if (m_playerEngine.GetDuration() > 0.0) m_uiOverlay.SetSeekPositionImmediate(m_playerEngine.GetPosition());
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
+    }
 
-    case VK_RIGHT:
-        if (isShiftDown && isCtrlDown) {
-            m_playerEngine.SeekRelative(+30.0);
-        } else {
-            m_playerEngine.SeekRelative(+5.0);
-        }
+    case VK_RIGHT: {
+        double delta = (isShiftDown && isCtrlDown) ? +60.0 : (isCtrlDown ? +30.0 : (isShiftDown ? +1.0 : +5.0));
+        m_playerEngine.SeekRelative(delta);
+        if (m_playerEngine.GetDuration() > 0.0) m_uiOverlay.SetSeekPositionImmediate(m_playerEngine.GetPosition());
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
+    }
 
     case VK_UP:
     case VK_F10:
@@ -583,6 +581,8 @@ bool CStarPlayerPreviewHandler::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         m_playerEngine.VolumeChange(+0.1f);
+        m_uiOverlay.SetPlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsMuted(), m_playerEngine.GetVolume(),
+                                     m_playerEngine.GetPosition(), m_playerEngine.GetDuration(), m_playerEngine.GetSpeed());
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
@@ -597,6 +597,8 @@ bool CStarPlayerPreviewHandler::HandleShortcut(WPARAM key, LPARAM lParam) {
             return true;
         }
         m_playerEngine.VolumeChange(-0.1f);
+        m_uiOverlay.SetPlaybackState(m_playerEngine.IsPlaying(), m_playerEngine.IsMuted(), m_playerEngine.GetVolume(),
+                                     m_playerEngine.GetPosition(), m_playerEngine.GetDuration(), m_playerEngine.GetSpeed());
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
@@ -610,12 +612,14 @@ bool CStarPlayerPreviewHandler::HandleShortcut(WPARAM key, LPARAM lParam) {
 
     case VK_HOME:
         m_playerEngine.Seek(0.0);
+        if (m_playerEngine.GetDuration() > 0.0) m_uiOverlay.SetSeekPositionImmediate(0.0);
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
 
     case VK_END:
         m_playerEngine.Seek(1.0);
+        if (m_playerEngine.GetDuration() > 0.0) m_uiOverlay.SetSeekPositionImmediate(m_playerEngine.GetDuration());
         m_uiOverlay.SetVisible(true);
         InvalidateRect(m_hwndPreview, nullptr, FALSE);
         return true;
@@ -912,10 +916,11 @@ LRESULT CStarPlayerPreviewHandler::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wP
         // Paint transport controls overlay over bottom of memory backbuffer
         if (m_uiOverlay.IsVisible()) {
             std::vector<uint8_t> thumbBgra;
-            if (m_uiOverlay.IsHoveringSeek()) {
-                m_playerEngine.ExtractThumbnailAtRatio(m_uiOverlay.GetHoverRatio(), 128, 72, thumbBgra);
+            if (m_uiOverlay.IsHoveringSeek() || m_uiOverlay.IsScrubbing()) {
+                double peekR = m_uiOverlay.IsScrubbing() ? m_uiOverlay.GetScrubRatio() : m_uiOverlay.GetHoverRatio();
+                m_playerEngine.GetPeekThumbnailAsync(peekR, 224, 126, hwnd, thumbBgra);
             }
-            m_uiOverlay.Paint(memDC, w, h, thumbBgra.empty() ? nullptr : &thumbBgra, 128, 72);
+            m_uiOverlay.Paint(memDC, w, h, thumbBgra.empty() ? nullptr : &thumbBgra, 224, 126);
         }
 
         // Blit full rendered frame atomically to screen

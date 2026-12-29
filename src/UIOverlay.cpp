@@ -1,4 +1,5 @@
 #include "UIOverlay.h"
+#include "FontSystem.h"
 #include <type_traits>
 
 template<typename T, typename U>
@@ -30,6 +31,9 @@ CUIOverlay::CUIOverlay()
       m_showSmpteTimecode(false),
       m_smpteFps(24.0),
       m_smpteStartSec(0.0),
+      m_showVideoPeek(false),
+      m_peekHoverIdx(-1),
+      m_peekClickedRatio(0.0),
       m_showVisualizer(true),
       m_highVisibility(true),
       m_showPlaylist(false),
@@ -45,7 +49,7 @@ CUIOverlay::CUIOverlay()
     m_isAppbarMode = false;
     m_isTaskbarMode = false;
     m_timelineZoom = 1.0f;
-    m_hFont = m_hThumbFont = m_hOsdFont = m_hSubFont = m_hWmpFont = nullptr;
+    m_hFont = m_hMonoFont = m_hThumbFont = m_hOsdFont = m_hSubFont = m_hWmpFont = nullptr;
 
     for (int i = 0; i < 16; i++) m_spectrumBands[i] = 0.0f;
     ZeroMemory(&m_rcPlaylistPanel, sizeof(RECT));
@@ -82,6 +86,9 @@ CUIOverlay::CUIOverlay()
     ZeroMemory(&m_rcHwButton, sizeof(RECT));
     ZeroMemory(&m_rcHdrButton, sizeof(RECT));
     ZeroMemory(&m_rcMergeButton, sizeof(RECT));
+    ZeroMemory(&m_rcPeekButton, sizeof(RECT));
+    ZeroMemory(&m_rcPeekStrip, sizeof(RECT));
+    ZeroMemory(&m_rcPeekClose, sizeof(RECT));
     ZeroMemory(&m_rcPlaylistMergeBtn, sizeof(RECT));
     ZeroMemory(&m_rcWelcomeOpen, sizeof(RECT));
     ZeroMemory(&m_rcWelcomeMerge, sizeof(RECT));
@@ -95,41 +102,25 @@ CUIOverlay::CUIOverlay()
 
 void CUIOverlay::RebuildFonts() {
     if (m_hFont) DeleteObject(m_hFont);
+    if (m_hMonoFont) DeleteObject(m_hMonoFont);
     if (m_hThumbFont) DeleteObject(m_hThumbFont);
     if (m_hOsdFont) DeleteObject(m_hOsdFont);
     if (m_hSubFont) DeleteObject(m_hSubFont);
     if (m_hWmpFont) DeleteObject(m_hWmpFont);
 
-    int mainSz  = m_highVisibility ? -15 : -12;
-    int thumbSz = m_highVisibility ? -13 : -11;
-    int osdSz   = m_highVisibility ? -20 : -16;
-    int subSz   = m_highVisibility ? -26 : -20;
-    int wmpSz   = m_highVisibility ? -14 : -11;
+    int mainSz  = m_highVisibility ? 14 : 12;
+    int monoSz  = m_highVisibility ? 13 : 12;
+    int thumbSz = m_highVisibility ? 12 : 11;
+    int osdSz   = m_highVisibility ? 18 : 15;
+    int subSz   = m_highVisibility ? 26 : 20;
+    int wmpSz   = m_highVisibility ? 14 : 11;
 
-    m_hFont = CreateFontW(
-        mainSz, 0, 0, 0, m_highVisibility ? FW_BOLD : FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-    m_hThumbFont = CreateFontW(
-        thumbSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-    m_hOsdFont = CreateFontW(
-        osdSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-    m_hSubFont = CreateFontW(
-        subSz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-    m_hWmpFont = CreateFontW(
-        wmpSz, 0, 0, 0, m_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    m_hFont      = StarFont::MakeUi(mainSz, m_highVisibility ? FW_SEMIBOLD : FW_MEDIUM);
+    m_hMonoFont  = StarFont::MakeMono(monoSz, FW_MEDIUM);
+    m_hThumbFont = StarFont::MakeUi(thumbSz, FW_SEMIBOLD);
+    m_hOsdFont   = StarFont::MakeDisplay(osdSz, FW_SEMIBOLD);
+    m_hSubFont   = StarFont::MakeUi(subSz, FW_BOLD);
+    m_hWmpFont   = StarFont::MakeUi(wmpSz, m_highVisibility ? FW_MEDIUM : FW_NORMAL);
 }
 
 void CUIOverlay::SetHighVisibility(bool enabled) {
@@ -141,6 +132,7 @@ void CUIOverlay::SetHighVisibility(bool enabled) {
 
 CUIOverlay::~CUIOverlay() {
     if (m_hFont) DeleteObject(m_hFont);
+    if (m_hMonoFont) DeleteObject(m_hMonoFont);
     if (m_hThumbFont) DeleteObject(m_hThumbFont);
     if (m_hOsdFont) DeleteObject(m_hOsdFont);
     if (m_hSubFont) DeleteObject(m_hSubFont);
@@ -274,10 +266,18 @@ void CUIOverlay::SetVisible(bool visible) {
 }
 
 void CUIOverlay::OnMouseLeave() {
-    m_visible = false;
+    m_mouseX = -1;
+    m_mouseY = -1;
+    m_peekHoverIdx = -1;
+    if (m_isScrubbing || m_isDraggingVolume) {
+        // Never cancel an active slider drag or hide the transport bar while mouse capture is dragging!
+        return;
+    }
     m_isHoveringSeek = false;
     m_isHoveringVolume = false;
-    m_isDraggingVolume = false;
+    if (m_isPlaying && m_durationSec > 0.0 && !m_showVideoPeek && !m_showPlaylist) {
+        m_visible = false;
+    }
 }
 
 COLORREF CUIOverlay::CycleSubtitleColor() {
@@ -1187,6 +1187,7 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         ZeroMemory(&m_rcPrevButton, sizeof(RECT));
         ZeroMemory(&m_rcNextButton, sizeof(RECT));
         ZeroMemory(&m_rcMergeButton, sizeof(RECT));
+        ZeroMemory(&m_rcPeekButton, sizeof(RECT));
         ZeroMemory(&m_rcPlaylistToggleBtn, sizeof(RECT));
 
         // Left side: Prev, Play, Next
@@ -1223,23 +1224,31 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         }
 
         m_rcSkinButton.right = rX;
-        m_rcSkinButton.left = rX - 38;
+        m_rcSkinButton.left = rX - 36;
         m_rcSkinButton.top = top + (m_overlayHeight - 22) / 2;
         m_rcSkinButton.bottom = m_rcSkinButton.top + 22;
         rX = m_rcSkinButton.left - pad;
 
         if (!m_showPopOut && m_skinType != SKIN_MINIMAL_COMPACT && winWidth >= 680) {
             m_rcPlaylistToggleBtn.right = rX;
-            m_rcPlaylistToggleBtn.left = rX - 38;
+            m_rcPlaylistToggleBtn.left = rX - 36;
             m_rcPlaylistToggleBtn.top = top + (m_overlayHeight - 22) / 2;
             m_rcPlaylistToggleBtn.bottom = m_rcPlaylistToggleBtn.top + 22;
             rX = m_rcPlaylistToggleBtn.left - pad;
 
             m_rcMergeButton.right = rX;
-            m_rcMergeButton.left = rX - 50;
+            m_rcMergeButton.left = rX - 48;
             m_rcMergeButton.top = top + (m_overlayHeight - 22) / 2;
             m_rcMergeButton.bottom = m_rcMergeButton.top + 22;
             rX = m_rcMergeButton.left - pad;
+
+            if (winWidth >= 740) {
+                m_rcPeekButton.right = rX;
+                m_rcPeekButton.left = rX - 42;
+                m_rcPeekButton.top = top + (m_overlayHeight - 22) / 2;
+                m_rcPeekButton.bottom = m_rcPeekButton.top + 22;
+                rX = m_rcPeekButton.left - pad;
+            }
         }
 
         m_rcSnapButton.right = rX;
@@ -1249,27 +1258,27 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         rX = m_rcSnapButton.left - pad;
 
         m_rcSubButton.right = rX;
-        m_rcSubButton.left = rX - 28;
+        m_rcSubButton.left = rX - 26;
         m_rcSubButton.top = top + (m_overlayHeight - 22) / 2;
         m_rcSubButton.bottom = m_rcSubButton.top + 22;
         rX = m_rcSubButton.left - pad;
 
         m_rcAudioButton.right = rX;
-        m_rcAudioButton.left = rX - 34;
+        m_rcAudioButton.left = rX - 32;
         m_rcAudioButton.top = top + (m_overlayHeight - 22) / 2;
         m_rcAudioButton.bottom = m_rcAudioButton.top + 22;
         rX = m_rcAudioButton.left - pad;
 
         m_rcSpeedButton.right = rX;
-        m_rcSpeedButton.left = rX - 40;
+        m_rcSpeedButton.left = rX - 38;
         m_rcSpeedButton.top = top + (m_overlayHeight - 22) / 2;
         m_rcSpeedButton.bottom = m_rcSpeedButton.top + 22;
         rX = m_rcSpeedButton.left - pad;
 
         m_rcVolumeSlider.right = rX;
-        m_rcVolumeSlider.left = rX - 48;
-        m_rcVolumeSlider.top = top + (m_overlayHeight - 10) / 2;
-        m_rcVolumeSlider.bottom = m_rcVolumeSlider.top + 10;
+        m_rcVolumeSlider.left = rX - 52;
+        m_rcVolumeSlider.top = top + (m_overlayHeight - 14) / 2;
+        m_rcVolumeSlider.bottom = m_rcVolumeSlider.top + 14;
         rX = m_rcVolumeSlider.left - 3;
 
         m_rcMuteButton.right = rX;
@@ -1279,14 +1288,14 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         rX = m_rcMuteButton.left - pad;
 
         m_rcTimeText.right = rX;
-        m_rcTimeText.left = max(m_rcTimeText.right - (m_highVisibility ? 124 : 92), lX + 70);
+        m_rcTimeText.left = max(m_rcTimeText.right - (m_highVisibility ? 116 : 92), lX + 70);
         m_rcTimeText.top = top;
         m_rcTimeText.bottom = winHeight;
 
         m_rcSeekBar.left = lX + 4;
         m_rcSeekBar.right = max(m_rcSeekBar.left + 20, m_rcTimeText.left - pad - 2);
-        m_rcSeekBar.top = top + (m_overlayHeight - 14) / 2;
-        m_rcSeekBar.bottom = m_rcSeekBar.top + 14;
+        m_rcSeekBar.top = top + (m_overlayHeight - 16) / 2;
+        m_rcSeekBar.bottom = m_rcSeekBar.top + 16;
     }
 }
 
@@ -1298,12 +1307,22 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
 
     POINT pt = { x, y };
 
-    RECT rcHit = m_rcSeekBar;
-    rcHit.top -= 10;
-    rcHit.bottom += 10;
-    if (PtInRect(&rcHit, pt)) {
+    // Track Video Peek filmstrip tile hover
+    m_peekHoverIdx = -1;
+    if (m_showVideoPeek && m_durationSec > 0.0 && PtInRect(&m_rcPeekStrip, pt)) {
+        for (size_t i = 0; i < m_peekTileRects.size(); ++i) {
+            if (PtInRect(&m_peekTileRects[i], pt)) {
+                m_peekHoverIdx = (int)i;
+                break;
+            }
+        }
+    }
+
+    // Generous seekbar hover hit area (matches OnMouseDown)
+    RECT rcSeekHit = { m_rcSeekBar.left - 8, m_rcSeekBar.top - 12, m_rcSeekBar.right + 8, m_rcSeekBar.bottom + 12 };
+    if (PtInRect(&rcSeekHit, pt) || m_isScrubbing) {
         m_isHoveringSeek = true;
-        m_hoverMouseX = x;
+        m_hoverMouseX = max((int)m_rcSeekBar.left, min(x, (int)m_rcSeekBar.right));
         m_hoverMouseY = y;
         int barW = m_rcSeekBar.right - m_rcSeekBar.left;
         if (barW > 0) {
@@ -1313,6 +1332,10 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
     } else {
         m_isHoveringSeek = false;
     }
+
+    // Generous volume slider hover hit area
+    RECT rcVolHit = { m_rcVolumeSlider.left - 6, m_rcVolumeSlider.top - 10, m_rcVolumeSlider.right + 6, m_rcVolumeSlider.bottom + 10 };
+    m_isHoveringVolume = (PtInRect(&rcVolHit, pt) != FALSE) || m_isDraggingVolume;
 
     if (m_isDraggingVolume) {
         int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
@@ -1333,6 +1356,8 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
             } else {
                 m_scrubRatio = WindowRatioToMediaRatio((double)relX / (double)barW);
             }
+            m_hoverRatio = m_scrubRatio;
+            m_hoverMouseX = rcSeek.left + relX;
             m_currentSec = m_scrubRatio * m_durationSec;
             return ACTION_SEEK;
         }
@@ -1343,6 +1368,8 @@ CUIOverlay::Action CUIOverlay::OnMouseMove(int x, int y, int winWidth, int winHe
 CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
     m_lastMouseMoveTime = GetTickCount();
     m_visible = true;
+    m_mouseX = x;
+    m_mouseY = y;
     POINT pt = { x, y };
 
     // 0. Appbar / Taskbar mode controls (@MAX Tray Player style)
@@ -1354,7 +1381,8 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
         if (PtInRect(&m_rcAppbarMute, pt)) return ACTION_TOGGLE_MUTE;
         if (PtInRect(&m_rcAppbarUndock, pt)) return ACTION_MINI_PLAYER_TOGGLE;
         if (PtInRect(&m_rcAppbarClose, pt)) return ACTION_STOP;
-        if (PtInRect(&m_rcAppbarSeek, pt)) {
+        RECT rcAppSeekHit = { m_rcAppbarSeek.left - 6, m_rcAppbarSeek.top - 8, m_rcAppbarSeek.right + 6, m_rcAppbarSeek.bottom + 8 };
+        if (PtInRect(&rcAppSeekHit, pt)) {
             m_isScrubbing = true;
             int barW = m_rcAppbarSeek.right - m_rcAppbarSeek.left;
             if (barW > 0) {
@@ -1371,6 +1399,23 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
     if (m_isMiniPlayer) {
         if (PtInRect(&m_rcMiniRestoreBtn, pt)) return ACTION_MINI_PLAYER_TOGGLE;
         if (PtInRect(&m_rcMiniCloseBtn, pt)) return ACTION_STOP;
+    }
+
+    // 1.5 Video Peek Filmstrip Overlay controls
+    if (m_showVideoPeek && m_durationSec > 0.0 && PtInRect(&m_rcPeekStrip, pt)) {
+        if (PtInRect(&m_rcPeekClose, pt)) {
+            m_showVideoPeek = false;
+            return ACTION_PEEK_TOGGLE;
+        }
+        for (size_t i = 0; i < m_peekTileRects.size() && i < m_peekTiles.size(); ++i) {
+            if (PtInRect(&m_peekTileRects[i], pt)) {
+                m_peekClickedRatio = m_peekTiles[i].ratio;
+                m_scrubRatio = m_peekClickedRatio;
+                m_currentSec = m_peekClickedRatio * m_durationSec;
+                return ACTION_PEEK_SEEK;
+            }
+        }
+        return ACTION_NONE;
     }
 
     // 2. Playlist Drawer controls
@@ -1420,8 +1465,11 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
     if (PtInRect(&m_rcNextButton, pt)) return ACTION_NEXT_TRACK;
     if (PtInRect(&m_rcMuteButton, pt)) return ACTION_TOGGLE_MUTE;
 
-    if (PtInRect(&m_rcVolumeSlider, pt)) {
+    // Expanded volume slider hit area (matches hover visual)
+    RECT rcVolHit = { m_rcVolumeSlider.left - 6, m_rcVolumeSlider.top - 10, m_rcVolumeSlider.right + 6, m_rcVolumeSlider.bottom + 10 };
+    if (m_rcVolumeSlider.right > m_rcVolumeSlider.left && PtInRect(&rcVolHit, pt)) {
         m_isDraggingVolume = true;
+        m_isHoveringVolume = true;
         int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
         if (vW > 0) {
             int relX = max(0, min(x - m_rcVolumeSlider.left, vW));
@@ -1434,22 +1482,31 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
     if (PtInRect(&m_rcAudioButton, pt)) return ACTION_CYCLE_AUDIO;
     if (PtInRect(&m_rcSubButton, pt)) return ACTION_TOGGLE_SUBTITLES;
     if (PtInRect(&m_rcSnapButton, pt)) return ACTION_SNAPSHOT;
-    if (PtInRect(&m_rcMergeButton, pt)) return ACTION_OPEN_MERGER;
+    if (m_rcPeekButton.right > m_rcPeekButton.left && PtInRect(&m_rcPeekButton, pt)) {
+        ToggleVideoPeek();
+        return ACTION_PEEK_TOGGLE;
+    }
+    if (m_rcMergeButton.right > m_rcMergeButton.left && PtInRect(&m_rcMergeButton, pt)) return ACTION_OPEN_MERGER;
     if (PtInRect(&m_rcSkinButton, pt)) return ACTION_CYCLE_SKIN;
     if (PtInRect(&m_rcBraviaBadge, pt)) return ACTION_CYCLE_BRAVIA_ENGINE;
-    if (PtInRect(&m_rcPlaylistToggleBtn, pt)) {
+    if (m_rcPlaylistToggleBtn.right > m_rcPlaylistToggleBtn.left && PtInRect(&m_rcPlaylistToggleBtn, pt)) {
         m_showPlaylist = !m_showPlaylist;
         return ACTION_PLAYLIST_TOGGLE;
     }
     if (m_showPopOut && PtInRect(&m_rcPopoutButton, pt)) return ACTION_POPOUT;
     if (PtInRect(&m_rcFullscreenButton, pt)) return ACTION_TOGGLE_FULLSCREEN;
 
-    if (PtInRect(&m_rcSeekBar, pt)) {
+    // Expanded seekbar hit area (identical to hover hit area so clicking anywhere on or near the track works!)
+    RECT rcSeekHit = { m_rcSeekBar.left - 8, m_rcSeekBar.top - 12, m_rcSeekBar.right + 8, m_rcSeekBar.bottom + 12 };
+    if (m_rcSeekBar.right > m_rcSeekBar.left && PtInRect(&rcSeekHit, pt)) {
         m_isScrubbing = true;
+        m_isHoveringSeek = true;
         int barW = m_rcSeekBar.right - m_rcSeekBar.left;
         if (barW > 0) {
             int relX = max(0, min(x - m_rcSeekBar.left, barW));
             m_scrubRatio = WindowRatioToMediaRatio((double)relX / (double)barW);
+            m_hoverRatio = m_scrubRatio;
+            m_hoverMouseX = m_rcSeekBar.left + relX;
             m_currentSec = m_scrubRatio * m_durationSec;
             return ACTION_SEEK;
         }
@@ -1459,10 +1516,24 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
 
 CUIOverlay::Action CUIOverlay::OnMouseUp(int x, int y) {
     if (m_isDraggingVolume) {
+        int vW = m_rcVolumeSlider.right - m_rcVolumeSlider.left;
+        if (vW > 0) {
+            int relX = max(0, min(x - m_rcVolumeSlider.left, vW));
+            m_volume = (float)relX / (float)vW;
+        }
         m_isDraggingVolume = false;
         return ACTION_VOLUME_SLIDER;
     }
     if (m_isScrubbing) {
+        RECT rcSeek = (m_isAppbarMode || m_isTaskbarMode) ? m_rcAppbarSeek : m_rcSeekBar;
+        int barW = rcSeek.right - rcSeek.left;
+        if (barW > 0) {
+            int relX = max(0, min(x - rcSeek.left, barW));
+            m_scrubRatio = (m_isAppbarMode || m_isTaskbarMode)
+                ? ((double)relX / (double)barW)
+                : WindowRatioToMediaRatio((double)relX / (double)barW);
+            m_currentSec = m_scrubRatio * m_durationSec;
+        }
         m_isScrubbing = false;
         return ACTION_SEEK;
     }
@@ -1470,7 +1541,7 @@ CUIOverlay::Action CUIOverlay::OnMouseUp(int x, int y) {
 }
 
 bool CUIOverlay::CheckIdleTimeout(DWORD currentTick) {
-    if (m_isAppbarMode || m_isTaskbarMode || !m_isPlaying || m_durationSec <= 0.0) {
+    if (m_isAppbarMode || m_isTaskbarMode || !m_isPlaying || m_durationSec <= 0.0 || m_showVideoPeek) {
         m_visible = true;
         return false;
     }
@@ -1723,12 +1794,8 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
 
     // 0.5 Render .lrc Synced Lyrics (above subtitles, ~2/3 height)
     if (!m_lyricsText.empty()) {
-        HFONT hCurFont = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HFONT hNextFont = CreateFontW(-19, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT hCurFont = StarFont::MakeDisplay(30, FW_SEMIBOLD);
+        HFONT hNextFont = StarFont::MakeUi(19, FW_NORMAL);
         SetBkMode(hdc, TRANSPARENT);
         int cy = (int)(winHeight * 0.62);
 
@@ -1759,10 +1826,7 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
 
     // 1. Render Subtitles (Option C: Dynamic Font Size & Vertical Position)
     if (!m_subtitleText.empty()) {
-        HFONT hDynSubFont = CreateFontW(
-            -m_subtitleFontSize, 0, 0, 0, m_subBold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT hDynSubFont = StarFont::MakeUi(m_subtitleFontSize, m_subBold ? FW_BOLD : FW_SEMIBOLD);
         HGDIOBJ hOldFont = SelectObject(hdc, hDynSubFont);
         SetBkMode(hdc, TRANSPARENT);
         int subMarginBottom = (m_visible ? (m_overlayHeight + 12) : 16) + m_subtitleVerticalOffset;
@@ -1789,10 +1853,7 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
     // 1.2 Render Secondary Dual-Subtitle Track (top-center, gold/cyan outlined for language learning)
     if (!m_subtitleSecondaryText.empty()) {
         int secSz = (std::max)(18, m_subtitleFontSize - 2);
-        HFONT hSecSubFont = CreateFontW(
-            -secSz, 0, 0, 0, m_subBold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT hSecSubFont = StarFont::MakeUi(secSz, m_subBold ? FW_BOLD : FW_SEMIBOLD);
         HGDIOBJ hOldFont = SelectObject(hdc, hSecSubFont);
         SetBkMode(hdc, TRANSPARENT);
         RECT rcTopSub = { 24, 18, winWidth - 24, 18 + (std::max)(56, secSz * 3) };
@@ -1897,6 +1958,7 @@ void CUIOverlay::Paint(HDC hdc, int winWidth, int winHeight, const std::vector<u
     }
 
     DrawSpectrumVisualizer(hdc, winWidth, winHeight);
+    DrawVideoPeekStrip(hdc, winWidth, winHeight);
     DrawPlaylistDrawer(hdc, winWidth, winHeight);
     DrawMiniPlayerOverlay(hdc, winWidth, winHeight);
 }
@@ -2166,7 +2228,16 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     }
     int vThumbX = m_rcVolumeSlider.left + vFillW;
     int vThumbY = vY + vH / 2;
-    int vR = m_highVisibility ? 5 : 4;
+    int vR = (m_isHoveringVolume || m_isDraggingVolume) ? (m_highVisibility ? 6 : 5) : (m_highVisibility ? 5 : 4);
+    if (m_isHoveringVolume || m_isDraggingVolume) {
+        HBRUSH hVHalo = CreateSolidBrush(RGB(56, 189, 248));
+        HGDIOBJ ob = SelectObject(hdc, hVHalo);
+        HGDIOBJ op = SelectObject(hdc, hNullPen);
+        Ellipse(hdc, vThumbX - vR - 2, vThumbY - vR - 2, vThumbX + vR + 2, vThumbY + vR + 2);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(hVHalo);
+    }
     HBRUSH hVThumb = CreateSolidBrush(RGB(245, 250, 255));
     HGDIOBJ oldB = SelectObject(hdc, hVThumb);
     HGDIOBJ oldP = SelectObject(hdc, hNullPen);
@@ -2175,7 +2246,7 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     SelectObject(hdc, oldP);
     DeleteObject(hVThumb);
 
-    // Interactive Modern Pill Badges: Speed, Audio, CC, Merge, Playlist, Skin
+    // Interactive Modern Pill Badges: Speed, Audio, CC, Peek, Merge, Playlist, Skin
     HGDIOBJ hOldFont = SelectObject(hdc, m_hThumbFont);
     SetBkMode(hdc, TRANSPARENT);
 
@@ -2200,7 +2271,7 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
         DeleteObject(hb);
         DeleteObject(hp);
         SetTextColor(hdc, fg);
-        DrawTextW(hdc, text, -1, const_cast<RECT*>(&rc), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(hdc, text, -1, const_cast<RECT*>(&rc), DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     };
 
     wchar_t speedBuf[16];
@@ -2209,11 +2280,12 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     drawBadge(m_rcSpeedButton, speedBuf, false, m_playbackSpeed != 1.0f);
     drawBadge(m_rcAudioButton, L"AUD");
     drawBadge(m_rcSubButton, L"CC");
+    drawBadge(m_rcPeekButton, L"PEEK", false, m_showVideoPeek);
     drawBadge(m_rcMergeButton, L"MERGE", true, false);
     drawBadge(m_rcPlaylistToggleBtn, L"LIST", false, m_showPlaylist);
     drawBadge(m_rcSkinButton, L"SKIN");
 
-    // Time Text
+    // Time Text (pro tabular monospace so digits never jitter)
     std::wstring curStr = FormatTime(m_currentSec);
     std::wstring durStr = FormatTime(m_durationSec);
     std::wstring timeStr = curStr + L" / " + durStr;
@@ -2223,9 +2295,9 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
         timeStr += zbuf;
     }
 
-    SelectObject(hdc, m_hFont);
+    SelectObject(hdc, m_hMonoFont ? m_hMonoFont : m_hFont);
     SetTextColor(hdc, RGB(236, 244, 255));
-    DrawTextW(hdc, timeStr.c_str(), -1, &m_rcTimeText, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    DrawTextW(hdc, timeStr.c_str(), -1, &m_rcTimeText, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
 
     // Seek Bar Track & Fill (+ Timeline Audio Waveform silhouette)
     int barW = m_rcSeekBar.right - m_rcSeekBar.left;
@@ -2355,25 +2427,40 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
     SelectObject(hdc, oldP);
     DeleteObject(hThumbBrush);
 
-    // Hover Thumbnail Scrubbing Card
-    if (m_isHoveringSeek && m_durationSec > 0.0) {
-        int cardW = thumbW + 10;
-        int cardH = thumbH + 26;
-        int cardX = max(6, min(m_hoverMouseX - cardW / 2, winWidth - cardW - 6));
-        int cardY = max(6, m_rcSeekBar.top - cardH - 8);
+    // HD Video Peek Hover & Scrub Preview Card (non-blocking async frames)
+    if ((m_isHoveringSeek || m_isScrubbing) && m_durationSec > 0.0 && !m_showVideoPeek) {
+        double peekRatio = m_isScrubbing ? m_scrubRatio : m_hoverRatio;
+        int anchorX = m_isScrubbing ? thumbX : m_hoverMouseX;
+        int cardW = thumbW + 12;
+        int cardH = thumbH + 34;
+        int cardX = max(8, min(anchorX - cardW / 2, winWidth - cardW - 8));
+        int cardY = max(8, top - cardH - 12);
 
+        // Outer shadow frame + midnight obsidian card with Electric Cyan accent border
         RECT rcCard = { cardX, cardY, cardX + cardW, cardY + cardH };
-        HBRUSH hCardBg = CreateSolidBrush(RGB(17, 22, 32));
-        HPEN hCardBorder = CreatePen(PS_SOLID, 1, RGB(56, 189, 248));
+        HBRUSH hCardBg = CreateSolidBrush(RGB(14, 18, 28));
+        HPEN hCardBorder = CreatePen(PS_SOLID, m_isScrubbing ? 2 : 1, RGB(56, 189, 248));
         HGDIOBJ ob = SelectObject(hdc, hCardBg);
         HGDIOBJ op = SelectObject(hdc, hCardBorder);
-        RoundRect(hdc, rcCard.left, rcCard.top, rcCard.right, rcCard.bottom, 8, 8);
+        RoundRect(hdc, rcCard.left, rcCard.top, rcCard.right, rcCard.bottom, 10, 10);
         SelectObject(hdc, ob);
         SelectObject(hdc, op);
         DeleteObject(hCardBg);
         DeleteObject(hCardBorder);
 
-        if (pThumbBgra && !pThumbBgra->empty()) {
+        // Downward caret pointer aligned directly to scrub/hover X
+        int caretX = max(cardX + 14, min(anchorX, cardX + cardW - 14));
+        POINT caret[3] = { { caretX - 6, cardY + cardH - 1 }, { caretX + 6, cardY + cardH - 1 }, { caretX, cardY + cardH + 6 } };
+        HBRUSH hCarB = CreateSolidBrush(RGB(56, 189, 248));
+        HGDIOBJ oCB = SelectObject(hdc, hCarB);
+        HGDIOBJ oCP = SelectObject(hdc, hNullPen);
+        Polygon(hdc, caret, 3);
+        SelectObject(hdc, oCB);
+        SelectObject(hdc, oCP);
+        DeleteObject(hCarB);
+
+        RECT rcThumbArea = { cardX + 6, cardY + 6, cardX + 6 + thumbW, cardY + 6 + thumbH };
+        if (pThumbBgra && pThumbBgra->size() >= (size_t)thumbW * thumbH * 4) {
             BITMAPINFO bmi = {};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = thumbW;
@@ -2383,21 +2470,43 @@ void CUIOverlay::PaintModernDark(HDC hdc, int winWidth, int winHeight, const std
             bmi.bmiHeader.biCompression = BI_RGB;
 
             StretchDIBits(
-                hdc, cardX + 5, cardY + 5, thumbW, thumbH,
+                hdc, rcThumbArea.left, rcThumbArea.top, thumbW, thumbH,
                 0, 0, thumbW, thumbH,
                 pThumbBgra->data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        } else {
+            HBRUSH hPh = CreateSolidBrush(RGB(20, 26, 38));
+            FillRect(hdc, &rcThumbArea, hPh);
+            DeleteObject(hPh);
+            SelectObject(hdc, m_hThumbFont);
+            SetTextColor(hdc, RGB(120, 145, 178));
+            DrawTextW(hdc, L"Loading Video Peek...", -1, &rcThumbArea, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
 
-        double hoverSec = m_hoverRatio * m_durationSec;
-        std::wstring hoverTimeStr = FormatTime(hoverSec);
-        std::wstring markerLabel = GetHoverMarkerLabel(m_hoverRatio);
-        if (!markerLabel.empty()) {
-            hoverTimeStr = markerLabel + L" (" + hoverTimeStr + L")";
+        // Mini progress bar inside Peek card right below thumbnail
+        RECT rcMiniBg = { rcThumbArea.left, rcThumbArea.bottom + 3, rcThumbArea.right, rcThumbArea.bottom + 6 };
+        HBRUSH hMBg = CreateSolidBrush(RGB(38, 48, 66));
+        FillRect(hdc, &rcMiniBg, hMBg);
+        DeleteObject(hMBg);
+        int miniFill = (int)((rcMiniBg.right - rcMiniBg.left) * max(0.0, min(1.0, peekRatio)));
+        if (miniFill > 0) {
+            RECT rcMF = { rcMiniBg.left, rcMiniBg.top, rcMiniBg.left + miniFill, rcMiniBg.bottom };
+            HBRUSH hMF = CreateSolidBrush(RGB(56, 189, 248));
+            FillRect(hdc, &rcMF, hMF);
+            DeleteObject(hMF);
         }
-        RECT rcTimecode = { cardX + 4, cardY + thumbH + 5, cardX + cardW - 4, cardY + cardH - 2 };
-        SelectObject(hdc, m_hThumbFont);
-        SetTextColor(hdc, RGB(240, 248, 255));
-        DrawTextW(hdc, hoverTimeStr.c_str(), -1, &rcTimecode, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+
+        double hoverSec = peekRatio * m_durationSec;
+        wchar_t pctBuf[32];
+        swprintf_s(pctBuf, L"  •  %d%%", (int)(peekRatio * 100.0 + 0.5));
+        std::wstring hoverTimeStr = FormatTime(hoverSec) + pctBuf;
+        std::wstring markerLabel = GetHoverMarkerLabel(peekRatio);
+        if (!markerLabel.empty()) {
+            hoverTimeStr = markerLabel + L"  (" + FormatTime(hoverSec) + L")";
+        }
+        RECT rcTimecode = { cardX + 6, rcMiniBg.bottom + 2, cardX + cardW - 6, cardY + cardH - 2 };
+        SelectObject(hdc, m_hMonoFont ? m_hMonoFont : m_hThumbFont);
+        SetTextColor(hdc, RGB(236, 246, 255));
+        DrawTextW(hdc, hoverTimeStr.c_str(), -1, &rcTimecode, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     SelectObject(hdc, hOldFont);
@@ -2574,18 +2683,10 @@ void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
         SelectObject(hdc, oTP);
         DeleteObject(hTriB);
 
-        HFONT hTitleF = CreateFontW(m_highVisibility ? -32 : -26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HFONT hSubF = CreateFontW(m_highVisibility ? -15 : -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HFONT hCardTitleF = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HFONT hCardSubF = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT hTitleF     = StarFont::MakeDisplay(m_highVisibility ? 32 : 26, FW_SEMIBOLD);
+        HFONT hSubF       = StarFont::MakeUi(m_highVisibility ? 15 : 13, FW_NORMAL);
+        HFONT hCardTitleF = StarFont::MakeUi(15, FW_SEMIBOLD);
+        HFONT hCardSubF   = StarFont::MakeUi(12, FW_NORMAL);
 
         SetBkMode(hdc, TRANSPARENT);
         HGDIOBJ oldF = SelectObject(hdc, hTitleF);
@@ -2596,7 +2697,7 @@ void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
         SelectObject(hdc, hSubF);
         RECT rcS = { 24, cy - 26, winWidth - 24, cy - 2 };
         SetTextColor(hdc, RGB(148, 168, 198));
-        DrawTextW(hdc, L"Universal Direct3D 11 Media Player  •  Lossless Video Merger & Cut Suite",
+        DrawTextW(hdc, L"Universal Direct3D 11 Media Player  •  Lossless Video Merger & Video Peek",
                   -1, &rcS, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // 4 Interactive Quick-Action Cards
@@ -2651,7 +2752,7 @@ void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
         SelectObject(hdc, hCardSubF);
         RECT rcFoot = { 24, cardY + cardH + 22, winWidth - 24, cardY + cardH + 46 };
         SetTextColor(hdc, RGB(122, 138, 166));
-        DrawTextW(hdc, L"Drag & drop any file (or multiple videos to queue & merge)  •  Right-Click for full menu  •  F1 Guide",
+        DrawTextW(hdc, L"Drag & drop files to play or merge  •  F4 Video Peek Strip  •  Right-Click for full menu  •  F1 Guide",
                   -1, &rcFoot, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(hdc, oldF);
@@ -2663,8 +2764,8 @@ void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
     }
 
     // Crisp non-intrusive "PAUSED" pill above the transport bar when media is loaded & paused
-    if (!m_isPlaying && m_durationSec > 0.0 && !m_isScrubbing) {
-        const wchar_t* msg = L"PAUSED  •  Click Play or Press Space";
+    if (!m_isPlaying && m_durationSec > 0.0 && !m_isScrubbing && !m_showVideoPeek) {
+        const wchar_t* msg = L"PAUSED  •  Space to Play  •  \x2190/\x2192 Seek  •  F4 Video Peek";
         HGDIOBJ oldF = SelectObject(hdc, m_hFont);
         RECT rcCalc = { 0, 0, 0, 0 };
         DrawTextW(hdc, msg, -1, &rcCalc, DT_CALCRECT);
@@ -2686,19 +2787,163 @@ void CUIOverlay::DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight) {
 
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(242, 248, 255));
-            DrawTextW(hdc, msg, -1, &rcPill, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            DrawTextW(hdc, msg, -1, &rcPill, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
         }
         SelectObject(hdc, oldF);
     }
 }
 
+void CUIOverlay::DrawVideoPeekStrip(HDC hdc, int winWidth, int winHeight) {
+    m_peekTileRects.clear();
+    ZeroMemory(&m_rcPeekStrip, sizeof(RECT));
+    ZeroMemory(&m_rcPeekClose, sizeof(RECT));
+
+    if (!m_showVideoPeek || m_durationSec <= 0.0 || m_isAppbarMode || m_isTaskbarMode || m_isMiniPlayer) return;
+    if (winWidth < 360 || winHeight < 220) return;
+
+    int rightLimit = m_showPlaylist ? (winWidth - m_playlistWidth - 10) : (winWidth - 10);
+    int stripL = 10;
+    int stripW = rightLimit - stripL;
+    if (stripW < 280) return;
+
+    const int stripH = 140;
+    int stripB = winHeight - m_overlayHeight - 8;
+    int stripT = stripB - stripH;
+    if (stripT < 36) return;
+
+    m_rcPeekStrip = { stripL, stripT, stripL + stripW, stripB };
+
+    // Midnight obsidian glass container with Electric Cyan border
+    HBRUSH hBg = CreateSolidBrush(RGB(13, 17, 26));
+    HPEN hBorder = CreatePen(PS_SOLID, 1, RGB(46, 72, 108));
+    HGDIOBJ oB = SelectObject(hdc, hBg);
+    HGDIOBJ oP = SelectObject(hdc, hBorder);
+    RoundRect(hdc, m_rcPeekStrip.left, m_rcPeekStrip.top, m_rcPeekStrip.right, m_rcPeekStrip.bottom, 10, 10);
+    SelectObject(hdc, oB);
+    SelectObject(hdc, oP);
+    DeleteObject(hBg);
+    DeleteObject(hBorder);
+
+    // Header row inside Video Peek Strip
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ oF = SelectObject(hdc, m_hThumbFont);
+    RECT rcHdr = { stripL + 12, stripT + 5, stripL + stripW - 44, stripT + 25 };
+    double winStart = 0.0, winEnd = m_durationSec;
+    GetTimelineWindow(winStart, winEnd);
+    std::wstring hdrText = L"VIDEO PEEK  •  Click any frame to jump  •  " +
+                           FormatTime(winStart) + L" – " + FormatTime(winEnd);
+    SetTextColor(hdc, RGB(125, 211, 252));
+    DrawTextW(hdc, hdrText.c_str(), -1, &rcHdr, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // Close button (top-right of Peek strip)
+    m_rcPeekClose = { stripL + stripW - 30, stripT + 4, stripL + stripW - 8, stripT + 24 };
+    POINT mpt = { m_mouseX, m_mouseY };
+    bool closeHov = PtInRect(&m_rcPeekClose, mpt) != FALSE;
+    {
+        HBRUSH hb = CreateSolidBrush(closeHov ? RGB(190, 52, 52) : RGB(30, 38, 54));
+        HPEN hp = CreatePen(PS_SOLID, 1, closeHov ? RGB(240, 100, 100) : RGB(58, 72, 98));
+        HGDIOBJ ob2 = SelectObject(hdc, hb);
+        HGDIOBJ op2 = SelectObject(hdc, hp);
+        RoundRect(hdc, m_rcPeekClose.left, m_rcPeekClose.top, m_rcPeekClose.right, m_rcPeekClose.bottom, 5, 5);
+        SelectObject(hdc, ob2);
+        SelectObject(hdc, op2);
+        DeleteObject(hb);
+        DeleteObject(hp);
+        SetTextColor(hdc, RGB(240, 246, 255));
+        DrawTextW(hdc, L"\x00D7", -1, &m_rcPeekClose, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    // Tile grid layout
+    int nTiles = (int)m_peekTiles.size();
+    if (nTiles <= 0) {
+        SelectObject(hdc, m_hFont);
+        RECT rcEmpty = { stripL + 12, stripT + 30, stripL + stripW - 12, stripB - 10 };
+        SetTextColor(hdc, RGB(138, 158, 188));
+        DrawTextW(hdc, L"Extracting Video Peek frames...", -1, &rcEmpty, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        SelectObject(hdc, oF);
+        return;
+    }
+
+    int padX = 10;
+    int gap = 8;
+    int innerW = stripW - padX * 2;
+    int tileW = (innerW - gap * (nTiles - 1)) / nTiles;
+    int tileTop = stripT + 29;
+    int tileBot = stripB - 8;
+    int imgH = (tileBot - tileTop) - 22;
+    if (tileW < 60 || imgH < 36) {
+        SelectObject(hdc, oF);
+        return;
+    }
+
+    double curRatio = (m_durationSec > 0.0) ? (m_currentSec / m_durationSec) : 0.0;
+    int activeIdx = -1;
+    double bestDist = 1.0;
+    for (int i = 0; i < nTiles; ++i) {
+        double d = std::abs(m_peekTiles[(size_t)i].ratio - curRatio);
+        if (d < bestDist) { bestDist = d; activeIdx = i; }
+    }
+
+    for (int i = 0; i < nTiles; ++i) {
+        int tx = stripL + padX + i * (tileW + gap);
+        RECT rcTile = { tx, tileTop, tx + tileW, tileBot };
+        m_peekTileRects.push_back(rcTile);
+
+        bool hov = (i == m_peekHoverIdx);
+        bool act = (i == activeIdx);
+        const UIPeekTile& t = m_peekTiles[(size_t)i];
+
+        COLORREF cardBg = hov ? RGB(24, 46, 70) : (act ? RGB(20, 34, 52) : RGB(19, 24, 36));
+        COLORREF cardBd = hov ? RGB(125, 211, 252) : (act ? RGB(14, 165, 233) : RGB(44, 56, 78));
+        HBRUSH hTBg = CreateSolidBrush(cardBg);
+        HPEN hTPen = CreatePen(PS_SOLID, (hov || act) ? 2 : 1, cardBd);
+        HGDIOBJ ob2 = SelectObject(hdc, hTBg);
+        HGDIOBJ op2 = SelectObject(hdc, hTPen);
+        RoundRect(hdc, rcTile.left, rcTile.top, rcTile.right, rcTile.bottom, 6, 6);
+        SelectObject(hdc, ob2);
+        SelectObject(hdc, op2);
+        DeleteObject(hTBg);
+        DeleteObject(hTPen);
+
+        RECT rcImg = { rcTile.left + 3, rcTile.top + 3, rcTile.right - 3, rcTile.top + 3 + imgH };
+        if (t.ready && t.width > 0 && t.height > 0 && t.bgra.size() >= (size_t)t.width * t.height * 4) {
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = t.width;
+            bmi.bmiHeader.biHeight = -t.height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(hdc, HALFTONE);
+            StretchDIBits(
+                hdc, rcImg.left, rcImg.top, rcImg.right - rcImg.left, rcImg.bottom - rcImg.top,
+                0, 0, t.width, t.height,
+                t.bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        } else {
+            HBRUSH hLoad = CreateSolidBrush(RGB(14, 18, 28));
+            FillRect(hdc, &rcImg, hLoad);
+            DeleteObject(hLoad);
+            SelectObject(hdc, m_hThumbFont);
+            SetTextColor(hdc, RGB(96, 114, 142));
+            DrawTextW(hdc, L"...", -1, &rcImg, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        }
+
+        // Timestamp caption under thumbnail in tabular monospace
+        RECT rcCap = { rcTile.left + 4, rcImg.bottom + 2, rcTile.right - 4, rcTile.bottom - 2 };
+        SelectObject(hdc, m_hMonoFont ? m_hMonoFont : m_hThumbFont);
+        SetTextColor(hdc, hov ? RGB(255, 255, 255) : (act ? RGB(125, 211, 252) : RGB(192, 208, 232)));
+        std::wstring tsStr = FormatTime(t.ratio * m_durationSec);
+        DrawTextW(hdc, tsStr.c_str(), -1, &rcCap, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    }
+
+    SelectObject(hdc, oF);
+}
+
 void CUIOverlay::DrawStatsHUD(HDC hdc, int winWidth, int winHeight) {
     if (!m_showStatsHUD || m_statsText.empty()) return;
 
-    HFONT hHudFont = CreateFontW(
-        m_highVisibility ? -15 : -12, 0, 0, 0, m_highVisibility ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    HFONT hHudFont = StarFont::MakeMono(
+        m_highVisibility ? 15 : 12, m_highVisibility ? FW_SEMIBOLD : FW_NORMAL);
     HGDIOBJ oldF = SelectObject(hdc, hHudFont);
 
     RECT rcCalc = { 0, 0, 0, 0 };
@@ -2736,7 +2981,7 @@ void CUIOverlay::DrawSpectrumVisualizer(HDC hdc, int winWidth, int winHeight) {
     int totalW = barCount * barW + (barCount - 1) * gap;
     int startX = m_rcVolumeSlider.right + 12;
     if (startX + totalW > m_rcSpeedButton.left - 8) {
-        startX = (winWidth - totalW) / 2;
+        return; // Don't draw overlapping dots under the timecode or controls
     }
     int baseY = winHeight - 12;
     int maxBarH = 24;
@@ -2990,9 +3235,7 @@ void CUIOverlay::DrawAppbarBar(HDC hdc, int winWidth, int winHeight) {
     DrawSpeakerIcon(hdc, m_rcAppbarMute);
 
     // Time & Seek Bar
-    HFONT hSmallFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HFONT hSmallFont = StarFont::MakeMono(12, FW_NORMAL);
     SelectObject(hdc, hSmallFont);
 
     // Current Time
@@ -3046,9 +3289,7 @@ void CUIOverlay::DrawAppbarBar(HDC hdc, int winWidth, int winHeight) {
     // Title text between bx and rx - 10
     if (rx - 10 > bx + 20) {
         RECT rcTitle = { bx + 10, 0, rx - 10, winHeight };
-        HFONT hTitleFont = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT hTitleFont = StarFont::MakeUi(13, FW_SEMIBOLD);
         SelectObject(hdc, hTitleFont);
         SetTextColor(hdc, RGB(230, 235, 245));
         std::wstring title = m_mediaTitle.empty() ? L"StarPlayer" : m_mediaTitle;

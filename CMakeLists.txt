@@ -81,6 +81,7 @@ set(COMMON_SOURCES
     src/ShellContextMenu.cpp
     src/VideoRenderer.cpp
     src/AudioRenderer.cpp
+    src/FontSystem.cpp
     src/UIOverlay.cpp
     src/PlayerEngine.cpp
     src/PreviewHandler.cpp

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build & attach binaries to (e.g. v3.3.0)'
+        description: 'Release tag to build & attach binaries to (e.g. v3.4.0)'
         required: true
-        default: 'v3.3.0'
+        default: 'v3.4.0'
 
 permissions:
   contents: write
@@ -217,9 +217,13 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           ls -lh release-assets/
+          EXTRA_SHOTS=""
+          for s in screenshots/video-peek-v3.4.0.png screenshots/video-peek-hover-v3.4.0.png screenshots/starplayer-welcome-v3.4.0.png screenshots/video-merger-v3.3.0.png; do
+            if [ -f "$s" ]; then EXTRA_SHOTS="$EXTRA_SHOTS $s"; fi
+          done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/* screenshots/video-merger-v3.3.0.png --clobber
+            gh release upload "$RELEASE_TAG" release-assets/* $EXTRA_SHOTS --clobber
           else
-            gh release create "$RELEASE_TAG" release-assets/* screenshots/video-merger-v3.3.0.png \
+            gh release create "$RELEASE_TAG" release-assets/* $EXTRA_SHOTS \
               --title "StarPlayer ${RELEASE_TAG}" --generate-notes
           fi

@@ -6,24 +6,45 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.3.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261228-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v3.4.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261229-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
 <p align="center">
-  <img src="screenshots/video-merger-v3.3.0.png" alt="StarPlayer v3.3.0 Lossless Video Merger &amp; Concatenator" width="88%">
+  <img src="screenshots/video-peek-v3.4.0.png" alt="StarPlayer v3.4.0 Video Peek Filmstrip &amp; Professional Typography" width="88%">
 </p>
 
 <p align="center">
-  <img src="screenshots/starplayer-welcome-v3.3.0.png" alt="StarPlayer v3.3.0 Welcome Hub &amp; Modern Dark Transport Bar" width="48%">
+  <img src="screenshots/video-peek-hover-v3.4.0.png" alt="StarPlayer v3.4.0 Async HD 224x126 Hover Video Peek Card" width="48%">
   &nbsp;
-  <img src="screenshots/codec-manager-v3.3.0.png" alt="StarPlayer v3.3.0 Polished Dark Codec Manager" width="48%">
+  <img src="screenshots/starplayer-welcome-v3.4.0.png" alt="StarPlayer v3.4.0 Welcome Hub &amp; StarFont Typography" width="48%">
 </p>
 
-> **What's New in v3.3.0 (Build 20261228) — LosslessCut-Style Video Merger & Modern Dark UI Polish:**
+<p align="center">
+  <img src="screenshots/video-merger-v3.3.0.png" alt="StarPlayer Lossless Video Merger &amp; Concatenator" width="48%">
+  &nbsp;
+  <img src="screenshots/codec-manager-v3.3.0.png" alt="StarPlayer Polished Dark Codec Manager" width="48%">
+</p>
+
+> **What's New in v3.4.0 (Build 20261229) — Mouse & Keyboard Slider Fixes, Async HD Video Peek + Filmstrip & Professional Typography (`StarFont`):**
+> - **Mouse & Keyboard Slider / Seeking Bug Fixes**:
+>   - **Keyframe Snap-Back Trap Fixed**: `CPlayerEngine::DecodeLoop` now honors `AVFormatContext::start_time`, clears `pb->eof_reached`/`error`, advances frame-accurately from the preceding keyframe up to the exact requested timestamp (up to 600 packets / 240 frames, aborting early on newer seeks), renders the landed frame immediately even while paused, and never overwrites `m_currentPositionSec` backwards to `00:00` — fixing both mouse seekbar drags and `Left`/`Right` arrow keys on 5–10s GOP videos.
+>   - **Reliable Mouse Seekbar & Volume Dragging**: Expanded `OnMouseDown` hitboxes (`±8px` H / `±12px` V seekbar, `±6px` H / `±10px` V volume slider), prevented `OnMouseLeave` from canceling active drags, finalized ratios in `OnMouseUp(x, y)`, added `::SetFocus(hwnd)` + selective `SetCapture(hwnd)` in `WM_LBUTTONDOWN`, and guarded transport-bar padding clicks/double-clicks from accidentally toggling Play or Fullscreen.
+>   - **Responsive Keyboard Navigation & Loop-Zoom Fix**: `Left`/`Right` (`±5s`, `Shift` `±1s`, `Ctrl` `±30s`, `Ctrl+Shift` `±60s`), `Home`/`End`, `0`–`9` (0%–90% jump), and `Up`/`Down` volume arrows now sync the slider thumb & OSD immediately; fixed Loop-Zoom passing seconds instead of ratio; added automatic software video decoder fallback when D3D11VA/DXVA2 fails on the first packet.
+>   - **Playlist Switch Use-After-Free Fix**: Fixed a Use-After-Free bug in `CStarPlayerApp::OpenFile` where `BuildPlaylistFromFolder()` cleared `m_playlist` while `const std::wstring& path` referenced `m_playlist[index]`, causing `NextTrack`/`PrevTrack` and EOF auto-advance to show `"Failed to open media"`.
+> - **Enhanced Video Peek (Async HD Hover/Scrub Card + Interactive Filmstrip)**:
+>   - **Zero-Freeze Background Video Peek Worker & 96-Frame LRU Cache**: Replaced synchronous `WM_PAINT` thumbnail extraction with a thread-safe asynchronous worker (`GetPeekThumbnailAsync` & `GetPeekFilmstripAsync`), eliminating UI stalls while hovering or dragging across the timeline.
+>   - **HD `224×126` Hover & Scrub Video Peek Card**: Appears on both seekbar hover and active drag, featuring a downward pointer caret, mini cyan progress indicator, tabular monospace `MM:SS • XX%` readout, and chapter/bookmark badge.
+>   - **Interactive Video Peek Filmstrip (`F4`, `PEEK` pill, View menu, `--peek`)**: Floating glass timeline drawer displaying 4–8 frame-accurate extracted scenes with timestamps; click any tile to jump immediately.
+> - **Professional Typography System (`StarFont`)**:
+>   - Runtime font probe (`src/FontSystem.h`, `src/FontSystem.cpp`) selecting `Segoe UI Variable Text/Display` → `Inter` → `Segoe UI` → `SF Pro` → `IBM Plex Sans` → `Liberation Sans`, paired with tabular monospace (`Cascadia Mono` → `JetBrains Mono` → `Consolas` → `IBM Plex Mono` → `Liberation Mono`) for timecodes, Stats HUD, and shortcut badges with `OUT_TT_PRECIS` + `CLEARTYPE_QUALITY`.
+>   - Wired across the transport bar, Welcome Hub, Video Peek, OSD, Stats HUD, docked Appbar, PotPlayer menus, Video Merger, Codec Manager, Rename dialog, lyrics, and subtitles.
+> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.4.0.md`.
+>
+> **Previously in v3.3.0 (Build 20261228) — LosslessCut-Style Video Merger & Modern Dark UI Polish:**
 > - **Lossless Video Merger & Concatenator (`Ctrl+Shift+M`, Tools menu, `MERGE` toolbar button, `--merge` / `--merge-out=`)**: Native `libavformat` zero-reencode stream-copy video joining inspired by LosslessCut — joins MP4, MKV, MOV, MPEG-TS, and WebM files at disk speed without re-encoding.
 >   - **Proportional Segment Timeline & Compatibility Audit**: Interactive color-coded timeline preview bar (clickable to select segments), per-clip stream probing (video codec/resolution/FPS, audio codec/sample rate/channels, subtitle count, duration, file size), and real-time compatibility banner (green match vs. amber mismatch calling out exact differing clips).
 >   - **Full Clip Workflow**: Drag-and-drop reordering, Move Up/Down, natural numeric sort (`clip2` before `clip10`), Reverse, From Playlist import, per-clip lossless trim modal (`In`/`Out` seconds or `MM:SS.cc`, keyframe-aligned), automatic `AVChapter` chapter markers from each merged file, `movflags=+faststart` for MP4/MOV, all-stream & metadata preservation, progress & cancel, and optional auto-open in StarPlayer.

@@ -65,7 +65,9 @@ void DrawDialogHeader(HDC hdc, int width, int height,
                       const wchar_t* rightBadge = nullptr,
                       HFONT titleFont = nullptr, HFONT subFont = nullptr);
 
-// Create standard Segoe UI fonts (caller deletes on WM_DESTROY).
-HFONT MakeFont(int pixelHeight, int weight = FW_NORMAL, const wchar_t* face = L"Segoe UI");
+// Create professional UI / display / monospace fonts via StarFont (caller deletes on WM_DESTROY).
+HFONT MakeFont(int pixelHeight, int weight = FW_NORMAL, const wchar_t* face = nullptr);
+HFONT MakeDisplayFont(int pixelHeight, int weight = FW_SEMIBOLD);
+HFONT MakeMonoFont(int pixelHeight, int weight = FW_MEDIUM);
 
 } // namespace DarkUI

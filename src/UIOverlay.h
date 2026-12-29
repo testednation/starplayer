@@ -20,6 +20,14 @@ enum SkinType {
     SKIN_COUNT
 };
 
+struct UIPeekTile {
+    double ratio = 0.0;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> bgra;
+    bool ready = false;
+};
+
 class CUIOverlay {
 public:
     enum Action {
@@ -49,7 +57,9 @@ public:
         ACTION_OPEN_FILE,
         ACTION_OPEN_MERGER,
         ACTION_OPEN_CODECS,
-        ACTION_MERGE_PLAYLIST
+        ACTION_MERGE_PLAYLIST,
+        ACTION_PEEK_TOGGLE,
+        ACTION_PEEK_SEEK
     };
 
     enum RepeatMode {
@@ -89,6 +99,7 @@ private:
     RECT m_rcUrlButton;
     RECT m_rc3DButton;
     RECT m_rcMergeButton;
+    RECT m_rcPeekButton;
     RECT m_rcPlaylistMergeBtn;
     RECT m_rcWelcomeOpen;
     RECT m_rcWelcomeMerge;
@@ -166,10 +177,20 @@ private:
     double m_loopRatioB;
 
     HFONT m_hFont;
+    HFONT m_hMonoFont;
     HFONT m_hThumbFont;
     HFONT m_hOsdFont;
     HFONT m_hSubFont;
     HFONT m_hWmpFont;
+
+    // Interactive Video Peek Filmstrip Overlay
+    bool m_showVideoPeek;
+    RECT m_rcPeekStrip;
+    RECT m_rcPeekClose;
+    std::vector<RECT> m_peekTileRects;
+    std::vector<UIPeekTile> m_peekTiles;
+    int m_peekHoverIdx;
+    double m_peekClickedRatio;
 
     // Real-Time Audio Spectrum
     bool m_showVisualizer;
@@ -263,10 +284,41 @@ public:
     void SetVisible(bool visible);
     bool IsVisible() const { return m_visible; }
     bool IsScrubbing() const { return m_isScrubbing; }
+    bool IsDraggingVolume() const { return m_isDraggingVolume; }
     double GetScrubRatio() const { return m_scrubRatio; }
     double GetHoverRatio() const { return m_hoverRatio; }
     bool IsHoveringSeek() const { return m_isHoveringSeek; }
     float GetVolume() const { return m_volume; }
+    void SetSeekPositionImmediate(double sec) {
+        m_currentSec = (std::max)(0.0, (m_durationSec > 0.0) ? (std::min)(m_durationSec, sec) : sec);
+        m_visible = true;
+        m_lastMouseMoveTime = GetTickCount();
+    }
+    bool IsPointInTransportBar(int y, int winHeight) const {
+        if (!m_visible) return false;
+        if (y >= winHeight - m_overlayHeight) return true;
+        if (m_showVideoPeek && m_rcPeekStrip.bottom > m_rcPeekStrip.top && y >= m_rcPeekStrip.top) return true;
+        return false;
+    }
+
+    // Video Peek Filmstrip API
+    void ToggleVideoPeek() {
+        m_showVideoPeek = !m_showVideoPeek;
+        if (m_showVideoPeek) { m_visible = true; m_lastMouseMoveTime = GetTickCount(); }
+    }
+    void SetVideoPeekVisible(bool show) {
+        m_showVideoPeek = show;
+        if (show) { m_visible = true; m_lastMouseMoveTime = GetTickCount(); }
+    }
+    bool IsVideoPeekVisible() const { return m_showVideoPeek; }
+    void SetVideoPeekTiles(std::vector<UIPeekTile> tiles) { m_peekTiles = std::move(tiles); }
+    double GetPeekClickedRatio() const { return m_peekClickedRatio; }
+    int GetRecommendedPeekCount(int winWidth) const {
+        int avail = winWidth - 36;
+        if (avail < 320) return 3;
+        int n = avail / 148;
+        return (std::max)(4, (std::min)(8, n));
+    }
 
     void SetSkin(SkinType skin);
     SkinType GetSkin() const { return m_skinType; }
@@ -359,11 +411,12 @@ public:
     void OnMouseLeave();
     bool CheckIdleTimeout(DWORD currentTick);
 
-    void Paint(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra = nullptr, int thumbW = 128, int thumbH = 72);
+    void Paint(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra = nullptr, int thumbW = 224, int thumbH = 126);
 
 private:
     void RebuildFonts();
     void DrawPausedOrIdleBanner(HDC hdc, int winWidth, int winHeight);
+    void DrawVideoPeekStrip(HDC hdc, int winWidth, int winHeight);
     void DrawLoudnessMeter(HDC hdc, int winWidth, int winHeight);
     void DrawTimelineWaveformOnSeekbar(HDC hdc, const RECT& rcBar);
     void PaintModernDark(HDC hdc, int winWidth, int winHeight, const std::vector<uint8_t>* pThumbBgra, int thumbW, int thumbH);
