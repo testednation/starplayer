@@ -541,6 +541,102 @@ void CStarPlayerApp::LaunchVideoMerger(bool preloadPlaylist) {
     }
 }
 
+void CStarPlayerApp::ExportABSegmentLossless() {
+    if (m_currentFile.empty() || m_playerEngine.GetDuration() <= 0.0) {
+        m_uiOverlay.ShowOSD(L"Open a video first to export an A-B segment", 2200);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    double dur = m_playerEngine.GetDuration();
+    double rA = m_playerEngine.GetLoopRatioA();
+    double rB = m_playerEngine.GetLoopRatioB();
+    if (rA < 0.0 || rB <= rA) {
+        m_uiOverlay.ShowOSD(L"Set A-B range first with '[' and ']' keys", 2600);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    double sSec = rA * dur;
+    double eSec = rB * dur;
+    std::filesystem::path src(m_currentFile);
+    std::wstring ext = src.extension().wstring();
+    if (ext.empty()) ext = L".mp4";
+    wchar_t tag[64];
+    swprintf_s(tag, L"_cut_%02dm%02ds-%02dm%02ds",
+               (int)sSec / 60, (int)sSec % 60, (int)eSec / 60, (int)eSec % 60);
+    std::filesystem::path outP = src.parent_path() / (src.stem().wstring() + tag + ext);
+
+    CutSegment seg;
+    seg.startSec = sSec;
+    seg.endSec = eSec;
+    MergeOptions opts;
+    opts.outputPath = outP.wstring();
+    opts.createChapters = false;
+    opts.includeAllStreams = true;
+    opts.preserveMetadata = true;
+    opts.faststartMp4 = true;
+
+    m_uiOverlay.ShowOSD(L"Exporting lossless A-B clip...", 1500);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    MergeResult mr = CVideoMergerDialog::ExportCutSegmentsLossless(m_currentFile, { seg }, false, opts);
+    if (mr.success) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"Lossless Cut Saved: %s (%.1fs)",
+                   outP.filename().wstring().c_str(), mr.totalDurationSec);
+        m_uiOverlay.ShowOSD(msg, 3500);
+    } else {
+        m_uiOverlay.ShowOSD(L"Lossless Cut Failed: " + mr.error, 3500);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void CStarPlayerApp::RemoveABSectionLossless() {
+    if (m_currentFile.empty() || m_playerEngine.GetDuration() <= 0.0) {
+        m_uiOverlay.ShowOSD(L"Open a video first to cut out an A-B section", 2200);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    double dur = m_playerEngine.GetDuration();
+    double rA = m_playerEngine.GetLoopRatioA();
+    double rB = m_playerEngine.GetLoopRatioB();
+    if (rA < 0.0 || rB <= rA) {
+        m_uiOverlay.ShowOSD(L"Set A-B range to remove first with '[' and ']' keys", 2600);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    double sSec = rA * dur;
+    double eSec = rB * dur;
+    std::filesystem::path src(m_currentFile);
+    std::wstring ext = src.extension().wstring();
+    if (ext.empty()) ext = L".mp4";
+    wchar_t tag[64];
+    swprintf_s(tag, L"_removed_%02dm%02ds-%02dm%02ds",
+               (int)sSec / 60, (int)sSec % 60, (int)eSec / 60, (int)eSec % 60);
+    std::filesystem::path outP = src.parent_path() / (src.stem().wstring() + tag + ext);
+
+    CutSegment seg;
+    seg.startSec = sSec;
+    seg.endSec = eSec;
+    MergeOptions opts;
+    opts.outputPath = outP.wstring();
+    opts.createChapters = true;
+    opts.includeAllStreams = true;
+    opts.preserveMetadata = true;
+    opts.faststartMp4 = true;
+
+    m_uiOverlay.ShowOSD(L"Removing A-B section losslessly...", 1500);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    MergeResult mr = CVideoMergerDialog::ExportCutSegmentsLossless(m_currentFile, { seg }, true, opts);
+    if (mr.success) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"A-B Removed Losslessly: %s (%.1fs)",
+                   outP.filename().wstring().c_str(), mr.totalDurationSec);
+        m_uiOverlay.ShowOSD(msg, 3500);
+    } else {
+        m_uiOverlay.ShowOSD(L"Lossless Remove Failed: " + mr.error, 3500);
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
 void CStarPlayerApp::OpenSecondarySubtitleDialog() {
     wchar_t szFile[MAX_PATH] = {};
     OPENFILENAMEW ofn = { sizeof(ofn) };
@@ -1629,6 +1725,14 @@ bool CStarPlayerApp::HandleShortcut(WPARAM key, LPARAM lParam) {
         return true;
 
     case 'X':
+        if (isCtrlDown && isShiftDown) {
+            ExportABSegmentLossless();
+            return true;
+        }
+        if (isCtrlDown && (GetKeyState(VK_MENU) & 0x8000) != 0) {
+            RemoveABSectionLossless();
+            return true;
+        }
         if (isShiftDown) {
             m_playerEngine.AdjustAudioSync(-50);
             wchar_t b[32]; swprintf_s(b, L"Audio Sync: %+lldms", m_playerEngine.GetAudioSyncOffsetMs());
@@ -2814,6 +2918,8 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case 7262: JoinWatchPartyPrompt(); return 0;
         case 7263: LaunchVideoMerger(false); return 0;
         case 7264: LaunchVideoMerger(true); return 0;
+        case 7267: ExportABSegmentLossless(); return 0;
+        case 7268: RemoveABSectionLossless(); return 0;
         case 7265: m_uiOverlay.ToggleTimelineWaveform(); m_uiOverlay.ShowOSD(m_uiOverlay.IsTimelineWaveformVisible() ? L"Timeline Audio Waveform: ON" : L"Timeline Audio Waveform: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         case 7266: m_uiOverlay.ToggleLoudnessMeter(); m_uiOverlay.ShowOSD(m_uiOverlay.IsLoudnessMeterVisible() ? L"Broadcast Loudness Meter (LUFS): ON" : L"Broadcast Loudness Meter: OFF"); InvalidateRect(m_hwnd, nullptr, FALSE); return 0;
         // v2.3.0 KitSlate Pro Camera, Proxy, EDL, Transcript, Scene Search, SMPTE TC & Keep-Awake
@@ -3348,6 +3454,7 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 st.bitrate / 1000,
                 m_playerEngine.GetChapterRatios().size(), m_playerEngine.GetBookmarkRatios().size(),
                 m_playerEngine.HasLoopB() ? L"ACTIVE" : (m_playerEngine.HasLoopA() ? L"Point A Set" : L"OFF"));
+            m_uiOverlay.SetHWAccelName(m_playerEngine.GetHWAccelName());
             m_uiOverlay.SetStatsText(hudBuf);
             m_uiOverlay.SetMarkers(m_playerEngine.GetChapterRatios(), m_playerEngine.GetChapterTitles(), m_playerEngine.GetBookmarkRatios());
             {
@@ -3580,10 +3687,16 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         ScreenToClient(hwnd, &pt);
 
-        // 1. LosslessCut Timeline Zoom: Ctrl + Wheel over seek bar or Shift + Wheel anywhere
-        if ((isCtrlDown && m_uiOverlay.IsHoveringSeek()) || (isCtrlDown && isShiftDown) || isShiftDown) {
+        // 1. LosslessCut Timeline Zoom: Wheel over Video Peek strip or Seekbar, Ctrl+Wheel over seekbar, or Shift+Wheel anywhere
+        if (m_uiOverlay.IsPointInPeekStrip(pt.x, pt.y) || m_uiOverlay.IsHoveringSeek() ||
+            (isCtrlDown && isShiftDown) || isShiftDown) {
             if (zDelta > 0) m_uiOverlay.ZoomInTimeline();
             else m_uiOverlay.ZoomOutTimeline();
+            wchar_t zb[48];
+            float tz = m_uiOverlay.GetTimelineZoom();
+            if (tz <= 1.01f) swprintf_s(zb, L"Timeline Zoom: 1x (Full)");
+            else swprintf_s(zb, L"Timeline Zoom: %.0fx", tz);
+            m_uiOverlay.ShowOSD(zb, 1200);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -3660,6 +3773,16 @@ LRESULT CStarPlayerApp::HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 
         if (act == CUIOverlay::ACTION_PEEK_TOGGLE) {
             m_uiOverlay.ShowOSD(m_uiOverlay.IsVideoPeekVisible() ? L"Video Peek Filmstrip: ON" : L"Video Peek Filmstrip: OFF", 1600);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        } else if (act == CUIOverlay::ACTION_PEEK_ZOOM_IN ||
+                   act == CUIOverlay::ACTION_PEEK_ZOOM_OUT ||
+                   act == CUIOverlay::ACTION_PEEK_ZOOM_RESET) {
+            wchar_t zb[48];
+            float tz = m_uiOverlay.GetTimelineZoom();
+            if (tz <= 1.01f) swprintf_s(zb, L"Timeline Zoom: 1x (Full)");
+            else swprintf_s(zb, L"Timeline Zoom: %.0fx", tz);
+            m_uiOverlay.ShowOSD(zb, 1300);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         } else if (act == CUIOverlay::ACTION_PEEK_SEEK) {
@@ -6672,7 +6795,9 @@ void CStarPlayerApp::ShowContextMenu(int screenX, int screenY) {
     menu.AddItem(hToolsMenu, 6402, L"Export Animated GIF Clip...", L"Ctrl+Shift+G");
     menu.AddItem(hToolsMenu, 7182, L"Burst Capture Frames (A-B \x2192 PNGs)", L"Alt+E");
     menu.AddItem(hToolsMenu, 6406, L"Trim Video Clip (RealTrimmer)...", L"Ctrl+T");
-    menu.AddItem(hToolsMenu, 7263, L"Merge / Concatenate Video Files (LosslessCut)...", L"Ctrl+Shift+M");
+    menu.AddItem(hToolsMenu, 7263, L"Merge / Split Video Files (LosslessCut)...", L"Ctrl+Shift+M");
+    menu.AddItem(hToolsMenu, 7267, L"Lossless Cut: Export A-B Segment", L"Ctrl+Shift+X");
+    menu.AddItem(hToolsMenu, 7268, L"Lossless Cut: Remove A-B Section (Invert Cut)", L"Ctrl+Alt+X");
     menu.AddItem(hToolsMenu, 7277, L"Ask StarPlayer: Scene Indexer, Tags && Transcript Search...", L"Alt+Space");
     menu.AddItem(hToolsMenu, 7271, L"Generate 720p Editing Proxy (_Proxy.mov)...");
     HMENU hExportProMenu = menu.CreateSubMenu();

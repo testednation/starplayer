@@ -89,6 +89,9 @@ CUIOverlay::CUIOverlay()
     ZeroMemory(&m_rcPeekButton, sizeof(RECT));
     ZeroMemory(&m_rcPeekStrip, sizeof(RECT));
     ZeroMemory(&m_rcPeekClose, sizeof(RECT));
+    ZeroMemory(&m_rcPeekZoomOut, sizeof(RECT));
+    ZeroMemory(&m_rcPeekZoomReset, sizeof(RECT));
+    ZeroMemory(&m_rcPeekZoomIn, sizeof(RECT));
     ZeroMemory(&m_rcPlaylistMergeBtn, sizeof(RECT));
     ZeroMemory(&m_rcWelcomeOpen, sizeof(RECT));
     ZeroMemory(&m_rcWelcomeMerge, sizeof(RECT));
@@ -1287,8 +1290,9 @@ void CUIOverlay::UpdateLayout(int winWidth, int winHeight) {
         m_rcMuteButton.bottom = m_rcMuteButton.top + 22;
         rX = m_rcMuteButton.left - pad;
 
+        int timeW = (m_highVisibility ? 124 : 104) + ((m_timelineZoom > 1.001f) ? 42 : 0);
         m_rcTimeText.right = rX;
-        m_rcTimeText.left = max(m_rcTimeText.right - (m_highVisibility ? 116 : 92), lX + 70);
+        m_rcTimeText.left = max(m_rcTimeText.right - timeW, lX + 70);
         m_rcTimeText.top = top;
         m_rcTimeText.bottom = winHeight;
 
@@ -1406,6 +1410,18 @@ CUIOverlay::Action CUIOverlay::OnMouseDown(int x, int y) {
         if (PtInRect(&m_rcPeekClose, pt)) {
             m_showVideoPeek = false;
             return ACTION_PEEK_TOGGLE;
+        }
+        if (PtInRect(&m_rcPeekZoomOut, pt)) {
+            ZoomOutTimeline();
+            return ACTION_PEEK_ZOOM_OUT;
+        }
+        if (PtInRect(&m_rcPeekZoomReset, pt)) {
+            ResetTimelineZoom();
+            return ACTION_PEEK_ZOOM_RESET;
+        }
+        if (PtInRect(&m_rcPeekZoomIn, pt)) {
+            ZoomInTimeline();
+            return ACTION_PEEK_ZOOM_IN;
         }
         for (size_t i = 0; i < m_peekTileRects.size() && i < m_peekTiles.size(); ++i) {
             if (PtInRect(&m_peekTileRects[i], pt)) {
@@ -2827,31 +2843,53 @@ void CUIOverlay::DrawVideoPeekStrip(HDC hdc, int winWidth, int winHeight) {
     // Header row inside Video Peek Strip
     SetBkMode(hdc, TRANSPARENT);
     HGDIOBJ oF = SelectObject(hdc, m_hThumbFont);
-    RECT rcHdr = { stripL + 12, stripT + 5, stripL + stripW - 44, stripT + 25 };
     double winStart = 0.0, winEnd = m_durationSec;
     GetTimelineWindow(winStart, winEnd);
-    std::wstring hdrText = L"VIDEO PEEK  •  Click any frame to jump  •  " +
+
+    // Close button (top-right of Peek strip)
+    m_rcPeekClose     = { stripL + stripW - 30,  stripT + 4, stripL + stripW - 8,   stripT + 24 };
+    m_rcPeekZoomIn    = { m_rcPeekClose.left - 28, stripT + 4, m_rcPeekClose.left - 6,  stripT + 24 };
+    m_rcPeekZoomReset = { m_rcPeekZoomIn.left - 44, stripT + 4, m_rcPeekZoomIn.left - 4, stripT + 24 };
+    m_rcPeekZoomOut   = { m_rcPeekZoomReset.left - 26, stripT + 4, m_rcPeekZoomReset.left - 4, stripT + 24 };
+
+    RECT rcHdr = { stripL + 12, stripT + 5, m_rcPeekZoomOut.left - 10, stripT + 25 };
+    std::wstring hdrText = L"VIDEO PEEK  •  Click frame to jump  •  " +
                            FormatTime(winStart) + L" – " + FormatTime(winEnd);
     SetTextColor(hdc, RGB(125, 211, 252));
     DrawTextW(hdc, hdrText.c_str(), -1, &rcHdr, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    // Close button (top-right of Peek strip)
-    m_rcPeekClose = { stripL + stripW - 30, stripT + 4, stripL + stripW - 8, stripT + 24 };
     POINT mpt = { m_mouseX, m_mouseY };
-    bool closeHov = PtInRect(&m_rcPeekClose, mpt) != FALSE;
-    {
-        HBRUSH hb = CreateSolidBrush(closeHov ? RGB(190, 52, 52) : RGB(30, 38, 54));
-        HPEN hp = CreatePen(PS_SOLID, 1, closeHov ? RGB(240, 100, 100) : RGB(58, 72, 98));
+    auto drawHdrPill = [&](const RECT& rcBtn, const wchar_t* lbl, bool activeHighlight, bool danger) {
+        bool hov = PtInRect(&rcBtn, mpt) != FALSE;
+        COLORREF bg = danger
+            ? (hov ? RGB(190, 52, 52) : RGB(30, 38, 54))
+            : (activeHighlight ? (hov ? RGB(26, 155, 218) : RGB(14, 118, 178))
+                               : (hov ? RGB(42, 56, 82) : RGB(24, 32, 46)));
+        COLORREF bd = danger
+            ? (hov ? RGB(240, 100, 100) : RGB(58, 72, 98))
+            : (activeHighlight ? RGB(56, 189, 248) : (hov ? RGB(100, 165, 225) : RGB(52, 66, 92)));
+        HBRUSH hb = CreateSolidBrush(bg);
+        HPEN hp = CreatePen(PS_SOLID, 1, bd);
         HGDIOBJ ob2 = SelectObject(hdc, hb);
         HGDIOBJ op2 = SelectObject(hdc, hp);
-        RoundRect(hdc, m_rcPeekClose.left, m_rcPeekClose.top, m_rcPeekClose.right, m_rcPeekClose.bottom, 5, 5);
+        RoundRect(hdc, rcBtn.left, rcBtn.top, rcBtn.right, rcBtn.bottom, 5, 5);
         SelectObject(hdc, ob2);
         SelectObject(hdc, op2);
         DeleteObject(hb);
         DeleteObject(hp);
         SetTextColor(hdc, RGB(240, 246, 255));
-        DrawTextW(hdc, L"\x00D7", -1, &m_rcPeekClose, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    }
+        DrawTextW(hdc, lbl, -1, (LPRECT)&rcBtn, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    };
+
+    wchar_t zLbl[16];
+    if (m_timelineZoom >= 1.99f) swprintf_s(zLbl, L"%.0fx", m_timelineZoom);
+    else swprintf_s(zLbl, L"1x");
+    drawHdrPill(m_rcPeekZoomOut, L"\x2212", false, false);
+    SelectObject(hdc, m_hMonoFont ? m_hMonoFont : m_hThumbFont);
+    drawHdrPill(m_rcPeekZoomReset, zLbl, m_timelineZoom > 1.01f, false);
+    SelectObject(hdc, m_hThumbFont);
+    drawHdrPill(m_rcPeekZoomIn, L"+", false, false);
+    drawHdrPill(m_rcPeekClose, L"\x00D7", false, true);
 
     // Tile grid layout
     int nTiles = (int)m_peekTiles.size();

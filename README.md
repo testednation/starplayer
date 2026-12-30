@@ -6,30 +6,42 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.4.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/Build-20261229-green.svg" alt="Build">
+  <img src="https://img.shields.io/badge/Version-v3.5.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Build-20261230-green.svg" alt="Build">
   <img src="https://img.shields.io/badge/Platform-Windows%20XP%20%7C%2010%20%7C%2011%20(x64%20%2F%20x86)-purple.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Codecs-Universal%20MFT%20%2B%20WIC%20%2B%20VLC%20%2B%20PowerDVD%20%2B%20SVP-orange.svg" alt="Codecs">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="License">
 </p>
 
 <p align="center">
-  <img src="screenshots/video-peek-v3.4.0.png" alt="StarPlayer v3.4.0 Video Peek Filmstrip &amp; Professional Typography" width="88%">
+  <img src="screenshots/video-peek-zoom-v3.5.0.png" alt="StarPlayer v3.5.0 Video Peek 4x Timeline Zoom &amp; Live Decoder Stats HUD" width="88%">
 </p>
 
 <p align="center">
-  <img src="screenshots/video-peek-hover-v3.4.0.png" alt="StarPlayer v3.4.0 Async HD 224x126 Hover Video Peek Card" width="48%">
+  <img src="screenshots/video-merger-split-v3.5.0.png" alt="StarPlayer v3.5.0 Lossless Video Merger &amp; Splitter" width="48%">
   &nbsp;
-  <img src="screenshots/starplayer-welcome-v3.4.0.png" alt="StarPlayer v3.4.0 Welcome Hub &amp; StarFont Typography" width="48%">
+  <img src="screenshots/video-peek-hover-v3.4.0.png" alt="StarPlayer Async HD 224x126 Hover Video Peek Card" width="48%">
 </p>
 
 <p align="center">
-  <img src="screenshots/video-merger-v3.3.0.png" alt="StarPlayer Lossless Video Merger &amp; Concatenator" width="48%">
+  <img src="screenshots/video-peek-v3.4.0.png" alt="StarPlayer Video Peek Filmstrip" width="48%">
   &nbsp;
-  <img src="screenshots/codec-manager-v3.3.0.png" alt="StarPlayer Polished Dark Codec Manager" width="48%">
+  <img src="screenshots/starplayer-welcome-v3.4.0.png" alt="StarPlayer Welcome Hub &amp; StarFont Typography" width="48%">
 </p>
 
-> **What's New in v3.4.0 (Build 20261229) — Mouse & Keyboard Slider Fixes, Async HD Video Peek + Filmstrip & Professional Typography (`StarFont`):**
+> **What's New in v3.5.0 (Build 20261230) — LosslessCut Multi-Segment Split & Invert-Cut (Ad Removal), Video Peek Zoom Controls & Live Decoder Diagnostics:**
+> - **LosslessCut-Style Multi-Segment Split, Keep & Invert-Cut (`Ctrl+Shift+X`, `Ctrl+Alt+X`, `--cut-out=`, `--split-dir=`)**:
+>   - **In-Player Instant A–B Lossless Actions**: Set `[` and `]` on any video and press **`Ctrl+Shift+X`** (*Export A–B Segment Losslessly*) or **`Ctrl+Alt+X`** (*Remove A–B Section / Invert-Cut* — seamlessly removes the selected ad/dead-air span and joins `[0, A]` + `[B, End]` with chapter markers & MP4 `+faststart`), also available in the Tools right-click menu.
+>   - **Lossless Video Merger & Splitter GUI (`Ctrl+Shift+M`)**: Added **`Split / Dup`** (slice/duplicate a clip into trimmed segments with one click), **`Export Separate`** (export every queued/trimmed segment into its own standalone lossless file), and single-clip lossless trim export on `Merge Videos Losslessly`.
+>   - **Headless CLI**: `--cut-out=out.mp4 --keep=1:4 --keep=10:14 input.mp4`, `--cut-out=trimmed.mp4 --remove=4:10 input.mp4`, and `--split-dir=out --seg=0:4 --seg=6:10` (or `--split-every=5`) — verified under Wine x64 and native Windows x64 + Win32 x86 CI runners with `ffprobe` + `ffmpeg -v error -f null -`.
+> - **Interactive Video Peek Timeline Zoom Controls & Wheel Zoom**:
+>   - Clickable **`−`**, **`1x`–`16x`**, and **`+`** pills right inside the Video Peek Filmstrip header bar (`ACTION_PEEK_ZOOM_OUT`, `ACTION_PEEK_ZOOM_RESET`, `ACTION_PEEK_ZOOM_IN`), plus mouse wheel timeline zooming directly over the Video Peek Strip or Seekbar with automatic timecode width expansion (`00:14 / 00:24 [4x]`).
+> - **Honest Active Decoder Diagnostics & Expanded Verification**:
+>   - `CPlayerEngine::GetHWAccelName()` tracks runtime `m_hwFallbackToSw` and live `m_hwDeviceCtx`/`m_hwPixFmt`, updating the `Tab` Stats HUD live when software fallback activates.
+>   - Full **`StarMfShimTest.exe`** suite (decode, sink, session, tee `150/150`, sequencer `300/434`, scrub/reverse/thin-4x, capture) and native Windows x64 + Win32 x86 smoke tests verified at `-O2`.
+> - **Smoke-test checklist** updated: `docs/SMOKE-TEST-v3.5.0.md`.
+>
+> **Previously in v3.4.0 (Build 20261229) — Mouse & Keyboard Slider Fixes, Async HD Video Peek + Filmstrip & Professional Typography (`StarFont`):**
 > - **Mouse & Keyboard Slider / Seeking Bug Fixes**:
 >   - **Keyframe Snap-Back Trap Fixed**: `CPlayerEngine::DecodeLoop` now honors `AVFormatContext::start_time`, clears `pb->eof_reached`/`error`, advances frame-accurately from the preceding keyframe up to the exact requested timestamp (up to 600 packets / 240 frames, aborting early on newer seeks), renders the landed frame immediately even while paused, and never overwrites `m_currentPositionSec` backwards to `00:00` — fixing both mouse seekbar drags and `Left`/`Right` arrow keys on 5–10s GOP videos.
 >   - **Reliable Mouse Seekbar & Volume Dragging**: Expanded `OnMouseDown` hitboxes (`±8px` H / `±12px` V seekbar, `±6px` H / `±10px` V volume slider), prevented `OnMouseLeave` from canceling active drags, finalized ratios in `OnMouseUp(x, y)`, added `::SetFocus(hwnd)` + selective `SetCapture(hwnd)` in `WM_LBUTTONDOWN`, and guarded transport-bar padding clicks/double-clicks from accidentally toggling Play or Fullscreen.

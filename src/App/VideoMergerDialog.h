@@ -82,6 +82,22 @@ struct MergeResult {
     uint64_t outputBytes = 0;
 };
 
+struct CutSegment {
+    double startSec = 0.0;
+    double endSec   = -1.0; // < 0 means end of file
+    std::wstring label;
+};
+
+struct SplitResult {
+    bool success = false;
+    std::vector<std::wstring> outputPaths;
+    int segmentsExported = 0;
+    int64_t totalPackets = 0;
+    double totalDurationSec = 0.0;
+    uint64_t totalBytes = 0;
+    std::wstring error;
+};
+
 class CVideoMergerDialog {
 public:
     using ProgressCallback = std::function<void(int percent, const std::wstring& status)>;
@@ -111,10 +127,38 @@ public:
         std::atomic<bool>* cancelFlag = nullptr,
         ProgressCallback onProgress = nullptr);
 
+    // LosslessCut-style multi-segment keep OR invert-cut (remove unwanted ranges like ads)
+    // into a single zero-reencode output file with chapter markers & MP4 +faststart.
+    static MergeResult ExportCutSegmentsLossless(
+        const std::wstring& inputPath,
+        const std::vector<CutSegment>& segments,
+        bool invertRemove,
+        const MergeOptions& opts,
+        std::atomic<bool>* cancelFlag = nullptr,
+        ProgressCallback onProgress = nullptr);
+
+    // LosslessCut-style multi-segment split: export each [start, end] range as its own
+    // standalone zero-reencode media file in outputDir.
+    static SplitResult ExportSplitSegmentsLossless(
+        const std::wstring& inputPath,
+        const std::vector<CutSegment>& segments,
+        const std::wstring& outputDir,
+        const MergeOptions& opts,
+        std::atomic<bool>* cancelFlag = nullptr,
+        ProgressCallback onProgress = nullptr);
+
+    // Export each clip/trimmed segment in a list as its own separate lossless file.
+    static SplitResult ExportClipsSeparateLossless(
+        const std::vector<MergeClipInfo>& clips,
+        const std::wstring& outputDir,
+        const MergeOptions& opts,
+        std::atomic<bool>* cancelFlag = nullptr,
+        ProgressCallback onProgress = nullptr);
+
     // Format seconds as MM:SS.cc or HH:MM:SS.cc
     static std::wstring FormatDuration(double sec);
 
-    // Show the modal LosslessCut-style Video Merger window.
+    // Show the modal LosslessCut-style Video Merger & Splitter window.
     // If outMergedToOpen is non-null and user checked "Open merged video", receives output path.
     static void Show(HWND hwndParent,
                      const std::vector<std::wstring>& initialFiles = {},

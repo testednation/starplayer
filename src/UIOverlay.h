@@ -59,7 +59,10 @@ public:
         ACTION_OPEN_CODECS,
         ACTION_MERGE_PLAYLIST,
         ACTION_PEEK_TOGGLE,
-        ACTION_PEEK_SEEK
+        ACTION_PEEK_SEEK,
+        ACTION_PEEK_ZOOM_IN,
+        ACTION_PEEK_ZOOM_OUT,
+        ACTION_PEEK_ZOOM_RESET
     };
 
     enum RepeatMode {
@@ -187,6 +190,9 @@ private:
     bool m_showVideoPeek;
     RECT m_rcPeekStrip;
     RECT m_rcPeekClose;
+    RECT m_rcPeekZoomOut;
+    RECT m_rcPeekZoomReset;
+    RECT m_rcPeekZoomIn;
     std::vector<RECT> m_peekTileRects;
     std::vector<UIPeekTile> m_peekTiles;
     int m_peekHoverIdx;
@@ -293,6 +299,11 @@ public:
         m_currentSec = (std::max)(0.0, (m_durationSec > 0.0) ? (std::min)(m_durationSec, sec) : sec);
         m_visible = true;
         m_lastMouseMoveTime = GetTickCount();
+    }
+    bool IsPointInPeekStrip(int x, int y) const {
+        if (!m_showVideoPeek || m_rcPeekStrip.bottom <= m_rcPeekStrip.top) return false;
+        POINT pt = { x, y };
+        return PtInRect(&m_rcPeekStrip, pt) != FALSE;
     }
     bool IsPointInTransportBar(int y, int winHeight) const {
         if (!m_visible) return false;

@@ -189,6 +189,7 @@ private:
 
     // Hardware Acceleration
     HWAccelType m_hwAccelType;
+    std::atomic<bool> m_hwFallbackToSw{false};
     AVBufferRef* m_hwDeviceCtx;
     AVPixelFormat m_hwPixFmt;
 

@@ -176,6 +176,104 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 LocalFree(pArgs);
                 CoUninitialize();
                 return mr.success ? 0 : 1;
+            } else if (_wcsnicmp(pArgs[i], L"--cut-out=", 10) == 0) {
+                MergeOptions opts;
+                opts.outputPath = pArgs[i] + 10;
+                std::wstring inputPath;
+                std::vector<CutSegment> segs;
+                bool invertRemove = false;
+                for (int j = 1; j < argCount; ++j) {
+                    if (j == i) continue;
+                    if (_wcsicmp(pArgs[j], L"--no-chapters") == 0) { opts.createChapters = false; continue; }
+                    if (_wcsicmp(pArgs[j], L"--primary-streams") == 0) { opts.includeAllStreams = false; continue; }
+                    if (_wcsicmp(pArgs[j], L"--no-faststart") == 0) { opts.faststartMp4 = false; continue; }
+                    if (_wcsnicmp(pArgs[j], L"--keep=", 7) == 0) {
+                        double s = 0.0, e = -1.0;
+                        if (swscanf_s(pArgs[j] + 7, L"%lf:%lf", &s, &e) >= 1) {
+                            CutSegment cs; cs.startSec = s; cs.endSec = e;
+                            segs.push_back(cs);
+                        }
+                        continue;
+                    }
+                    if (_wcsnicmp(pArgs[j], L"--remove=", 9) == 0) {
+                        double s = 0.0, e = -1.0;
+                        if (swscanf_s(pArgs[j] + 9, L"%lf:%lf", &s, &e) >= 2) {
+                            CutSegment cs; cs.startSec = s; cs.endSec = e;
+                            segs.push_back(cs);
+                            invertRemove = true;
+                        }
+                        continue;
+                    }
+                    if (pArgs[j][0] == L'-') continue;
+                    if (inputPath.empty()) inputPath = pArgs[j];
+                }
+                MergeResult mr = CVideoMergerDialog::ExportCutSegmentsLossless(inputPath, segs, invertRemove, opts);
+                if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                if (mr.success) {
+                    printf("CUT OK (%s): %ls (segments=%d, packets=%lld, duration=%.2fs, chapters=%d, bytes=%llu)\n",
+                           invertRemove ? "invert-remove" : "keep",
+                           mr.outputPath.c_str(), mr.clipsMerged, (long long)mr.packetsWritten,
+                           mr.totalDurationSec, mr.chaptersWritten, (unsigned long long)mr.outputBytes);
+                } else {
+                    printf("CUT FAILED: %ls\n", mr.error.c_str());
+                }
+                fflush(stdout);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return mr.success ? 0 : 1;
+            } else if (_wcsnicmp(pArgs[i], L"--split-dir=", 12) == 0) {
+                std::wstring outDir = pArgs[i] + 12;
+                MergeOptions opts;
+                std::wstring inputPath;
+                std::vector<CutSegment> segs;
+                double splitEverySec = 0.0;
+                for (int j = 1; j < argCount; ++j) {
+                    if (j == i) continue;
+                    if (_wcsicmp(pArgs[j], L"--primary-streams") == 0) { opts.includeAllStreams = false; continue; }
+                    if (_wcsicmp(pArgs[j], L"--no-faststart") == 0) { opts.faststartMp4 = false; continue; }
+                    if (_wcsnicmp(pArgs[j], L"--ext=", 6) == 0) { opts.outputPath = pArgs[j] + 6; continue; }
+                    if (_wcsnicmp(pArgs[j], L"--split-every=", 14) == 0) {
+                        splitEverySec = _wtof(pArgs[j] + 14);
+                        continue;
+                    }
+                    if (_wcsnicmp(pArgs[j], L"--seg=", 6) == 0) {
+                        double s = 0.0, e = -1.0;
+                        if (swscanf_s(pArgs[j] + 6, L"%lf:%lf", &s, &e) >= 1) {
+                            CutSegment cs; cs.startSec = s; cs.endSec = e;
+                            segs.push_back(cs);
+                        }
+                        continue;
+                    }
+                    if (pArgs[j][0] == L'-') continue;
+                    if (inputPath.empty()) inputPath = pArgs[j];
+                }
+                if (segs.empty() && splitEverySec >= 1.0 && !inputPath.empty()) {
+                    MergeClipInfo info = CVideoMergerDialog::ProbeClip(inputPath);
+                    if (info.valid && info.durationSec > 0.0) {
+                        for (double t = 0.0; t < info.durationSec - 0.1; t += splitEverySec) {
+                            CutSegment cs;
+                            cs.startSec = t;
+                            cs.endSec = (std::min)(info.durationSec, t + splitEverySec);
+                            segs.push_back(cs);
+                        }
+                    }
+                }
+                SplitResult sr = CVideoMergerDialog::ExportSplitSegmentsLossless(inputPath, segs, outDir, opts);
+                if (AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s(&f, "CONOUT$", "w", stdout); }
+                if (sr.success) {
+                    printf("SPLIT OK: %d segments in %ls (packets=%lld, duration=%.2fs, bytes=%llu)\n",
+                           sr.segmentsExported, outDir.c_str(), (long long)sr.totalPackets,
+                           sr.totalDurationSec, (unsigned long long)sr.totalBytes);
+                    for (const auto& op : sr.outputPaths) {
+                        printf("  -> %ls\n", op.c_str());
+                    }
+                } else {
+                    printf("SPLIT FAILED: %ls\n", sr.error.c_str());
+                }
+                fflush(stdout);
+                LocalFree(pArgs);
+                CoUninitialize();
+                return sr.success ? 0 : 1;
             } else if (_wcsicmp(pArgs[i], L"--claim-mxf") == 0) {
                 wchar_t exePath[MAX_PATH] = {};
                 GetModuleFileNameW(nullptr, exePath, MAX_PATH);

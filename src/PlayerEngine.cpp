@@ -895,6 +895,7 @@ bool CPlayerEngine::InitStreamsAndStart(bool autoPlay) {
                 // Hardware Acceleration init
                 m_hwDeviceCtx = nullptr;
                 m_hwPixFmt = AV_PIX_FMT_NONE;
+                m_hwFallbackToSw = false;
 
                 if (m_hwAccelType == HW_ACCEL_D3D11VA) {
                     int hwRet = av_hwdevice_ctx_create(&m_hwDeviceCtx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0);
@@ -1573,7 +1574,7 @@ void CPlayerEngine::DecodeLoop() {
             av_buffer_unref(&m_hwDeviceCtx);
             m_hwDeviceCtx = nullptr;
             m_hwPixFmt = AV_PIX_FMT_NONE;
-            m_hwAccelType = HW_ACCEL_NONE;
+            m_hwFallbackToSw = true;
             LogDebug(L"Hardware decoder failed on frame — fell back cleanly to Software decoding");
             return true;
         };
@@ -1931,6 +1932,14 @@ enum AVPixelFormat CPlayerEngine::GetHwFormat(AVCodecContext* ctx, const enum AV
 }
 
 const wchar_t* CPlayerEngine::GetHWAccelName() const {
+    if (m_hwFallbackToSw.load()) return L"Software (CPU Fallback)";
+    if (m_hwDeviceCtx) {
+        if (m_hwPixFmt == AV_PIX_FMT_D3D11) return L"Hardware (D3D11VA)";
+        if (m_hwPixFmt == AV_PIX_FMT_DXVA2_VLD) return L"Hardware (DXVA2)";
+    }
+    if (m_videoCodecCtx && !m_hwDeviceCtx && m_hwAccelType != HW_ACCEL_NONE) {
+        return L"Software (CPU Fallback)";
+    }
     switch (m_hwAccelType) {
     case HW_ACCEL_D3D11VA: return L"Hardware (D3D11VA)";
     case HW_ACCEL_DXVA2: return L"Hardware (DXVA2)";

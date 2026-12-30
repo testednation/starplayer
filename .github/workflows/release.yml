@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build & attach binaries to (e.g. v3.4.0)'
+        description: 'Release tag to build & attach binaries to (e.g. v3.5.0)'
         required: true
-        default: 'v3.4.0'
+        default: 'v3.5.0'
 
 permissions:
   contents: write
@@ -159,7 +159,18 @@ jobs:
           & $fp -hide_banner -v error -show_entries format=duration,size -show_chapters "$tmp\merged.mp4"
           & $ff -hide_banner -v error -i "$tmp\merged.mp4" -f null -
           if ($LASTEXITCODE -ne 0) { throw "ffprobe/ffmpeg decode audit failed" }
-          Write-Host "Native Windows lossless video merge verified OK!"
+          $p2 = Start-Process -FilePath "$app\StarPlayer.exe" -ArgumentList "--cut-out=$tmp\cut_keep.mp4", "--keep=0:2", "$tmp\merged.mp4" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0 -or -not (Test-Path "$tmp\cut_keep.mp4")) { throw "StarPlayer --cut-out failed" }
+          $p3 = Start-Process -FilePath "$app\StarPlayer.exe" -ArgumentList "--split-dir=$tmp\splits", "--split-every=2", "$tmp\merged.mp4" -Wait -PassThru -NoNewWindow
+          if ($p3.ExitCode -ne 0) { throw "StarPlayer --split-dir failed" }
+          $app32 = Join-Path $tmp "app32"
+          New-Item -ItemType Directory -Force -Path $app32 | Out-Null
+          Copy-Item build32_ninja/StarPlayer.exe $app32/ -Force
+          Copy-Item deps/ffmpeg_x86/bin/*.dll $app32/ -Force
+          Copy-Item deps/brotli_x86/bin/brotlidec.dll $app32/ -Force
+          $p4 = Start-Process -FilePath "$app32\StarPlayer.exe" -ArgumentList "--cut-out=$tmp\x86_cut.mp4", "--keep=0:2", "$tmp\merged.mp4" -Wait -PassThru -NoNewWindow
+          if ($p4.ExitCode -ne 0 -or -not (Test-Path "$tmp\x86_cut.mp4")) { throw "Win32 x86 StarPlayer --cut-out failed" }
+          Write-Host "Native Windows x64 + x86 lossless merge, cut & split verified OK!"
 
       - name: Compile Inno Setup x64 & x86 Installers
         shell: pwsh
@@ -218,7 +229,7 @@ jobs:
         run: |
           ls -lh release-assets/
           EXTRA_SHOTS=""
-          for s in screenshots/video-peek-v3.4.0.png screenshots/video-peek-hover-v3.4.0.png screenshots/starplayer-welcome-v3.4.0.png screenshots/video-merger-v3.3.0.png; do
+          for s in screenshots/video-peek-zoom-v3.5.0.png screenshots/video-merger-split-v3.5.0.png screenshots/video-peek-v3.4.0.png screenshots/video-peek-hover-v3.4.0.png; do
             if [ -f "$s" ]; then EXTRA_SHOTS="$EXTRA_SHOTS $s"; fi
           done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

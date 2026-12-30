@@ -27,6 +27,7 @@ static const wchar_t* SZ_TRIM_CLASS   = L"StarPlayerClipTrimClass";
 
 static const UINT WM_MERGER_PROGRESS = WM_USER + 760;
 static const UINT WM_MERGER_DONE     = WM_USER + 761;
+static const UINT WM_SPLIT_DONE      = WM_USER + 762;
 
 enum {
     IDC_VM_LIST         = 5601,
@@ -37,6 +38,7 @@ enum {
     IDC_VM_SORT         = 5606,
     IDC_VM_REVERSE      = 5607,
     IDC_VM_TRIM         = 5608,
+    IDC_VM_DUP          = 5620,
     IDC_VM_REMOVE       = 5609,
     IDC_VM_CLEAR        = 5610,
     IDC_VM_FORMAT       = 5611,
@@ -47,7 +49,8 @@ enum {
     IDC_VM_CHK_META     = 5616,
     IDC_VM_CHK_OPEN     = 5617,
     IDC_VM_START        = 5618,
-    IDC_VM_CLOSE        = 5619
+    IDC_VM_CLOSE        = 5619,
+    IDC_VM_SPLIT_EXP    = 5621
 };
 
 static const COLORREF kSegmentPalette[] = {
@@ -374,6 +377,7 @@ struct MergerCtx {
     HWND hChkAllStreams = nullptr;
     HWND hChkMeta = nullptr;
     HWND hChkOpen = nullptr;
+    HWND hBtnSplitExp = nullptr;
     HWND hBtnStart = nullptr;
     HWND hBtnClose = nullptr;
 
@@ -667,7 +671,7 @@ static void PaintMergerCanvas(MergerCtx* ctx, HDC hdc, int W, int H) {
     DrawTextW(memDC, L"LOSSLESS MERGE OPTIONS", -1, &rcOptHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // 5. Custom Modern Progress Bar & Status Line (y = 586..636)
-    RECT rcProgTrack = { 16, 588, W - 310, 608 };
+    RECT rcProgTrack = { 16, 588, W - 458, 608 };
     ctx->rcProgressArea = rcProgTrack;
     DarkUI::DrawCard(memDC, rcProgTrack, DarkUI::kBgInput, DarkUI::kBorderSubtle, 8);
 
@@ -698,7 +702,7 @@ static void PaintMergerCanvas(MergerCtx* ctx, HDC hdc, int W, int H) {
 
     SelectObject(memDC, ctx->hFontSmall);
     SetTextColor(memDC, DarkUI::kTextSecondary);
-    RECT rcStatus = { 16, 612, W - 310, 634 };
+    RECT rcStatus = { 16, 612, W - 458, 634 };
     DrawTextW(memDC, ctx->statusText.c_str(), -1, &rcStatus, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(memDC, oldF);
@@ -742,15 +746,16 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             tx += w + 8;
             return h;
         };
-        addBtn(IDC_VM_ADD,      L"+ Add Files...", 112, DarkUI::ButtonVariant::Primary);
-        addBtn(IDC_VM_PLAYLIST, L"From Playlist",  102, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_UP,       L"Move Up",         74, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_DOWN,     L"Move Down",       84, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_SORT,     L"Sort A-Z",        72, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_REVERSE,  L"Reverse",         70, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_TRIM,     L"Trim Clip...",    86, DarkUI::ButtonVariant::Secondary);
-        addBtn(IDC_VM_REMOVE,   L"Remove",          74, DarkUI::ButtonVariant::Danger);
-        addBtn(IDC_VM_CLEAR,    L"Clear",           62, DarkUI::ButtonVariant::Subtle);
+        addBtn(IDC_VM_ADD,      L"+ Add Files...", 110, DarkUI::ButtonVariant::Primary);
+        addBtn(IDC_VM_PLAYLIST, L"From Playlist",   98, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_UP,       L"Move Up",         70, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_DOWN,     L"Move Down",       80, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_SORT,     L"Sort A-Z",        68, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_REVERSE,  L"Reverse",         66, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_TRIM,     L"Trim Clip...",    84, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_DUP,      L"Split / Dup",     84, DarkUI::ButtonVariant::Secondary);
+        addBtn(IDC_VM_REMOVE,   L"Remove",          70, DarkUI::ButtonVariant::Danger);
+        addBtn(IDC_VM_CLEAR,    L"Clear",           58, DarkUI::ButtonVariant::Subtle);
 
         // Clip ListView (y = 242..446)
         ctx->hList = CreateWindowExW(
@@ -826,8 +831,10 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         ctx->hChkOpen       = mkChk(IDC_VM_CHK_OPEN,     L"Open merged video in StarPlayer when done", 554, true);
 
         // Bottom-right CTA buttons (y = 590..626)
+        ctx->hBtnSplitExp = DarkUI::CreateButton(hwnd, IDC_VM_SPLIT_EXP, L"Export Separate",
+            W - 444, 590, 132, 36, DarkUI::ButtonVariant::Secondary, ctx->hFontBody);
         ctx->hBtnStart = DarkUI::CreateButton(hwnd, IDC_VM_START, L"Merge Videos Losslessly",
-            W - 294, 590, 186, 36, DarkUI::ButtonVariant::Primary, ctx->hFontBold);
+            W - 304, 590, 196, 36, DarkUI::ButtonVariant::Primary, ctx->hFontBold);
         ctx->hBtnClose = DarkUI::CreateButton(hwnd, IDC_VM_CLOSE, L"Close",
             W - 100, 590, 84, 36, DarkUI::ButtonVariant::Secondary, ctx->hFontBody);
 
@@ -992,6 +999,7 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_MERGER_DONE: {
         ctx->running = false;
         EnableWindow(ctx->hBtnStart, TRUE);
+        if (ctx->hBtnSplitExp) EnableWindow(ctx->hBtnSplitExp, TRUE);
         SetWindowTextW(ctx->hBtnClose, L"Close");
         auto* res = reinterpret_cast<MergeResult*>(lParam);
         if (res) {
@@ -1022,6 +1030,40 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 InvalidateRect(hwnd, nullptr, FALSE);
                 MessageBoxW(hwnd, (L"Lossless merge failed:\n\n" + res->error).c_str(),
                             L"StarPlayer Video Merger", MB_OK | MB_ICONWARNING);
+            }
+            delete res;
+        }
+        return 0;
+    }
+
+    case WM_SPLIT_DONE: {
+        ctx->running = false;
+        EnableWindow(ctx->hBtnStart, TRUE);
+        if (ctx->hBtnSplitExp) EnableWindow(ctx->hBtnSplitExp, TRUE);
+        SetWindowTextW(ctx->hBtnClose, L"Close");
+        auto* res = reinterpret_cast<SplitResult*>(lParam);
+        if (res) {
+            if (res->success) {
+                ctx->progressPct = 100;
+                ctx->statusText = L"Exported " + std::to_wstring(res->segmentsExported) + L" separate lossless segments (" +
+                    CVideoMergerDialog::FormatDuration(res->totalDurationSec) + L", " +
+                    FormatBytes(res->totalBytes) + L")";
+                InvalidateRect(hwnd, nullptr, FALSE);
+
+                std::wstring msgTxt = L"Lossless separate segment export complete!\n\nSegments exported: " +
+                    std::to_wstring(res->segmentsExported) +
+                    L"\nTotal duration: " + CVideoMergerDialog::FormatDuration(res->totalDurationSec) +
+                    L"\nTotal size: " + FormatBytes(res->totalBytes);
+                if (!res->outputPaths.empty()) {
+                    msgTxt += L"\nFolder: " + std::filesystem::path(res->outputPaths[0]).parent_path().wstring();
+                }
+                MessageBoxW(hwnd, msgTxt.c_str(), L"StarPlayer Video Merger & Splitter", MB_OK | MB_ICONINFORMATION);
+            } else {
+                ctx->progressPct = 0;
+                ctx->statusText = L"Split export failed: " + res->error;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                MessageBoxW(hwnd, (L"Lossless split export failed:\n\n" + res->error).c_str(),
+                            L"StarPlayer Video Merger & Splitter", MB_OK | MB_ICONWARNING);
             }
             delete res;
         }
@@ -1134,6 +1176,32 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
 
+        if (id == IDC_VM_DUP && !ctx->running) {
+            int sel = ListView_GetNextItem(ctx->hList, -1, LVNI_SELECTED);
+            if (sel < 0 && !ctx->clips.empty()) sel = (int)ctx->clips.size() - 1;
+            if (sel >= 0 && sel < (int)ctx->clips.size()) {
+                MergeClipInfo copy = ctx->clips[sel];
+                // Split nicely: if source had a trimOut, start the new segment right after it
+                if (copy.trimOutSec > 0.0 && copy.trimOutSec < copy.durationSec - 0.2) {
+                    copy.trimInSec = copy.trimOutSec;
+                    copy.trimOutSec = -1.0;
+                } else if (!copy.IsTrimmed() && copy.durationSec > 2.0) {
+                    double mid = copy.durationSec * 0.5;
+                    ctx->clips[sel].trimInSec = 0.0;
+                    ctx->clips[sel].trimOutSec = mid;
+                    copy.trimInSec = mid;
+                    copy.trimOutSec = copy.durationSec;
+                }
+                ctx->clips.insert(ctx->clips.begin() + sel + 1, copy);
+                ctx->selectedClip = sel + 1;
+                RefreshMergerUI(ctx, false);
+                if (ShowClipTrimModal(hwnd, ctx->clips[sel + 1])) {
+                    RefreshMergerUI(ctx, false);
+                }
+            }
+            return 0;
+        }
+
         if (id == IDC_VM_REMOVE && !ctx->running) {
             int sel = ListView_GetNextItem(ctx->hList, -1, LVNI_SELECTED);
             if (sel >= 0 && sel < (int)ctx->clips.size()) {
@@ -1171,9 +1239,58 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
 
+        if (id == IDC_VM_SPLIT_EXP && !ctx->running) {
+            if (ctx->clips.empty()) {
+                MessageBoxW(hwnd, L"Please add at least 1 clip (and optionally Trim / Split) to export separate lossless segments.",
+                            L"StarPlayer Video Merger & Splitter", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            wchar_t outBuf[MAX_PATH * 2] = {};
+            GetWindowTextW(ctx->hOutPath, outBuf, MAX_PATH * 2 - 1);
+            std::wstring outDir;
+            if (outBuf[0]) {
+                outDir = std::filesystem::path(outBuf).parent_path().wstring();
+            }
+            if (outDir.empty()) {
+                outDir = std::filesystem::path(ctx->clips[0].path).parent_path().wstring();
+            }
+            int fmtIdx = (int)SendMessageW(ctx->hFormat, CB_GETCURSEL, 0, 0);
+            MergeOptions opts;
+            opts.outputPath        = ExtensionForFormatIndex(fmtIdx, ctx->clips[0].path);
+            opts.createChapters    = false;
+            opts.includeAllStreams = (SendMessageW(ctx->hChkAllStreams, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            opts.preserveMetadata  = (SendMessageW(ctx->hChkMeta, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            opts.faststartMp4      = opts.preserveMetadata;
+            opts.openWhenDone      = false;
+
+            auto clipsCopy = ctx->clips;
+            ctx->running = true;
+            ctx->cancel = false;
+            ctx->progressPct = 2;
+            ctx->statusText = L"Exporting separate lossless segments...";
+            EnableWindow(ctx->hBtnStart, FALSE);
+            if (ctx->hBtnSplitExp) EnableWindow(ctx->hBtnSplitExp, FALSE);
+            SetWindowTextW(ctx->hBtnClose, L"Cancel");
+            InvalidateRect(hwnd, nullptr, FALSE);
+
+            if (ctx->worker.joinable()) ctx->worker.join();
+            ctx->worker = std::thread([ctx, clipsCopy, outDir, opts]() {
+                SplitResult res = CVideoMergerDialog::ExportClipsSeparateLossless(
+                    clipsCopy, outDir, opts, &ctx->cancel,
+                    [ctx](int pct, const std::wstring& st) {
+                        PostMessageW(ctx->hwnd, WM_MERGER_PROGRESS, (WPARAM)pct,
+                                     (LPARAM)new std::wstring(st));
+                    });
+                PostMessageW(ctx->hwnd, WM_SPLIT_DONE, res.success ? 1 : 0,
+                             (LPARAM)new SplitResult(std::move(res)));
+            });
+            return 0;
+        }
+
         if (id == IDC_VM_START && !ctx->running) {
-            if (ctx->clips.size() < 2) {
-                MessageBoxW(hwnd, L"Please add at least 2 media clips to merge.",
+            bool singleTrim = (ctx->clips.size() == 1 && ctx->clips[0].IsTrimmed());
+            if (ctx->clips.size() < 2 && !singleTrim) {
+                MessageBoxW(hwnd, L"Please add at least 2 clips to merge, or trim 1 clip for lossless cut export.",
                             L"StarPlayer Video Merger", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
@@ -1202,6 +1319,7 @@ static LRESULT CALLBACK MergerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ctx->progressPct = 2;
             ctx->statusText = L"Starting lossless stream-copy merge...";
             EnableWindow(ctx->hBtnStart, FALSE);
+            if (ctx->hBtnSplitExp) EnableWindow(ctx->hBtnSplitExp, FALSE);
             SetWindowTextW(ctx->hBtnClose, L"Cancel");
             InvalidateRect(hwnd, nullptr, FALSE);
 
@@ -1875,6 +1993,225 @@ MergeResult CVideoMergerDialog::MergeFilesLossless(
         clips.push_back(ProbeClip(p));
     }
     return MergeClipsLossless(clips, opts, cancelFlag, onProgress);
+}
+
+static std::wstring FormatFilenameStamp(double sec) {
+    if (sec < 0.0) sec = 0.0;
+    int total = (int)(sec + 0.5);
+    int h = total / 3600;
+    int m = (total % 3600) / 60;
+    int s = total % 60;
+    wchar_t buf[32];
+    if (h > 0) swprintf_s(buf, L"%02dh%02dm%02ds", h, m, s);
+    else swprintf_s(buf, L"%02dm%02ds", m, s);
+    return buf;
+}
+
+MergeResult CVideoMergerDialog::ExportCutSegmentsLossless(
+    const std::wstring& inputPath,
+    const std::vector<CutSegment>& segments,
+    bool invertRemove,
+    const MergeOptions& opts,
+    std::atomic<bool>* cancelFlag,
+    ProgressCallback onProgress) {
+
+    MergeResult errRes;
+    errRes.outputPath = opts.outputPath;
+    if (inputPath.empty()) {
+        errRes.error = L"No input file specified";
+        return errRes;
+    }
+
+    MergeClipInfo base = ProbeClip(inputPath);
+    if (!base.valid || base.durationSec <= 0.0) {
+        errRes.error = base.probeError.empty() ? L"Cannot probe input media file" : base.probeError;
+        return errRes;
+    }
+
+    // Normalize and clamp requested segments
+    std::vector<CutSegment> norm;
+    for (const auto& seg : segments) {
+        double s = (std::max)(0.0, seg.startSec);
+        double e = (seg.endSec < 0.0 || seg.endSec > base.durationSec) ? base.durationSec : seg.endSec;
+        if (e > s + 0.05) {
+            CutSegment c = seg;
+            c.startSec = s;
+            c.endSec = e;
+            norm.push_back(c);
+        }
+    }
+    if (norm.empty()) {
+        errRes.error = L"No valid cut/trim segments specified";
+        return errRes;
+    }
+
+    std::vector<CutSegment> kept;
+    if (invertRemove) {
+        // Sort & merge overlapping removed intervals, then compute complement in [0, duration]
+        std::sort(norm.begin(), norm.end(), [](const CutSegment& a, const CutSegment& b) {
+            return a.startSec < b.startSec;
+        });
+        std::vector<CutSegment> mergedRem;
+        for (const auto& r : norm) {
+            if (mergedRem.empty() || r.startSec > mergedRem.back().endSec + 0.05) {
+                mergedRem.push_back(r);
+            } else if (r.endSec > mergedRem.back().endSec) {
+                mergedRem.back().endSec = r.endSec;
+            }
+        }
+        double cursor = 0.0;
+        int partIdx = 1;
+        for (const auto& r : mergedRem) {
+            if (r.startSec > cursor + 0.1) {
+                CutSegment k;
+                k.startSec = cursor;
+                k.endSec = r.startSec;
+                k.label = L"Part " + std::to_wstring(partIdx++);
+                kept.push_back(k);
+            }
+            if (r.endSec > cursor) cursor = r.endSec;
+        }
+        if (base.durationSec > cursor + 0.1) {
+            CutSegment k;
+            k.startSec = cursor;
+            k.endSec = base.durationSec;
+            k.label = L"Part " + std::to_wstring(partIdx++);
+            kept.push_back(k);
+        }
+        if (kept.empty()) {
+            errRes.error = L"Removed range covers the entire media duration";
+            return errRes;
+        }
+    } else {
+        kept = std::move(norm);
+    }
+
+    std::vector<MergeClipInfo> clips;
+    clips.reserve(kept.size());
+    for (size_t i = 0; i < kept.size(); ++i) {
+        MergeClipInfo ci = base;
+        ci.trimInSec = kept[i].startSec;
+        ci.trimOutSec = kept[i].endSec;
+        if (!kept[i].label.empty()) {
+            ci.stem = kept[i].label;
+        } else {
+            ci.stem = base.stem + L" [" + FormatFilenameStamp(kept[i].startSec) + L"-" + FormatFilenameStamp(kept[i].endSec) + L"]";
+        }
+        clips.push_back(std::move(ci));
+    }
+
+    return MergeClipsLossless(clips, opts, cancelFlag, onProgress);
+}
+
+SplitResult CVideoMergerDialog::ExportClipsSeparateLossless(
+    const std::vector<MergeClipInfo>& clips,
+    const std::wstring& outputDir,
+    const MergeOptions& opts,
+    std::atomic<bool>* cancelFlag,
+    ProgressCallback onProgress) {
+
+    SplitResult sr;
+    if (clips.empty()) {
+        sr.error = L"No segments or clips to export";
+        return sr;
+    }
+
+    std::filesystem::path dirPath = outputDir.empty()
+        ? std::filesystem::path(clips[0].path).parent_path()
+        : std::filesystem::path(outputDir);
+    try {
+        if (!dirPath.empty()) std::filesystem::create_directories(dirPath);
+    } catch (...) {}
+
+    // opts.outputPath may carry a preferred extension (e.g. ".mp4" or ".mkv")
+    std::wstring prefExt;
+    if (!opts.outputPath.empty() && opts.outputPath[0] == L'.') {
+        prefExt = opts.outputPath;
+    }
+
+    int total = (int)clips.size();
+    for (int i = 0; i < total; ++i) {
+        if (cancelFlag && cancelFlag->load()) {
+            sr.error = L"Cancelled by user";
+            sr.success = false;
+            return sr;
+        }
+        const MergeClipInfo& c = clips[(size_t)i];
+        std::wstring ext = !prefExt.empty() ? prefExt : std::filesystem::path(c.path).extension().wstring();
+        if (ext.empty()) ext = L".mp4";
+
+        double s = c.EffectiveStartSec();
+        double e = c.EffectiveEndSec();
+        wchar_t idxBuf[16];
+        swprintf_s(idxBuf, L"seg%02d", i + 1);
+        std::wstring fname = c.stem + L"_" + idxBuf + L"_" +
+                             FormatFilenameStamp(s) + L"-" + FormatFilenameStamp(e) + ext;
+        std::filesystem::path outP = dirPath / fname;
+
+        MergeOptions segOpts = opts;
+        segOpts.outputPath = outP.wstring();
+        segOpts.createChapters = false;
+
+        std::vector<MergeClipInfo> single = { c };
+        MergeResult mr = MergeClipsLossless(single, segOpts, cancelFlag,
+            [&](int subPct, const std::wstring& st) {
+                if (onProgress) {
+                    int overall = (i * 100 + subPct) / (std::max)(1, total);
+                    onProgress(overall, L"Segment " + std::to_wstring(i + 1) + L"/" + std::to_wstring(total) + L": " + st);
+                }
+            });
+        if (!mr.success) {
+            sr.error = L"Segment #" + std::to_wstring(i + 1) + L" failed: " + mr.error;
+            sr.success = false;
+            return sr;
+        }
+        sr.outputPaths.push_back(mr.outputPath);
+        sr.segmentsExported++;
+        sr.totalPackets += mr.packetsWritten;
+        sr.totalDurationSec += mr.totalDurationSec;
+        sr.totalBytes += mr.outputBytes;
+    }
+
+    sr.success = (sr.segmentsExported > 0);
+    return sr;
+}
+
+SplitResult CVideoMergerDialog::ExportSplitSegmentsLossless(
+    const std::wstring& inputPath,
+    const std::vector<CutSegment>& segments,
+    const std::wstring& outputDir,
+    const MergeOptions& opts,
+    std::atomic<bool>* cancelFlag,
+    ProgressCallback onProgress) {
+
+    SplitResult sr;
+    if (inputPath.empty()) {
+        sr.error = L"No input file specified";
+        return sr;
+    }
+    MergeClipInfo base = ProbeClip(inputPath);
+    if (!base.valid || base.durationSec <= 0.0) {
+        sr.error = base.probeError.empty() ? L"Cannot probe input media file" : base.probeError;
+        return sr;
+    }
+
+    std::vector<MergeClipInfo> clips;
+    for (const auto& seg : segments) {
+        double s = (std::max)(0.0, seg.startSec);
+        double e = (seg.endSec < 0.0 || seg.endSec > base.durationSec) ? base.durationSec : seg.endSec;
+        if (e > s + 0.05) {
+            MergeClipInfo ci = base;
+            ci.trimInSec = s;
+            ci.trimOutSec = e;
+            if (!seg.label.empty()) ci.stem = seg.label;
+            clips.push_back(std::move(ci));
+        }
+    }
+    if (clips.empty()) {
+        sr.error = L"No valid split segments specified";
+        return sr;
+    }
+    return ExportClipsSeparateLossless(clips, outputDir, opts, cancelFlag, onProgress);
 }
 
 void CVideoMergerDialog::Show(HWND hwndParent,

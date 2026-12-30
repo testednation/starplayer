@@ -53,6 +53,8 @@ public:
     void LaunchRadioBrowser() { ShowRadioBrowser(); }
     void LaunchBatchTranscoder();
     void LaunchVideoMerger(bool preloadPlaylist = false);
+    void ExportABSegmentLossless();
+    void RemoveABSectionLossless();
     void SetVideoPeekVisible(bool show) { m_uiOverlay.SetVideoPeekVisible(show); if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE); }
 
     HWND GetHwnd() const { return m_hwnd; }
